@@ -47,6 +47,9 @@ OUTCOMES = [
     ("signed 400 ERR_MALFORMED_PAYMENT", (400, {"status": "error", "code": "ERR_MALFORMED_PAYMENT"}, True)),
     ("signed 400 ERR_PAYMENT_FAILED", (400, {"status": "error", "code": "ERR_PAYMENT_FAILED"}, True)),
     ("signed 413", (413, {"status": "error", "code": "ERR_MALFORMED_PAYMENT"}, True)),
+    ("signed 422 work bound", (422, {"status": "error", "code": "ERR_PAYMENT_UNJUDGED", "description": "work bound"}, True)),
+    ("signed 507", (507, {"status": "error", "code": "ERR_PAYMENT_SIZE"}, True)),
+    ("unsigned 413 from a proxy", (413, {"error": "too large"}, False)),
     ("signed 400 ERR_QUOTE_EXPIRED", (400, {"code": "ERR_QUOTE_EXPIRED"}, True)),
     ("signed 409 ERR_PAYMENT_REPLAYED", (409, {"code": "ERR_PAYMENT_REPLAYED"}, True)),
     ("signed 402 ERR_PAYMENT_NOT_CREDITED", (402, {"code": "ERR_PAYMENT_NOT_CREDITED"}, True)),
@@ -62,6 +65,9 @@ STOPS = {  # outcome -> the state its record is kept in
     "signed 400 ERR_MALFORMED_PAYMENT": "terminal-unresolved",
     "signed 400 ERR_PAYMENT_FAILED": "terminal-unresolved",
     "signed 413": "terminal-unresolved",
+    "signed 422 work bound": "terminal-unresolved",
+    "signed 507": "terminal-unresolved",
+    "unsigned 413 from a proxy": "presenting",
     "signed 400 ERR_QUOTE_EXPIRED": "expired-unclaimed",
     "signed 409 ERR_PAYMENT_REPLAYED": "replayed-unconfirmed",
     "signed 402 ERR_PAYMENT_NOT_CREDITED": "presenting",
@@ -99,10 +105,13 @@ def test_exactly_one_create_action(server, monkeypatch, name, outcome, mode, per
     assert len(frames) == 1
     record = payment.PENDING_DIR / f"{TXID}.json"
     closed = payment.PENDING_DIR.parent / "closed" / f"{TXID}.json"
-    if name in STOPS:
+    if name in STOPS or (name == "unsigned 401" and persistent):
         # A stop keeps the record, never deletes it, and names the txid.
-        assert record.exists() and json.loads(record.read_text())["state"] == STOPS[name]
+        assert record.exists() and json.loads(record.read_text())["state"] == STOPS.get(name, "presenting")
         assert TXID in str(getattr(result, "payment_state", {}).get("txid", result))
+        if name == "signed 422 work bound":
+            assert "ERR_PAYMENT_UNJUDGED" in result.payment_state["message"]
+            assert "work bound" in result.payment_state["message"]
     elif not persistent:
         assert getattr(result, "status_code", None) == 200
         assert closed.exists() and not record.exists()
@@ -128,7 +137,10 @@ def _lost_wallet(server, monkeypatch, listed, answered=False):
             lists.append(kwargs["json"])
             if listed is None:
                 raise requests.ConnectionError("wallet gone")
-            return FakeResponse(body={"totalActions": len(listed), "actions": listed})
+            script = actions[0]["outputs"][0]["lockingScript"]
+            older = [{"txid": "cd" * 32, "status": "completed", "outputs": [{"lockingScript": "76a914" + "00" * 20 + "88ac"}]}]
+            found = [dict(a, outputs=[{"lockingScript": script}]) for a in listed]
+            return FakeResponse(body={"totalActions": 120, "actions": older + found})
         return real_post(url, **kwargs)
 
     monkeypatch.setattr(requests, "post", post)
@@ -144,12 +156,17 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
     assert len(actions) == 1 and len(calls) == 1      # one createAction, nothing presented
     [path] = list(payment.PENDING_DIR.glob("*.json"))
     record = json.loads(path.read_text())
-    label = record["label"]
-    assert actions[0]["labels"] == ["x402-payment", label]
-    assert lists[0]["labels"] == [label] if listed is not None else lists
+    # No label on the action (MetaNet Client asks permission per new label);
+    # the wallet is asked without a label filter, over its newest actions.
+    assert "labels" not in actions[0]
+    if listed is not None:
+        assert lists[0] == {"labels": [], "limit": 1}
+        assert lists[1]["labels"] == [] and lists[1]["offset"] == 120 - payment.WALLET_LOOKBACK
+        assert lists[1]["includeOutputLockingScripts"] is True
+    assert record["locking_script"] == actions[0]["outputs"][0]["lockingScript"]
     assert record["state"] == "wallet-answer-lost"
     # What was asked was written before the wallet was called, and survives.
-    for key in ("derivationPrefix", "derivationSuffix", "satoshis", "server", "request_id"):
+    for key in ("derivationPrefix", "derivationSuffix", "satoshis", "server", "request_id", "locking_script"):
         assert record[key]
     assert str(path) in str(error) and "No second payment" in str(error)
     if listed:
@@ -165,7 +182,7 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
 
 def test_wallet_refusal_it_confirms_closes_the_record(server, monkeypatch):
     error, actions, calls, lists = _lost_wallet(server, monkeypatch, [], answered=True)
-    assert len(actions) == 1 and len(calls) == 1 and len(lists) == 1
+    assert len(actions) == 1 and len(calls) == 1 and len(lists) == 2
     assert "made no payment" in str(error)
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))

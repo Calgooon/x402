@@ -25,7 +25,7 @@ async function createAction (args) {
   if (pad > 0) tx.addOutput({ lockingScript: new Script([{ op: 0 }, { op: 0x6a }, { op: 0x4e, data: new Array(pad).fill(7) }]), satoshis: 0 })
   await tx.sign()
   const txid = tx.id('hex')
-  actions.push({ txid, satoshis: out.satoshis, status: 'nosend', labels: args.labels ?? [] })
+  actions.push({ txid, satoshis: out.satoshis, status: 'nosend', outputs: [{ outputIndex: 0, satoshis: out.satoshis, lockingScript: out.lockingScript }] })
   return { txid, tx: tx.toAtomicBEEF(true) }
 }
 
@@ -36,7 +36,7 @@ const handlers = {
   createHmac: a => proto.createHmac(a),
   verifyHmac: a => proto.verifyHmac(a),
   createAction,
-  listActions: a => ({ totalActions: 0, actions: actions.filter(x => a.labels.some(l => x.labels.includes(l))) }),
+  listActions: a => ({ totalActions: actions.length, actions: actions.slice(a.offset ?? 0, (a.offset ?? 0) + (a.limit ?? 10)) }),
   internalizeAction: () => ({ accepted: true })
 }
 

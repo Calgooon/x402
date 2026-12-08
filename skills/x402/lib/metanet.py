@@ -314,17 +314,28 @@ def create_action(
     return result
 
 
-def list_actions_by_label(label: str, limit: int = 10) -> list[dict]:
-    """Ask the wallet which actions carry ``label`` (BRC-100 ``listActions``).
+def find_actions_paying(locking_script: str, window: int = 50) -> list[dict]:
+    """Ask the wallet which of its newest actions pay ``locking_script``. Read-only.
 
-    Read-only.  Returns the wallet's action records (txid, satoshis, status,
-    description, outputs).
+    BRC-100 ``listActions`` with no label filter (a label filter asks the
+    user's permission in MetaNet Client, once per label), over the newest
+    ``window`` actions, with their outputs' locking scripts.  A BRC-29 payee
+    script is unique to its derivation prefix and suffix, so a match is that
+    payment.  Returns the matching action records (txid, satoshis, status).
     """
+    head = _call("listActions", {"labels": [], "limit": 1})
+    total = head.get("totalActions")
+    if not isinstance(total, int):
+        raise MetaNetClientError(
+            f"Unexpected listActions response (missing 'totalActions'): {head}",
+            answered=True,
+        )
     result = _call("listActions", {
-        "labels": [label],
-        "labelQueryMode": "any",
+        "labels": [],
+        "offset": max(0, total - window),
+        "limit": window,
         "includeOutputs": True,
-        "limit": limit,
+        "includeOutputLockingScripts": True,
     })
     actions = result.get("actions")
     if not isinstance(actions, list):
@@ -332,7 +343,8 @@ def list_actions_by_label(label: str, limit: int = 10) -> list[dict]:
             f"Unexpected listActions response (missing 'actions'): {result}",
             answered=True,
         )
-    return actions
+    return [a for a in actions
+            if any(o.get("lockingScript") == locking_script for o in a.get("outputs") or [])]
 
 
 def internalize_action(
