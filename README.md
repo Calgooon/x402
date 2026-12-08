@@ -185,9 +185,9 @@ Installed copies update from the manifest's `version`: run `/plugin marketplace 
 
 ## One payment per request
 
-Before the wallet is asked to pay, the helper writes down what it is about to pay: the request's id, the server and its identity key, the derivation prefix and suffix, the satoshis, and a wallet label `x402-request-<id>`. The record is `~/.x402/pending/<id>.json`, readable only by you. The helper then calls the wallet's `createAction` once. When the wallet answers, the transaction joins the record, which is renamed `~/.x402/pending/<txid>.json`, and the payment is presented to the door.
+Before the wallet is asked to pay, the helper writes down what it is about to pay: the request's id, the server and its identity key, the derivation prefix and suffix, the satoshis, and the payee script. The record is `~/.x402/pending/<id>.json`, readable only by you. The helper then calls the wallet's `createAction` once. When the wallet answers, the transaction joins the record, which is renamed `~/.x402/pending/<txid>.json`, and the payment is presented to the door.
 
-**No path calls `createAction` twice for one request.** If the wallet's answer is lost (a timeout, a dropped connection), the helper asks the wallet what it did (BRC-100 `listActions` by the request's label), writes the answer into the record (the txid and its status, "no such action", or "the wallet could not be asked") and stops, printing the record's path. A transaction the helper never received cannot be presented, so a payment the wallet made in that moment is not presented again; the record holds the txid, prefix and suffix the door's operator needs to take or return it. `retry-payment <record>` on such a record only asks the wallet again. A wallet refusal (an error answer) that the wallet confirms (no action under the label) closes the record as `wallet-refused`: nothing was paid.
+**No path calls `createAction` twice for one request.** If the wallet's answer is lost (a timeout, a dropped connection), the helper asks the wallet what it did (BRC-100 `listActions` over its newest actions, matched by the payment's payee script, which is unique to its prefix and suffix; no label is used, because MetaNet Client asks permission for each new label), writes the answer into the record (the txid and its status, "no such payment", or "the wallet could not be asked") and stops, printing the record's path. A transaction the helper never received cannot be presented, so a payment the wallet made in that moment is not presented again; the record holds the txid, prefix and suffix the door's operator needs to take or return it. `retry-payment <record>` on such a record only asks the wallet again. A wallet refusal (an error answer) that the wallet confirms (no action pays the script) closes the record as `wallet-refused`: nothing was paid.
 
 Every send of a presented payment carries the same bytes, re-signed. Each send waits up to 900 seconds for its answer (`X402_PAID_TIMEOUT`, in seconds), because a generation job can take minutes; a timeout re-presents the same payment, never a new one. Sends start only within the quote's five-minute window.
 
@@ -195,8 +195,9 @@ Every send of a presented payment carries the same bytes, re-signed. Each send w
 
 | The door's answer to a presented payment | What the helper does | The record |
 |:--|:--|:--|
-| No answer (connection error, timeout), or an answer without a body or a verified signature | Presents the SAME payment again after 2, 5 and 10 s, inside the quote window | kept |
-| 401 | One fresh handshake, then the SAME payment | kept |
+| No answer (connection error, timeout), or a 5xx or 2xx without a body or a verified signature | Presents the SAME payment again after 2, 5 and 10 s, inside the quote window | kept |
+| 401 | One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below | kept |
+| Any 4xx without a verified signature (a proxy's 413, a 401 the fresh handshake did not cure) | Stops. Never pays again; names the txid and the record | kept; `retry-payment` presents the same payment |
 | Any 402 (signed or not) | Stops. Never pays again; names the txid and the record | kept; `retry-payment` presents the same payment |
 | 409, or `ERR_PAYMENT_REPLAYED` (fleet: presented twice; reference: its wallet did not newly accept) | Stops. Tells the caller the payment's state | kept as `replayed-unconfirmed` |
 | 4xx `ERR_QUOTE_EXPIRED` | Stops | kept as `expired-unclaimed` |
@@ -204,7 +205,7 @@ Every send of a presented payment carries the same bytes, re-signed. Each send w
 | Signed 202 | Presents the SAME payment again after `Retry-After`, inside the quote window | kept |
 | A signed body carrying `refund` or `excessRefund` | Imports the refund into the wallet, then as 200 below | closed; kept open with an `import-refund` command if the import fails |
 | Signed 200 | Returns the answer | closed: moved to `~/.x402/closed/`, kept 30 days |
-| Any other signed status: 400 (`ERR_PAYMENT_INVALID`, `ERR_INVALID_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_MALFORMED_PAYMENT`, `ERR_PAYMENT_FAILED`), 413, another 5xx, 201 | Stops. Returns the answer; names the txid and the record | kept as `terminal-unresolved` |
+| Any other signed status: any other 4xx (400 `ERR_PAYMENT_INVALID`, `ERR_INVALID_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_MALFORMED_PAYMENT`, `ERR_PAYMENT_FAILED`; 413; 422 for a script the door declined to judge under its work bound), a 507, another 5xx, 201 | Stops. Never pays again; returns the answer and names the txid, the door's code and description, and the record | kept as `terminal-unresolved` |
 
 The codes are read under both the fleet's names and the reference middleware's (`@bsv/payment-express-middleware`): `ERR_PAYMENT_INVALID` and `ERR_INVALID_PAYMENT` are the same row, and a 409 is a stop under either door, because the fleet sends it for a payment presented twice and the reference sends it when its wallet did not newly accept the payment. A record is never deleted on a 409: if the door did not take the coins, the record is how they are found. A stopped record names its txid; `retry-payment` presents the same payment again by hand where the table allows it, and `import-refund` imports a refund saved from a failed import. A signed 200 or an imported refund closes the record: it moves to `~/.x402/closed/<txid>.json` and is kept 30 days for your own audit (to match a wallet history line or a door's receipt to a request), then pruned on the next paid request. Thirty days outlasts every door's job and status window and a monthly reconciliation without letting the folder grow without bound.
 
@@ -242,7 +243,7 @@ Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the perma
 
 See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
 
-- **1.1.5** - One payment per request, recorded before the wallet is called; a lost wallet answer is asked of the wallet by label and never paid again; a 409 keeps the record; signed `ERR_HEADER_SERVICE_UNAVAILABLE` re-presents the same payment; a 200 closes the record for 30 days; paid sends wait 900 s; `auth` imports served refunds; the reference's multipart signing form behind `X402_SIGN_MULTIPART_BOUNDARY` (off).
+- **1.1.5** - One payment per request, recorded before the wallet is called; a lost wallet answer is asked of the wallet (matched by the payee script) and never paid again; a 409 keeps the record; signed `ERR_HEADER_SERVICE_UNAVAILABLE` re-presents the same payment; a 200 closes the record for 30 days; paid sends wait 900 s; `auth` imports served refunds; the reference's multipart signing form behind `X402_SIGN_MULTIPART_BOUNDARY` (off).
 
 - **1.1.4** - Honour Retry-After on signed 503 payment-unavailable or retryable responses, reusing the identical payment and retaining expired recovery records. Both signed 202 and retryable 503 waits are capped at the remaining quote window and retain an expired-unclaimed record at expiry. Signed retryable 503s have a separate six-attempt bound, independent of the ordinary retry budget; exhaustion keeps the record for `retry-payment`.
 
