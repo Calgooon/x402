@@ -55,7 +55,13 @@ class AuthRequestError(Exception):
 
 
 class QuoteWindowClosed(AuthRequestError):
-    """A paid send was not sent: the quote window closed before it could start."""
+    """A paid send was not sent: the quote window closed before it could start.
+
+    ``after_send`` is set when an earlier send of the same call (answered 401)
+    did reach the door before the fresh handshake.
+    """
+
+    after_send = False
 
 
 def verify_response(response, session: Session, request_id_bytes: bytes) -> str:
@@ -311,18 +317,22 @@ def authenticated_request(
             clear_session(server_base, client_identity_key=my_identity_key)
         except Exception:
             pass  # best-effort; a fresh handshake will overwrite it anyway
-        return authenticated_request(
-            method,
-            url,
-            headers=headers,
-            body=body,
-            session=None,                 # force get_or_create_session -> handshake
-            timeout=timeout,
-            _deadline=_deadline,
-            _allow_session_refresh=False,  # only retry once; avoid loops
-            sign_whole_multipart_content_type=sign_whole_multipart_content_type,
-            _paid=_paid,
-        )
+        try:
+            return authenticated_request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                session=None,                 # force get_or_create_session -> handshake
+                timeout=timeout,
+                _deadline=_deadline,
+                _allow_session_refresh=False,  # only retry once; avoid loops
+                sign_whole_multipart_content_type=sign_whole_multipart_content_type,
+                _paid=_paid,
+            )
+        except QuoteWindowClosed as exc:
+            exc.after_send = True             # the send answered 401 did reach the door
+            raise
 
     return response
 

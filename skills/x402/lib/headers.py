@@ -52,8 +52,8 @@ AUTH_VERSION_VALUE = "0.1"
 # The one switch for the reference's multipart signing form.  OFF in 1.1.5.
 #
 # Off (today's form): a request's content-type is signed as its media type
-# only, "multipart/form-data", the boundary stripped.  The doors in
-# production read only this form.
+# only, "multipart/form-data", the boundary stripped.  x402agency.com
+# doors today read only this form.
 # On (the reference's form, as ts-stack's AuthFetch and bsv-rs 0.9's
 # AuthFetch sign): a multipart/form-data content type is signed WHOLE, its
 # boundary and parameters included; any other content type is still signed
