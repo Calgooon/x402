@@ -58,7 +58,7 @@ AUTH_VERSION_VALUE = "0.1"
 # AuthFetch sign): a multipart/form-data content type is signed WHOLE, its
 # boundary and parameters included; any other content type is still signed
 # as its media type.  Turn it on (X402_SIGN_MULTIPART_BOUNDARY=1) only for a
-# door that reads the whole form: the reference's middleware, or a fleet door
+# door that reads the whole form: the reference's middleware, or an x402agency.com door
 # on the adapter release that reads both forms.
 SIGN_MULTIPART_BOUNDARY_ENV = "X402_SIGN_MULTIPART_BOUNDARY"
 

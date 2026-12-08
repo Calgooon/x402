@@ -17,6 +17,7 @@ from test_helper_gaps import helper
 # Synthetic wallet transaction identifier, never a live payment.
 TXID = "12" * 32
 URL = "https://service.example.test/paid"
+SENDS = []
 
 
 @pytest.fixture
@@ -49,6 +50,8 @@ def server(net, monkeypatch, tmp_path):
 
     monkeypatch.setattr(auth_request, "_call", verify)
     calls = []
+    sends = SENDS       # the keyword options of every send (allow_redirects)
+    sends.clear()
     outcomes = []
     quote_headers = {
         "x-bsv-payment-version": "1.0",
@@ -57,14 +60,18 @@ def server(net, monkeypatch, tmp_path):
         "x-bsv-payment-transports": "header,multipart",
     }
 
-    def request(method, url, headers, data, timeout):
+    def request(method, url, headers, data, timeout, **options):
         calls.append((dict(headers), data, timeout))
+        sends.append(options)
         if len(calls) == 1:
             status, body, signed = 402, {"payment": "required"}, True
         else:
             # A journal must exist before any paid bytes leave the client.
             assert (payment.PENDING_DIR / f"{TXID}.json").exists()
             outcome = outcomes.pop(0)
+            if callable(outcome):
+                # An outcome that advances the clock INSIDE the send, then answers.
+                outcome = outcome(now)
             if isinstance(outcome, Exception):
                 raise outcome
             status, body, signed, *extra = outcome
@@ -121,12 +128,17 @@ def test_lost_then_already_claimed(server):
         payment.paid_request("POST", URL)
     assert TXID in str(exc.value)
     assert "No new payment was made" in str(exc.value)
+    # S5: after a lost answer, a 409 says the plain thing.
+    assert "it took the first send of this payment. You have paid" in str(exc.value)
+    assert "the answer to that send was lost" in str(exc.value)
+    assert "status or owed route" in str(exc.value) and "operator" in str(exc.value)
     assert len(actions) == 1 and len(calls) == 3 and sleeps == [2]
     # 1.1.5: a replay answer KEEPS the record (1.1.4 deleted it).
     saved = json.loads((payment.PENDING_DIR / f"{TXID}.json").read_text())
     assert saved["state"] == "replayed-unconfirmed"
     assert saved["payment"]["derivationSuffix"]
-    assert "retry-payment" not in str(exc.value)
+    # S2: inside the window the same payment may be presented again by hand.
+    assert "retry-payment" in str(exc.value)
 
 
 def test_lost_then_quote_expired_unclaimed(server, caplog):
@@ -141,12 +153,13 @@ def test_lost_then_quote_expired_unclaimed(server, caplog):
     assert saved["terminal_at"] == now[0]
     assert saved["server_code"] == "ERR_QUOTE_EXPIRED"
     assert saved["server_message"] == "quote gone"
-    for words in ("the quote expired", "the server may not have claimed this payment",
-                  "the sats are yours if no service was delivered", "keep this file",
-                  "refund path or a later receipt query", "import-refund"):
+    for words in ("the quote expired", "it did not take this payment",
+                  "come back only by the door's refund", "keep this file",
+                  "operator", "import-refund"):
         assert words in str(exc.value) and words in caplog.text
     assert "retry-payment" not in str(exc.value)
     assert len(actions) == 1 and len(calls) == 3 and sleeps == [2]
+    now[0] = saved["expires_at"]
     with pytest.raises(payment.PaymentError, match="keep this file"):
         payment.retry_payment(path)
     assert len(calls) == 3
@@ -191,13 +204,16 @@ def test_quote_window_includes_elapsed_request_time(server, monkeypatch):
                 now[0] += 299
     monkeypatch.setattr(requests, "request", slow)
     outcomes.append(requests.Timeout("lost"))
-    with pytest.raises(payment.PaymentError):
+    with pytest.raises(payment.PaymentError, match="the quote window closed"):
         payment.paid_request("POST", URL)
-    assert len(calls) == 2 and len(actions) == 1 and sleeps == []
-    with pytest.raises(payment.PaymentError):
+    # M2: the lost send STARTED inside the window, so it is presented once more
+    # after the window closed (the door answers it from its claim), then no more.
+    assert len(calls) == 3 and len(actions) == 1 and sleeps == [2]
+    assert calls[2][0]["x-bsv-payment"] == calls[1][0]["x-bsv-payment"]
+    with pytest.raises(payment.PaymentError, match="not presented again"):
         now[0] += 2
         payment.retry_payment(payment.PENDING_DIR / f"{TXID}.json")
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("failure", ["quote", "parse", "wallet"])
@@ -364,7 +380,7 @@ def test_first_send_or_hand_retry_quote_expired_is_terminal(server, hand_retry):
             payment.retry_payment(path)
         else:
             payment.paid_request("POST", URL)
-    assert "the server may not have claimed this payment" in str(exc.value)
+    assert "it did not take this payment" in str(exc.value)
     assert "retry-payment" not in str(exc.value)
     assert len(actions) == 1 and path.exists()
     saved = json.loads(path.read_text())
@@ -417,7 +433,8 @@ def test_paid_session_refresh_preserves_deadline(server, monkeypatch, expired):
         with pytest.raises(payment.PaymentError) as exc:
             payment.paid_request("POST", URL)
         assert "retry-payment" not in str(exc.value)
-        assert "the server may not have claimed this payment" in str(exc.value)
+        assert "the quote window closed" in str(exc.value)
+        assert "may have taken it" in str(exc.value)
         assert len(calls) == 2
     else:
         assert payment.paid_request("POST", URL).status_code == 200
@@ -456,14 +473,17 @@ def test_pending_write_failure_prints_payment_json(server, monkeypatch, capsys):
     _, actions, calls, _, _, _ = server
     save = payment._save_pending
     def fail_txid_record(record, path=None):
-        if path is None:  # the record renamed by txid, after the wallet answered
+        if "payment" in record:  # the record renamed by txid, after the wallet answered
             raise OSError("disk full")
         return save(record, path)
     monkeypatch.setattr(payment, "_save_pending", fail_txid_record)
     with pytest.raises(payment.PaymentError, match=TXID):
         payment.paid_request("POST", URL)
-    payment_json = capsys.readouterr().err.split("recovery JSON: ")[1]
-    assert json.loads(payment_json)["transaction"] == "AQID"
+    # Claim 8: a write error names the record's path and the payment's
+    # identifiers, and never prints the record or its transaction.
+    err = capsys.readouterr().err
+    assert "Could not write the payment record" in err and f"{TXID}.json" in err
+    assert "derivation prefix test-quote" in err and "AQID" not in err
     assert len(actions) == 1 and len(calls) == 1
     # The record of what was asked, written before the wallet paid, is still there.
     [intent] = list(payment.PENDING_DIR.glob("*.json"))
@@ -486,8 +506,11 @@ def test_refund_save_failure_returns_response_and_prints_recovery(server, monkey
     monkeypatch.setattr(payment, "_save_pending", fail_response_save)
     response = payment.paid_request("POST", URL)
     assert response.json() == body and response.refund_result["processed"] is False
-    saved = json.loads(capsys.readouterr().err.split("Recovery JSON: ")[1])
-    assert json.loads(base64.b64decode(saved["response"]["body"])) == body
+    err = capsys.readouterr().err
+    assert f"{TXID}.json" in err and '"body"' not in err and "x-bsv-payment" not in err
+    # The refund exists only in this answer: the refund itself is printed to import by hand.
+    printed = json.loads(err.split("The refund, to import by hand: ")[1])
+    assert printed == body["excessRefund"]
     assert len(actions) == 1 and len(calls) == 2
 
 
@@ -503,6 +526,8 @@ def test_unconfirmed_response_keeps_terminal_record(server, status, code):
     assert saved["terminal_at"] == now[0]
     assert saved["server_code"] == code
     assert saved["server_message"] == "unconfirmed"
+    # After the window, retry-payment refuses (S2: inside it, it presents again).
+    now[0] = saved["expires_at"] + 1
     with pytest.raises(payment.PaymentError, match="keep this file"):
         payment.retry_payment(path)
     assert len(actions) == 1 and len(calls) == 2
@@ -527,10 +552,12 @@ def test_retry_after_capped_at_quote_expiry(server, status):
     outcomes, actions, calls, sleeps, now, _ = server
     outcomes.append((status, {"code": "ERR_PAYMENT_UNAVAILABLE", "retryable": True},
                      True, {"Retry-After": "900"}))
-    with pytest.raises(payment.PaymentError, match="the quote expired"):
+    with pytest.raises(payment.PaymentError, match="the quote window closed") as exc:
         payment.paid_request("POST", URL)
+    # The door's last answer is named; the window closing is not called "unclaimed".
+    assert f"signed HTTP {status}" in str(exc.value)
     saved = json.loads((payment.PENDING_DIR / f"{TXID}.json").read_text())
-    assert saved["state"] == "expired-unclaimed"
+    assert saved["state"] == "window-closed"
     assert saved["terminal_at"] == now[0] == saved["expires_at"]
     assert sleeps == [300] and len(actions) == 1 and len(calls) == 2
 

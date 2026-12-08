@@ -314,37 +314,75 @@ def create_action(
     return result
 
 
-def find_actions_paying(locking_script: str, window: int = 50) -> list[dict]:
+LIST_PAGE = 50
+SCAN_CAP = 5000
+
+
+def scan_actions_paying(locking_script: str, window: int = 50,
+                        since_total: int | None = None) -> tuple[list[dict], int, int]:
     """Ask the wallet which of its newest actions pay ``locking_script``. Read-only.
 
     BRC-100 ``listActions`` with no label filter (a label filter asks the
-    user's permission in MetaNet Client, once per label), over the newest
-    ``window`` actions, with their outputs' locking scripts.  A BRC-29 payee
-    script is unique to its derivation prefix and suffix, so a match is that
-    payment.  Returns the matching action records (txid, satoshis, status).
+    user's permission in MetaNet Client, once per label), with the outputs'
+    locking scripts.  BRC-100 promises no order, so the newest ``depth``
+    actions are read from BOTH ends of the list (oldest-first and
+    newest-first wallets alike).  ``depth`` is ``window``; when
+    ``since_total`` is the wallet's action count at an earlier lookup, it is
+    every action since then plus ``window``, so a later lookup reaches back to
+    the record's time however busy the wallet has been (capped at
+    ``SCAN_CAP`` per end).  A BRC-29 payee script is unique to its derivation
+    prefix and suffix, so a match is that payment.
+
+    Returns ``(matching actions, the wallet's action count, depth read)``.
     """
     head = _call("listActions", {"labels": [], "limit": 1})
     total = head.get("totalActions")
-    if not isinstance(total, int):
+    if not isinstance(total, int) or total < 0:
         raise MetaNetClientError(
             f"Unexpected listActions response (missing 'totalActions'): {head}",
             answered=True,
         )
-    result = _call("listActions", {
-        "labels": [],
-        "offset": max(0, total - window),
-        "limit": window,
-        "includeOutputs": True,
-        "includeOutputLockingScripts": True,
-    })
-    actions = result.get("actions")
-    if not isinstance(actions, list):
-        raise MetaNetClientError(
-            f"Unexpected listActions response (missing 'actions'): {result}",
-            answered=True,
-        )
-    return [a for a in actions
-            if any(o.get("lockingScript") == locking_script for o in a.get("outputs") or [])]
+    depth = window
+    if isinstance(since_total, int):
+        depth = max(window, total - since_total + window)
+    depth = min(depth, SCAN_CAP, total)
+    # (start, end) pages: the tail read downward from the end, then the head
+    # read upward from the start, never a page twice.
+    pages = []
+    end = total
+    while end > total - depth:
+        pages.append((max(total - depth, end - LIST_PAGE), end))
+        end -= LIST_PAGE
+    begin = 0
+    while begin < min(depth, total - depth):
+        pages.append((begin, min(begin + LIST_PAGE, depth, total - depth)))
+        begin += LIST_PAGE
+    want = locking_script.lower()
+    for start, stop in pages:
+        result = _call("listActions", {
+            "labels": [],
+            "offset": start,
+            "limit": stop - start,
+            "includeOutputs": True,
+            "includeOutputLockingScripts": True,
+        })
+        actions = result.get("actions")
+        if not isinstance(actions, list):
+            raise MetaNetClientError(
+                f"Unexpected listActions response (missing 'actions'): {result}",
+                answered=True,
+            )
+        found = [a for a in actions if isinstance(a, dict) and any(
+            str(o.get("lockingScript", "")).lower() == want
+            for o in a.get("outputs") or [] if isinstance(o, dict))]
+        if found:
+            return found, total, depth
+    return [], total, depth
+
+
+def find_actions_paying(locking_script: str, window: int = 50) -> list[dict]:
+    """The matching actions among the wallet's newest ``window`` (both ends)."""
+    return scan_actions_paying(locking_script, window)[0]
 
 
 def internalize_action(

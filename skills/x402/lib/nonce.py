@@ -22,7 +22,7 @@ def generate_session_nonce() -> bytes:
 
     The reference's auth middleware (ts-stack) refuses an ``initialNonce``
     that does not decode to exactly 48 bytes, the length of its own
-    ``createNonce`` (16 random bytes and a 32-byte HMAC); the fleet's Rust
+    ``createNonce`` (16 random bytes and a 32-byte HMAC); the x402agency.com doors' Rust
     middleware accepts any length.  Only the nonce's creator ever verifies
     its HMAC half, and the helper never does, so 48 random bytes are the
     same on the wire.

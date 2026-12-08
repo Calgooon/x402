@@ -316,12 +316,42 @@ def cmd_auth(args):
     refund = import_served_refund(resp)
     if refund is not None:
         print(json.dumps({"refund": refund}, indent=2))
+        if not refund.get("accepted"):
+            print_err(f"The refund was not imported; it is saved. Import it with: {refund.get('command')}")
+            return 1
 
     # Return non-zero for server errors (5xx), but 0 for client errors (4xx)
     # since those are valid protocol responses (e.g. 402 Payment Required).
     if resp.status_code >= 500 or getattr(resp, "signature_verdict", "UNSIGNED") != "signed":
         return 1
     return 0
+
+
+def print_payment_outcome(resp) -> int:
+    """Print the payment's state and any refund; 1 if a refund was not imported."""
+    outcome = {}
+    if getattr(resp, "payment_state", None):
+        outcome["payment"] = resp.payment_state
+    if getattr(resp, "refund_result", None):
+        outcome["refund"] = resp.refund_result
+    if outcome:
+        print(json.dumps(outcome, indent=2))
+    refund = outcome.get("refund")
+    if refund and not refund.get("accepted"):
+        print_err(f"The refund was not imported; it is saved. Import it with: {refund.get('command')}")
+        return 1
+    return 0
+
+
+def print_open_records() -> None:
+    """Records a crash or a lost answer left open, each with its retry-payment command."""
+    from lib.payment import open_records_notice
+    try:
+        notice = open_records_notice()
+    except Exception:
+        return
+    if notice:
+        print_err(notice)
 
 
 def cmd_pay(args):
@@ -352,6 +382,7 @@ def cmd_pay(args):
         f"{C.BOLD}{method}{C.RESET} {C.CYAN}{url}{C.RESET}"
     )
 
+    print_open_records()
     try:
         resp = paid_request(
             method=method,
@@ -373,21 +404,23 @@ def cmd_pay(args):
         return 1
 
     print_response(resp)
+    failed = print_payment_outcome(resp)
 
-    if resp.status_code >= 500 or getattr(resp, "signature_verdict", "UNSIGNED") != "signed":
+    if failed or resp.status_code >= 500 or getattr(resp, "signature_verdict", "UNSIGNED") != "signed":
         return 1
     return 0
 
 
 def cmd_retry_payment(args):
-    """Replay a saved payment without creating a new transaction."""
+    """Present a saved payment again without creating a new transaction."""
     try:
-        response = retry_payment(args.file)
+        response = retry_payment(args.file, sign_whole=True if args.sign_multipart_whole else None)
     except (PaymentError, OSError, ValueError) as exc:
         print_err(str(exc))
         return 1
     print_response(response)
-    return int(response.status_code >= 400 or response.signature_verdict != "signed")
+    failed = print_payment_outcome(response)
+    return int(failed or response.status_code >= 400 or response.signature_verdict != "signed")
 
 
 def cmd_upload(args):
@@ -536,6 +569,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_retry = subparsers.add_parser("retry-payment", help="Replay a saved payment.")
     p_retry.add_argument("file", help="Saved payment JSON file.")
+    p_retry.add_argument(
+        "--sign-multipart-whole", action="store_true",
+        help="Sign a multipart content type whole, boundary included (the reference's form); "
+             "default: the X402_SIGN_MULTIPART_BOUNDARY switch at retry time.")
 
     # --- upload ---
     p_up = subparsers.add_parser(

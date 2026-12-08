@@ -19,6 +19,8 @@ Design decisions:
 
 import json
 import hashlib
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -107,9 +109,19 @@ def _session_path(server_url: str, client_identity_key: str) -> Path:
 
 def save_session(session: Session) -> Path:
     """Save a session to disk. Returns the file path."""
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    SESSION_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(SESSION_DIR, 0o700)
     path = _session_path(session.server_url, session.client_identity_key)
-    path.write_text(json.dumps(session.to_dict(), indent=2))
+    # Readable only by you, and written whole (a temporary file, then a rename).
+    fd, temporary = tempfile.mkstemp(dir=SESSION_DIR, prefix=".session-")
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(json.dumps(session.to_dict(), indent=2))
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
     return path
 
 
