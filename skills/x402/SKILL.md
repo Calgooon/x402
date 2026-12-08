@@ -1,6 +1,6 @@
 ---
 name: x402
-version: 1.1.4
+version: 1.1.5
 description: "Make BSV-authenticated or paid API requests. Use for: BRC-31 auth, 402 payment, BSV micropayments, x402, paid API calls. Requires a BRC-100 wallet (MetaNet Client at localhost:3321, or X402_WALLET_URL)."
 argument-hint: [URL or description of API to call]
 ---
@@ -151,13 +151,15 @@ Servers that support BRC-29 refunds will automatically return refund data when a
 
 The `discover` command shows which endpoints support refunds. The `pay` command output includes a `refund` block when a refund was received and internalized.
 
-If a paid response is lost, the helper retries the identical payment after 2, 5, and 10 seconds. Signed retryable 503 responses use a separate six-attempt bound and honour `Retry-After`. Signed 202 and retryable 503 waits are capped at the remaining quote window. Sends must start within the quote's five-minute window; each started request retains its 300-second response timeout. It never creates another payment for that quote. Unresolved calls retain `~/.x402/pending/<txid>.json` and print the txid and an exact `retry-payment` command while the window remains open. Use that command with the original wallet instead of starting another `pay` call. Signed `ERR_PAYMENT_REPLAYED` stops retries and removes the already-claimed payment file. Signed `ERR_QUOTE_EXPIRED` stops retries and retains the file marked `expired-unclaimed`, with the time, server code and message: the server may not have claimed this payment; the sats are yours if no service was delivered. Keep the file and recover with the server operator through the refund path or a later receipt query, then use `import-refund` when refund data is available. Local quote expiry also marks and retains the file without a retry command; other unconfirmed responses retain a terminal recovery record. Only signed HTTP 200 for the same payment, claimed replay, or an imported refund removes the pending file. Failed refund imports preserve and return the delivered response and print an `import-refund` command; use it with the original wallet to import the saved refund without resending the payment.
+Poll a job's `/status/{id}` with either `auth` or `pay`: both import a refund carried in any signed body, and print it in a `refund` block. Poll with one of them, never with plain `curl`: a door marks a deferred refund delivered once it has served it.
+
+**One payment per request.** Before the wallet is asked to pay, the helper writes what it is about to pay (request id, server, derivation prefix and suffix, satoshis, the wallet label `x402-request-<id>`) to `~/.x402/pending/<id>.json`; when the wallet answers, the transaction joins the record, renamed `<txid>.json`. The wallet's `createAction` is called at most once per request. If its answer is lost, the helper asks the wallet (`listActions` by that label) what it did, records the answer, and stops with the record's path; it never asks the wallet to pay again. A paid send waits up to 900 seconds for its answer (`X402_PAID_TIMEOUT`); a timeout re-presents the same payment, never a new one. What the helper does with each answer to a presented payment is the table in the README ("What the helper does with each answer"): a 402, a 409 or a 4xx stops it with the record kept and the txid named; a retryable 503 or a lost answer re-presents the same payment; a signed 200 closes the record into `~/.x402/closed/` for 30 days. Use the printed `retry-payment` command (same wallet) instead of starting another `pay` call. Failed refund imports preserve the delivered response and print an `import-refund` command.
 
 ## Payment Transport
 
 Payment is sent via `x-bsv-payment` header as JSON: `{"derivationPrefix":"...","derivationSuffix":"...","transaction":"<base64 BEEF>"}`. The client handles this automatically.
 
-**Transport:** Payment normally rides in the `x-bsv-payment` header. For payments larger than 8KB, the client uses BRC-105 multipart/form-data transport **when the server advertises it** (`x-bsv-payment-transports: multipart` on the 402); otherwise it keeps the payment in the header. Typical payments are ~2KB - well under the threshold - so header transport is what's used in practice. (No live x402agency.com agent currently advertises multipart.)
+**Transport:** Payment normally rides in the `x-bsv-payment` header. For payments larger than 8KB, the client uses BRC-105 multipart/form-data transport **when the server advertises it** (`x-bsv-payment-transports: multipart` on the 402); otherwise it keeps the payment in the header. Typical payments are ~2KB, so the header is the usual transport, but a wallet holding coins descended from large transactions can make a payment of megabytes, far past any CDN's header cap: multipart is the transport that carries it. Every x402agency.com agent advertises `x-bsv-payment-transports: header,multipart` on its 402 and reads BRC-105 multipart bodies, so the client's switch above 8KB does engage against them.
 
 ## Default Test Server
 

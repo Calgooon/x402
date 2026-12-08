@@ -1,0 +1,2 @@
+{"name":"x402-reference-check","private":true,"type":"module",
+ "dependencies":{"@bsv/sdk":"4.2.0","@bsv/auth-express-middleware":"2.4.0","@bsv/payment-express-middleware":"2.2.0","express":"5.1.0"}}

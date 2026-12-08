@@ -21,3 +21,22 @@ jobs:
         run: python3 -m pip install -r skills/x402/requirements.txt pytest
       - name: Run tests
         run: python3 -m pytest -q
+
+  reference:
+    # The helper against the reference's own auth and payment middleware
+    # (ts-stack 57c5f130 versions, pinned in scripts/reference-check/package-lock.json):
+    # a sign-in, a 402, a paid 200, a lost answer re-presented (409), and a
+    # payment over the multipart threshold under both signing forms.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install helper dependencies
+        run: python3 -m pip install -r skills/x402/requirements.txt
+      - name: Run the reference check
+        run: sh scripts/reference-check/run.sh

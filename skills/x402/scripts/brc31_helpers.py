@@ -105,6 +105,11 @@ def main():
             "headers": dict(resp.headers),
             "body": resp.text,
         }
+        # A status poll can carry a deferred refund the door serves once (issue #8).
+        from lib.refund import import_served_refund
+        refund = import_served_refund(resp)
+        if refund is not None:
+            result["refund"] = refund
         print(json.dumps(result, indent=2))
         if resp.signature_verdict != "signed":
             sys.exit(1)
@@ -128,6 +133,8 @@ def main():
             sys.exit(1)
         if hasattr(resp, "refund_result"):
             result["refund"] = resp.refund_result
+        if hasattr(resp, "payment_state"):
+            result["payment"] = resp.payment_state
         # Parse response body once for auto-detection
         body_parsed = None
         try:
@@ -135,20 +142,11 @@ def main():
         except Exception:
             pass
         # A no-payment status poll can also carry a deferred refund.
-        if not hasattr(resp, "refund_result") and isinstance(body_parsed, dict):
-            from lib.refund import parse_refund, process_refund
-            refund = parse_refund(body_parsed)
-            if refund:
-                try:
-                    refund_result = process_refund(refund)
-                    result["refund"] = {
-                        "processed": True,
-                        "accepted": refund_result.get("accepted", False),
-                        "satoshis": refund.satoshis,
-                        "txid": refund.txid,
-                    }
-                except Exception as exc:
-                    result["refund"] = {"processed": False, "error": str(exc)}
+        if not hasattr(resp, "refund_result") and not hasattr(resp, "payment_state"):
+            from lib.refund import import_served_refund
+            refund = import_served_refund(resp)
+            if refund is not None:
+                result["refund"] = refund
         # Detect action template — return for user confirmation, DON'T auto-execute
         try:
             if isinstance(body_parsed, dict):

@@ -30,7 +30,7 @@ import logging
 import requests as http_requests
 
 from lib.metanet import get_identity_key, MetaNetClientError
-from lib.nonce import generate_nonce, nonce_to_base64
+from lib.nonce import generate_nonce, nonce_to_base64, generate_session_nonce
 from lib.session import Session, save_session, load_session
 from lib.headers import AUTH_VERSION_VALUE
 
@@ -77,7 +77,7 @@ def do_handshake(server_url: str) -> Session:
     server_url = server_url.rstrip("/")
 
     # --- Step 1: generate client nonce ---
-    client_nonce_bytes = generate_nonce()
+    client_nonce_bytes = generate_session_nonce()
     client_nonce_b64 = nonce_to_base64(client_nonce_bytes)
 
     # --- Step 2: get our identity key ---

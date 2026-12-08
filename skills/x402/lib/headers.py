@@ -22,7 +22,10 @@ Header filtering rules (from TS SDK and Rust middleware):
     - Sort alphabetically by lowercase key.
 """
 
+
 from __future__ import annotations
+
+import os
 
 # ---------------------------------------------------------------------------
 # Constants — BRC-104 auth header names
@@ -46,7 +49,35 @@ AUTH_VERSION_VALUE = "0.1"
 # ---------------------------------------------------------------------------
 
 
-def filter_signable_headers(headers: dict[str, str]) -> list[tuple[str, str]]:
+# The one switch for the reference's multipart signing form.  OFF in 1.1.5.
+#
+# Off (today's form): a request's content-type is signed as its media type
+# only, "multipart/form-data", the boundary stripped.  The doors in
+# production read only this form.
+# On (the reference's form, as ts-stack's AuthFetch and bsv-rs 0.9's
+# AuthFetch sign): a multipart/form-data content type is signed WHOLE, its
+# boundary and parameters included; any other content type is still signed
+# as its media type.  Turn it on (X402_SIGN_MULTIPART_BOUNDARY=1) only for a
+# door that reads the whole form: the reference's middleware, or a fleet door
+# on the adapter release that reads both forms.
+SIGN_MULTIPART_BOUNDARY_ENV = "X402_SIGN_MULTIPART_BOUNDARY"
+
+
+def sign_whole_multipart_content_type() -> bool:
+    """Whether the reference's whole-content-type signing form is switched on."""
+    return os.environ.get(SIGN_MULTIPART_BOUNDARY_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def signed_content_type(value: str, whole_multipart: bool = False) -> str:
+    """The content-type value a request signature covers."""
+    media_type = value.split(";")[0].strip()
+    if whole_multipart and media_type.lower() == "multipart/form-data":
+        return value
+    return media_type
+
+
+def filter_signable_headers(headers: dict[str, str],
+                            whole_multipart: bool = False) -> list[tuple[str, str]]:
     """Filter and sort headers for BRC-31 signature.
 
     Rules (matching SimplifiedFetchTransport and Rust extract_signable_headers):
@@ -81,10 +112,10 @@ def filter_signable_headers(headers: dict[str, str]) -> list[tuple[str, str]]:
             result.append((lower, value))
             continue
 
-        # Include content-type but strip parameters (e.g. "; charset=utf-8").
+        # Include content-type but strip parameters (e.g. "; charset=utf-8"),
+        # except a multipart boundary under the reference's form (above).
         if lower == "content-type":
-            media_type = value.split(";")[0].strip()
-            result.append((lower, media_type))
+            result.append((lower, signed_content_type(value, whole_multipart)))
             continue
 
         # All other headers are silently excluded.

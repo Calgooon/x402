@@ -17,6 +17,19 @@ def generate_nonce() -> bytes:
     return os.urandom(32)
 
 
+def generate_session_nonce() -> bytes:
+    """48 random bytes for the handshake's ``initialNonce`` (the session nonce).
+
+    The reference's auth middleware (ts-stack) refuses an ``initialNonce``
+    that does not decode to exactly 48 bytes, the length of its own
+    ``createNonce`` (16 random bytes and a 32-byte HMAC); the fleet's Rust
+    middleware accepts any length.  Only the nonce's creator ever verifies
+    its HMAC half, and the helper never does, so 48 random bytes are the
+    same on the wire.
+    """
+    return os.urandom(48)
+
+
 def generate_nonce_base64() -> str:
     """Generate a nonce and return as base64 string."""
     return base64.b64encode(generate_nonce()).decode("ascii")
