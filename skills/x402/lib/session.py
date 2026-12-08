@@ -202,8 +202,9 @@ def clear_all_sessions() -> int:
 if __name__ == "__main__":
     from lib.nonce import generate_nonce_base64
 
-    url = "https://poc-server.dev-a3e.workers.dev"
-    identity_key = "02ce71d2f3a5a863ab5f2f12e52fdbaea2fba5ae9a212ac585dbb71608e218e40b"
+    # A local round trip of a session file; no network, a made-up door and key.
+    url = "https://door.example.test"
+    identity_key = "02" + "22" * 32
     client_key = "03" + "11" * 32
 
     # Create a session

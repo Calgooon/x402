@@ -13,7 +13,6 @@ is requesting payment.  This module:
 Reference implementations:
     - TS SDK: ``AuthFetch.handlePaymentAndRetry()`` + ``createPaymentContext()``
     - Rust:   ``middleware/payment.rs`` ``process_payment()`` (server side)
-    - Rust:   ``poc-server/src/lib.rs`` ``handle_paid()`` (server handler)
 
 Protocol:
     The payment JSON sent in the ``x-bsv-payment`` header:
@@ -46,7 +45,7 @@ log = logging.getLogger(__name__)
 # Payment key derivation protocol ID.
 # Matches the TS SDK AuthFetch.createPaymentContext() exactly:
 #   protocolID: [2, '3241645161d8']
-# The server (poc-server) internalizes via storage.babbage.systems with
+# A door internalizes the payment into its wallet with
 # protocol "wallet payment".  The hex string 3241645161d8 is the protocol
 # identifier that the wallet maps to "wallet payment" internally.
 PAYMENT_PROTOCOL = [2, "3241645161d8"]
@@ -109,9 +108,12 @@ PAID_ANSWERS = (
     ("Any other 4xx without a verified signature (a proxy's 413, a 401 the fresh handshake did not cure)",
      'Stops. Never pays again; names the txid and the record',
      'kept; `retry-payment` presents the same payment while the window is open'),
-    ('4xx `ERR_QUOTE_EXPIRED`',
-     'Stops; the door says it did not take the payment',
+    ('4xx `ERR_QUOTE_EXPIRED` to the first send of a payment',
+     'Stops; the door says the quote expired before it took the payment',
      'kept as `expired-unclaimed`'),
+    ('4xx `ERR_QUOTE_EXPIRED` to a payment presented again (after a lost answer, or by `retry-payment`)',
+     "Stops. Says the door may already have taken an earlier send (most doors check the quote before the payment), so you may have paid; never pays again; names the door's status or owed route if an earlier answer gave one, else the operator",
+     'kept as `expired-after-send`'),
     ('409, or `ERR_PAYMENT_REPLAYED` (x402agency.com doors: presented twice, or still being processed; reference: its wallet did not newly accept)',
      'Stops. After a send whose answer was lost: says the door took the first send, so you have paid and the answer was lost, and what to do',
      'kept as `replayed-unconfirmed`; `retry-payment` presents the same payment while the window is open'),
@@ -119,8 +121,8 @@ PAID_ANSWERS = (
      'Stops. Never pays again; names the txid and the record',
      'kept; `retry-payment` presents the same payment while the window is open'),
     ('Signed 202',
-     'Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows',
-     'kept'),
+     'Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows; keeps any `prediction_id`, `job_id`, `poll_url` or `owed_url` it names',
+     'kept, with those fields'),
     ('A signed body carrying `refund` or `excessRefund`',
      'Imports the refund into the wallet, then as 200 below',
      'closed; if the wallet does not accept the refund, kept open with an `import-refund` command and the command exits non-zero'),
@@ -131,7 +133,7 @@ PAID_ANSWERS = (
      "Stops. Never pays again; returns the answer and names the txid, the door's status, code and description, and the record, whenever the answer arrives",
      'kept as `terminal-unresolved`; `retry-payment` presents the same payment while the window is open'),
     ('The quote window closes before a final answer (sends used up, or a 202 or 503 still pending)',
-     "Stops. Names the door's last answer, or that none arrived; says the door may have taken the payment",
+     "Stops. Names the door's last answer, or that none arrived; if a send started, says the door may have taken the payment and names any status or owed route the door gave; if none started, says it was never presented",
      'kept as `window-closed`'),
 )
 
@@ -712,10 +714,24 @@ def prune_closed(now: float | None = None) -> int:
 
 
 OPEN_STATES = ("creating", "wallet-answer-lost", "presenting")
+# States that hold no transaction: retry-payment asks the wallet again, at any age.
+NO_TRANSACTION_STATES = ("creating", "wallet-answer-lost")
+
+
+def _actionable(record: dict) -> bool:
+    """retry-payment can still do something: the record holds no transaction
+    (the wallet can be asked again), or holds one whose quote window is open."""
+    state = record.get("state", "presenting")
+    if state not in OPEN_STATES:
+        return False
+    if state in NO_TRANSACTION_STATES and "payment" not in record:
+        return True
+    expires_at = record.get("expires_at")
+    return isinstance(expires_at, (int, float)) and time.time() < expires_at
 
 
 def open_records() -> list[tuple[Path, dict]]:
-    """Records a crash, a stop or a lost answer left in pending/ that still need you."""
+    """Records in pending/ that retry-payment can still act on (see _actionable)."""
     found = []
     if not PENDING_DIR.is_dir():
         return found
@@ -724,20 +740,35 @@ def open_records() -> list[tuple[Path, dict]]:
             record = json.loads(entry.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(record, dict) and record.get("state", "presenting") in OPEN_STATES:
+        if isinstance(record, dict) and _actionable(record):
             found.append((entry, record))
     return found
 
 
+def _record_amount(record: dict) -> str:
+    """'N sats to SERVER' from the record, or from a 1.1.4 record's payment and url."""
+    from urllib.parse import urlparse
+    sats = record.get("satoshis")
+    if sats is None:
+        sats = (record.get("payment") or {}).get("satoshis") if isinstance(record.get("payment"), dict) else None
+    server = record.get("server")
+    if not server and record.get("url"):
+        parsed = urlparse(record["url"])
+        server = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else None
+    parts = []
+    parts.append(f"{sats} sats" if sats is not None else "an amount not recorded")
+    parts.append(f"to {server}" if server else "to a door not recorded")
+    return " ".join(parts)
+
+
 def open_records_notice() -> str:
-    """One line per open record, with its retry-payment command. Empty if none."""
+    """One line per actionable record, with its retry-payment command. Empty if none."""
     lines = []
     for entry, record in open_records():
         lines.append(
             f"An earlier payment record is still open: {entry} (state "
-            f"{record.get('state', 'presenting')}, {record.get('satoshis')} sats to "
-            f"{record.get('server')}). Do not pay for that request again; check it with: "
-            f"{_recovery_command(entry, 'retry-payment')}")
+            f"{record.get('state', 'presenting')}, {_record_amount(record)}). Do not pay for "
+            f"that request again; check it with: {_recovery_command(entry, 'retry-payment')}")
     return "\n".join(lines)
 
 
@@ -772,14 +803,64 @@ def _last_answer(record: dict) -> str:
             f"HTTP {last.get('status')}" + (f" ({said})" if said else ""))
 
 
+# Fields a signed answer may carry that let the buyer find the job or the money
+# again (nano-banana's journal 202, veo, kling, claude, the owed routes).
+DOOR_ROUTE_KEYS = ("prediction_id", "job_id", "request_id", "claim_id",
+                   "poll_url", "status_url", "owed_url")
+
+
+def _keep_door_routes(record: dict, parsed) -> None:
+    """Keep what a signed answer says about where this request can be found."""
+    if not isinstance(parsed, dict):
+        return
+    from urllib.parse import urljoin
+    routes = dict(record.get("door_routes") or {})
+    for key in DOOR_ROUTE_KEYS:
+        value = parsed.get(key)
+        if isinstance(value, (str, int)) and str(value).strip():
+            value = str(value)[:300]
+            if key.endswith("_url"):
+                value = urljoin(record.get("url") or "", value)
+            routes[key] = value
+    if routes:
+        record["door_routes"] = routes
+
+
+def _door_routes_line(record: dict) -> str:
+    routes = record.get("door_routes") or {}
+    if not routes:
+        return ""
+    return "The door named this request: " + ", ".join(
+        f"{key} {value}" for key, value in routes.items()) + "."
+
+
+def _what_to_do(record: dict) -> str:
+    """Where the buyer goes next: the door's own route if it named one, else the operator."""
+    routes = record.get("door_routes") or {}
+    urls = [routes[key] for key in ("poll_url", "status_url", "owed_url") if key in routes]
+    if urls:
+        return (f"{_door_routes_line(record)} What to do: ask the door there ({' or '.join(urls)}), "
+                "with the same wallet identity; if it cannot answer, give the door's operator this "
+                "file's txid, derivation prefix and suffix.")
+    named = f"{_door_routes_line(record)} " if routes else ""
+    return (f"{named}What to do: give the door's operator this file's txid, derivation prefix and "
+            "suffix.")
+
+
 def _window_closed(record: dict, path: Path, reason: str) -> PaymentError:
     """The window closed with no final answer from the door. Never says 'unclaimed'."""
+    if record.get("sends", 0) > 0:
+        sent = ("The wallet made this payment and it was sent, so the door may have taken it. "
+                "No new payment was made, and none will be.")
+    else:
+        sent = ("The wallet made this payment, but it was never presented to the door: no send "
+                "started inside the window. The door holds no claim to it; its coins sit at the "
+                "door's derived key and come back only by the door's refund. No new payment was "
+                "made, and none will be.")
     message = (
         f"the quote window closed at {_when(record['expires_at'])} before the door gave a final "
-        f"answer; {_last_answer(record)}. The wallet made this payment and it was sent, so the door "
-        "may have taken it. No new payment was made, and none will be. Keep this file: it holds "
-        "the txid, derivation prefix and suffix. For a job, ask the door's status route; otherwise "
-        "give the door's operator this file's txid, derivation prefix and suffix.")
+        f"answer; {_last_answer(record)}. {sent} Keep this file: it holds the txid, derivation "
+        f"prefix and suffix. {_what_to_do(record)}")
     record.update(state="window-closed", terminal_at=time.time(), recovery_message=message)
     unsaved = _save_or_name(record, path)
     error = PaymentError(f"Payment {record['txid']}: {reason}; {message} Saved payment: {path}.{unsaved}")
@@ -787,7 +868,28 @@ def _window_closed(record: dict, path: Path, reason: str) -> PaymentError:
     return error
 
 
+def _expired_after_send(record: dict, path: Path, code=None, server_message=None) -> PaymentError:
+    """ERR_QUOTE_EXPIRED to a payment presented before: the door may have taken it."""
+    message = (
+        "the door answered that the quote expired, but this payment had been presented to it "
+        "before, and the door may already have taken that earlier send: most doors check the "
+        "quote before they look at the payment, so a door that took the first send answers "
+        "exactly this. You may have paid. No new payment was made, and none will be: do not pay "
+        "again for this request. Keep this file: it holds the txid, derivation prefix and "
+        f"suffix. {_what_to_do(record)}")
+    record.update(state="expired-after-send", terminal_at=time.time(),
+                  server_code=code, server_message=server_message,
+                  recovery_message=message)
+    unsaved = _save_or_name(record, path)
+    error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.{unsaved}")
+    log.error("%s", error)
+    return error
+
+
 def _expired_unclaimed(record: dict, path: Path, code=None, server_message=None) -> PaymentError:
+    """ERR_QUOTE_EXPIRED to the FIRST send of a payment: the door took nothing."""
+    if record.get("answer_lost") or record.get("sends", 0) > 1:
+        return _expired_after_send(record, path, code, server_message)
     message = (
         "the door answered that the quote expired, so it did not take this payment; "
         "the sats sit at the door's derived key and come back only by the door's refund: "
@@ -811,7 +913,8 @@ def _replayed(record: dict, path: Path, status: int, code, server_message) -> Pa
             "the answer to that send was lost on the way back. No new payment was made, and none "
             "will be. Keep this file: it holds the txid, derivation prefix and suffix. What to do: "
             "if the door has a status or owed route for this request, ask it there; otherwise give "
-            "the door's operator this file's txid, derivation prefix and suffix.")
+            "the door's operator this file's txid, derivation prefix and suffix."
+            + (f" {_door_routes_line(record)}" if record.get("door_routes") else ""))
     else:
         message = (
             f"the door answered {said}: it will not take this payment on this send (an earlier "
@@ -831,10 +934,11 @@ def _replayed(record: dict, path: Path, status: int, code, server_message) -> Pa
 def _unresolved(record: dict, path: Path, reason: str) -> PaymentError:
     """A stop. A door's own answer is never rewritten as an expired quote."""
     state = record.get("state")
-    if state in ("terminal-unresolved", "replayed-unconfirmed", "expired-unclaimed", "window-closed"):
+    if state in ("terminal-unresolved", "replayed-unconfirmed", "expired-unclaimed",
+                 "expired-after-send", "window-closed"):
         message = (f"Payment {record['txid']}: {reason}. Saved payment: {path}. "
                    f"{record.get('recovery_message', '')}")
-        if state != "expired-unclaimed" and state != "window-closed" and _window_open(record):
+        if state not in ("expired-unclaimed", "expired-after-send", "window-closed") and _window_open(record):
             message += f" {_retry_line(record, path)}"
     elif not _window_open(record):
         return _window_closed(record, path, reason)
@@ -943,10 +1047,13 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             if not (late_allowed and not late_used):
                 break
             # Once: the last send started inside the window and its answer never
-            # came.  The door answers the same payment from its claim or journal.
+            # came.  A journalling door (nano-banana) answers it from its journal;
+            # most doors answer ERR_QUOTE_EXPIRED, read as "may have taken it".
             late = late_used = True
         late_allowed = False
         started = time.time()
+        # Counted before the send: a send that fails may still have reached the door.
+        record["sends"] = record.get("sends", 0) + 1
         try:
             response = authenticated_request(
                 method=record["method"], url=record["url"],
@@ -956,8 +1063,10 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                 sign_whole_multipart_content_type=sign_whole,
                 _paid=True,
             )
-        except QuoteWindowClosed:
-            break                                   # nothing was sent
+        except QuoteWindowClosed as exc:
+            if not getattr(exc, "after_send", False):
+                record["sends"] -= 1                # nothing was sent on this try
+            break
         except Exception as exc:
             # The wallet has already broadcast. Local signing failures must
             # also retain the journal and can never restart payment creation.
@@ -1001,6 +1110,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                           if isinstance(parsed, dict) else None)
         record["last_answer"] = {"status": status, "signed": True, "code": code,
                                  "message": server_message}
+        _keep_door_routes(record, parsed)
         if 400 <= status < 500 and code == "ERR_QUOTE_EXPIRED":
             raise _expired_unclaimed(record, path, code, server_message)
         if status == 409 or (400 <= status < 500 and code == "ERR_PAYMENT_REPLAYED"):
@@ -1208,6 +1318,9 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None) -> requests.
     if sign_whole is None:
         sign_whole = sign_whole_multipart_content_type()
     record["state"] = "presenting"
+    # A record on disk may have been sent already (the save before a send is not
+    # undone by a crash), so the next send is never treated as the first.
+    record["sends"] = max(record.get("sends", 0), 1)
     return _send_pending(record, path, MAX_PAYMENT_ATTEMPTS, sign_whole)
 
 
@@ -1371,12 +1484,12 @@ if __name__ == "__main__":
 
     print("\n=== All local tests passed ===")
 
-    if len(sys.argv) > 1 and sys.argv[1] == "--live":
-        # Live test against poc-server's /paid endpoint
-        print("\n=== Live test: paid_request to poc-server ===")
-        poc_url = "https://poc-server.dev-a3e.workers.dev/paid"
+    if len(sys.argv) > 2 and sys.argv[1] == "--live":
+        # A real payment to a door you name: python3 -m lib.payment --live <url>
+        door_url = sys.argv[2]
+        print(f"\n=== Live test: paid_request to {door_url} ===")
         try:
-            resp = paid_request("POST", poc_url)
+            resp = paid_request("POST", door_url)
             print(f"Response: HTTP {resp.status_code}")
             print(f"Headers: {dict(resp.headers)}")
             print(f"Body: {resp.text[:500]}")

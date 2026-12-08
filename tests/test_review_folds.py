@@ -508,3 +508,166 @@ def test_claim8_wallet_lost_write_error_names_path_not_record(server, monkeypatc
         payment.paid_request("POST", URL, body='{"prompt": "private"}')
     err = capsys.readouterr().err
     assert str(writes[0]) in err and "private" not in err and "locking_script" not in err
+
+
+# --- Second look at 99edfc8: M3, S8 to S11 ---
+
+def _paid_sends(calls):
+    return len(calls) - 1                           # calls[0] is the quote
+
+
+def test_m3_quote_expired_after_a_lost_answer_may_have_been_taken(server):
+    """T7: read timeout at 900 s, then a signed 400 ERR_QUOTE_EXPIRED to the late send."""
+    outcomes, actions, calls, _, _, _ = server
+    outcomes.extend([_after(900, requests.ReadTimeout("slow job")),
+                     (400, {"code": "ERR_QUOTE_EXPIRED", "description": "quote gone"}, True)])
+    with pytest.raises(payment.PaymentError) as exc:
+        payment.paid_request("POST", URL)
+    words = str(exc.value)
+    assert "did not take" not in words and "come back only by the door's refund" not in words
+    assert "may already have taken" in words and "You may have paid" in words
+    assert "do not pay again" in words and "operator" in words and "Keep this file" in words
+    assert "retry-payment" not in words
+    _, record = _record()
+    assert record["state"] == "expired-after-send" and record["sends"] == 2
+    assert len(actions) == 1 and _paid_sends(calls) == 2
+
+
+def test_m3_quote_expired_names_the_route_an_earlier_answer_gave(server):
+    """A 202 that named a poll and owed route, then ERR_QUOTE_EXPIRED: say where to look."""
+    outcomes, actions, _, _, _, _ = server
+    outcomes.extend([(202, {"status": "processing", "job_id": "job-7", "poll_url": "/status/job-7",
+                            "owed_url": "/owed/n-7"}, True, {"Retry-After": "1"}),
+                     (400, {"code": "ERR_QUOTE_EXPIRED"}, True)])
+    with pytest.raises(payment.PaymentError) as exc:
+        payment.paid_request("POST", URL)
+    words = str(exc.value)
+    assert "may already have taken" in words and "did not take" not in words
+    assert "https://service.example.test/status/job-7" in words
+    assert "https://service.example.test/owed/n-7" in words and "job_id job-7" in words
+    assert len(actions) == 1
+
+
+def test_m3_first_send_quote_expired_still_says_not_taken(server):
+    outcomes, _, _, _, _, _ = server
+    outcomes.append((400, {"code": "ERR_QUOTE_EXPIRED"}, True))
+    with pytest.raises(payment.PaymentError, match="it did not take this payment"):
+        payment.paid_request("POST", URL)
+    assert _record()[1]["state"] == "expired-unclaimed"
+
+
+def test_m3_a_401_send_before_the_window_closed_counts_as_sent(server, monkeypatch):
+    """The 401's own send reached the door, though the fresh handshake's send never started."""
+    from lib import auth_request
+
+    outcomes, actions, calls, _, now, _ = server
+    real = auth_request.get_or_create_session
+
+    def late_handshake(*args, **kwargs):
+        if len(calls) > 1:
+            now[0] += 400                           # the fresh handshake ends after the window
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(auth_request, "get_or_create_session", late_handshake)
+    outcomes.append((401, {"code": "ERR_AUTH"}, False))
+    with pytest.raises(payment.PaymentError) as exc:
+        payment.paid_request("POST", URL)
+    _, record = _record()
+    assert record["state"] == "window-closed" and record["sends"] == 1
+    assert "it was sent" in str(exc.value) and "never presented" not in str(exc.value)
+    assert len(actions) == 1
+
+
+def test_s8_journal_202_on_the_late_send_is_kept_and_told(server):
+    """T8: timeout at 900 s, then nano-banana's journal 202; the window has closed."""
+    outcomes, actions, calls, _, _, _ = server
+    journal = {"status": "processing", "prediction_id": "pred-42", "poll_url": "/status/pred-42",
+               "retryable": True, "owed_url": "/owed/abc"}
+    outcomes.extend([_after(900, requests.ReadTimeout("slow job")),
+                     (202, journal, True, {"Retry-After": "5"})])
+    with pytest.raises(payment.PaymentError) as exc:
+        payment.paid_request("POST", URL)
+    words = str(exc.value)
+    _, record = _record()
+    assert record["state"] == "window-closed"
+    assert record["door_routes"] == {
+        "prediction_id": "pred-42", "poll_url": "https://service.example.test/status/pred-42",
+        "owed_url": "https://service.example.test/owed/abc"}
+    assert "prediction_id pred-42" in words
+    assert "https://service.example.test/status/pred-42" in words
+    assert "https://service.example.test/owed/abc" in words
+    assert len(actions) == 1 and _paid_sends(calls) == 2
+
+
+def _pending(name, record):
+    payment.PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    path = payment.PENDING_DIR / name
+    path.write_text(json.dumps(record))
+    return path
+
+
+def test_s9_notice_lists_only_actionable_records(server):
+    _, _, _, _, now, _ = server
+    url = "https://door.example.test/generate"
+    base = {"url": url, "expires_at": now[0] + 100, "payment": {"transaction": "AQID"},
+            "txid": "ab" * 32}
+    open_now = _pending("a.json", dict(base, state="presenting", satoshis=9,
+                                       server="https://door.example.test"))
+    stale = _pending("b.json", dict(base, state="presenting", expires_at=now[0] - 86400))
+    old_114 = _pending("c.json", dict(base, expires_at=now[0] - 86400))     # 1.1.4: no state
+    live_114 = _pending("d.json", base)                                      # 1.1.4, in window
+    lost = _pending("e.json", {"state": "wallet-answer-lost", "satoshis": 3, "url": url,
+                               "server": "https://door.example.test", "expires_at": now[0] - 86400})
+    creating = _pending("f.json", {"state": "creating", "url": url, "expires_at": now[0] - 86400})
+    closed_out = _pending("g.json", dict(base, state="window-closed"))
+    replayed = _pending("h.json", dict(base, state="replayed-unconfirmed"))
+    notice = payment.open_records_notice()
+    for listed in (open_now, live_114, lost, creating):
+        assert str(listed) in notice
+    for hidden in (stale, old_114, closed_out, replayed):
+        assert str(hidden) not in notice
+    assert "None" not in notice
+    assert "9 sats to https://door.example.test" in notice
+    assert "an amount not recorded to https://door.example.test" in notice
+
+
+def test_s10_window_closed_before_any_send_says_never_presented(server, monkeypatch):
+    """T6: the wallet answers at 301 s; no paid send starts."""
+    _, actions, calls, _, now, _ = server
+    real = payment.create_payment
+
+    def slow_wallet(*args, **kwargs):
+        now[0] += 301
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(payment, "create_payment", slow_wallet)
+    with pytest.raises(payment.PaymentError) as exc:
+        payment.paid_request("POST", URL)
+    words = str(exc.value)
+    assert "never presented to the door" in words and "it was sent" not in words
+    _, record = _record()
+    assert record["state"] == "window-closed" and record.get("sends", 0) == 0
+    assert len(actions) == 1 and _paid_sends(calls) == 0
+
+
+def test_s11_cli_pay_reports_an_open_record(server, monkeypatch, capsys):
+    """cli.py pay itself prints the notice before it pays (S6 had brc31_helpers only)."""
+    import cli
+    outcomes, _, calls, _, _, _ = server
+
+    def interrupted(**kwargs):
+        raise KeyboardInterrupt
+
+    real = payment.create_action
+    monkeypatch.setattr(payment, "create_action", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    path, record = _record()
+    assert record["state"] == "creating"
+    monkeypatch.setattr(payment, "create_action", real)
+    calls.clear()
+    outcomes.append(OK)
+    monkeypatch.setattr(cli, "print_response", lambda resp: None)
+    assert cli.cmd_pay(cli.build_parser().parse_args(["pay", "POST", URL])) == 0
+    err = capsys.readouterr().err
+    assert "still open" in err and str(path) in err and "retry-payment" in err

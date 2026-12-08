@@ -141,7 +141,9 @@ def test_lost_then_already_claimed(server):
     assert "retry-payment" in str(exc.value)
 
 
-def test_lost_then_quote_expired_unclaimed(server, caplog):
+def test_lost_then_quote_expired_may_have_been_taken(server, caplog):
+    """M3 (second look): most doors check the quote before the payment, so a
+    door that took the lost first send answers the re-present ERR_QUOTE_EXPIRED."""
     outcomes, actions, calls, sleeps, now, _ = server
     outcomes.extend([requests.Timeout("lost"),
                      (400, {"code": "ERR_QUOTE_EXPIRED", "message": "quote gone"}, True)])
@@ -149,18 +151,18 @@ def test_lost_then_quote_expired_unclaimed(server, caplog):
         payment.paid_request("POST", URL)
     path = payment.PENDING_DIR / f"{TXID}.json"
     saved = json.loads(path.read_text())
-    assert saved["state"] == "expired-unclaimed"
+    assert saved["state"] == "expired-after-send"
     assert saved["terminal_at"] == now[0]
     assert saved["server_code"] == "ERR_QUOTE_EXPIRED"
     assert saved["server_message"] == "quote gone"
-    for words in ("the quote expired", "it did not take this payment",
-                  "come back only by the door's refund", "keep this file",
-                  "operator", "import-refund"):
+    for words in ("the quote expired", "may already have taken", "You may have paid",
+                  "do not pay again", "Keep this file", "operator"):
         assert words in str(exc.value) and words in caplog.text
+    assert "did not take" not in str(exc.value)
     assert "retry-payment" not in str(exc.value)
     assert len(actions) == 1 and len(calls) == 3 and sleeps == [2]
     now[0] = saved["expires_at"]
-    with pytest.raises(payment.PaymentError, match="keep this file"):
+    with pytest.raises(payment.PaymentError, match="Keep this file"):
         payment.retry_payment(path)
     assert len(calls) == 3
 
@@ -380,11 +382,16 @@ def test_first_send_or_hand_retry_quote_expired_is_terminal(server, hand_retry):
             payment.retry_payment(path)
         else:
             payment.paid_request("POST", URL)
-    assert "it did not take this payment" in str(exc.value)
+    # Only a FIRST send answered ERR_QUOTE_EXPIRED is "did not take"; a hand
+    # retry presents a payment that was sent before (M3, second look).
+    if hand_retry:
+        assert "may already have taken" in str(exc.value) and "did not take" not in str(exc.value)
+    else:
+        assert "it did not take this payment" in str(exc.value)
     assert "retry-payment" not in str(exc.value)
     assert len(actions) == 1 and path.exists()
     saved = json.loads(path.read_text())
-    assert saved["state"] == "expired-unclaimed"
+    assert saved["state"] == ("expired-after-send" if hand_retry else "expired-unclaimed")
     assert saved["server_code"] == "ERR_QUOTE_EXPIRED"
     assert saved["server_message"] == "fresh quote"
 
