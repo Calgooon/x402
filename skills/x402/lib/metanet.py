@@ -46,8 +46,17 @@ COMMON_HEADERS = {
 
 
 class MetaNetClientError(Exception):
-    """Raised when MetaNet Client returns an error or is unreachable."""
-    pass
+    """Raised when MetaNet Client returns an error or is unreachable.
+
+    ``answered`` is True only when the wallet sent back an answer (an HTTP
+    error status or an error body): it refused, so nothing was done.  When
+    it is False the answer was lost (no connection, a timeout, a dropped
+    connection, an unreadable body) and the wallet may have acted.
+    """
+
+    def __init__(self, message: str, answered: bool = False):
+        super().__init__(message)
+        self.answered = answered
 
 
 def _call(method_name: str, params: dict, timeout: int = 30) -> dict:
@@ -80,8 +89,8 @@ def _call(method_name: str, params: dict, timeout: int = 30) -> dict:
         )
     except requests.ConnectionError as e:
         raise MetaNetClientError(
-            f"Cannot connect to MetaNet Client at {base}. "
-            "Is the application running?"
+            f"Cannot connect to MetaNet Client at {base} (or the connection "
+            "dropped). Is the application running?"
         ) from e
     except requests.Timeout as e:
         raise MetaNetClientError(
@@ -107,13 +116,15 @@ def _call(method_name: str, params: dict, timeout: int = 30) -> dict:
         error_msg = data.get("message") or data.get("error") or resp.text[:200]
         raise MetaNetClientError(
             f"MetaNet Client /{method_name} returned HTTP {resp.status_code}: "
-            f"{error_msg}"
+            f"{error_msg}",
+            answered=True,
         )
 
     # Some wallet errors come back as 200 with an error field
     if isinstance(data, dict) and data.get("error"):
         raise MetaNetClientError(
-            f"MetaNet Client /{method_name} error: {data['error']}"
+            f"MetaNet Client /{method_name} error: {data['error']}",
+            answered=True,
         )
 
     return data
@@ -233,6 +244,7 @@ def create_action(
     description: str,
     accept_delayed_broadcast: bool = False,
     randomize_outputs: bool = True,
+    labels: list[str] | None = None,
 ) -> dict:
     """Create a transaction via MetaNet Client.
 
@@ -260,14 +272,17 @@ def create_action(
         it to bytes. For BRC-29 payments, the caller should base64-encode the
         tx bytes for the x-bsv-payment header.
     """
-    result = _call("createAction", {
+    params = {
         "description": description,
         "outputs": outputs,
         "options": {
             "acceptDelayedBroadcast": accept_delayed_broadcast,
             "randomizeOutputs": randomize_outputs,
         },
-    }, timeout=120)
+    }
+    if labels:
+        params["labels"] = labels
+    result = _call("createAction", params, timeout=120)
 
     if "txid" not in result:
         raise MetaNetClientError(
@@ -297,6 +312,27 @@ def create_action(
         )
 
     return result
+
+
+def list_actions_by_label(label: str, limit: int = 10) -> list[dict]:
+    """Ask the wallet which actions carry ``label`` (BRC-100 ``listActions``).
+
+    Read-only.  Returns the wallet's action records (txid, satoshis, status,
+    description, outputs).
+    """
+    result = _call("listActions", {
+        "labels": [label],
+        "labelQueryMode": "any",
+        "includeOutputs": True,
+        "limit": limit,
+    })
+    actions = result.get("actions")
+    if not isinstance(actions, list):
+        raise MetaNetClientError(
+            f"Unexpected listActions response (missing 'actions'): {result}",
+            answered=True,
+        )
+    return actions
 
 
 def internalize_action(

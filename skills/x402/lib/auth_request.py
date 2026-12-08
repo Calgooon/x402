@@ -95,6 +95,7 @@ def authenticated_request(
     _allow_session_refresh: bool = True,
     timeout: float = 300,
     _deadline: float | None = None,
+    sign_whole_multipart_content_type: bool | None = None,
 ) -> _requests.Response:
     """Make an authenticated BRC-31 request.
 
@@ -203,7 +204,11 @@ def authenticated_request(
     # -----------------------------------------------------------------------
     # 5. Filter and sort signable headers
     # -----------------------------------------------------------------------
-    signable_headers = filter_signable_headers(headers)
+    if sign_whole_multipart_content_type is None:
+        from lib.headers import sign_whole_multipart_content_type as _switch
+        sign_whole_multipart_content_type = _switch()
+    signable_headers = filter_signable_headers(
+        headers, whole_multipart=sign_whole_multipart_content_type)
 
     # -----------------------------------------------------------------------
     # 6. Serialize the request into BRC-31 binary format
@@ -306,6 +311,7 @@ def authenticated_request(
             timeout=timeout,
             _deadline=_deadline,
             _allow_session_refresh=False,  # only retry once; avoid loops
+            sign_whole_multipart_content_type=sign_whole_multipart_content_type,
         )
 
     return response

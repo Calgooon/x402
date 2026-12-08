@@ -173,9 +173,50 @@ Storage costs $0.05 per GB-month with a 1,000-sat minimum per upload.
 
 All payment is automatic - no confirmation prompts for typical micropayments (1–100,000 sats).
 
+## Status
+
+| Version | State |
+|:--|:--|
+| **1.1.5** | Current. One payment per request, recorded before the wallet is called. |
+| 1.1.3, 1.1.4 | Superseded. Update. |
+| 1.1.2 and older | Superseded. **Update before the next payment.** |
+
+Installed copies update from the manifest's `version`: run `/plugin marketplace update calgooon-x402`, then `/plugin update x402@calgooon-x402` (or reinstall).
+
+## One payment per request
+
+Before the wallet is asked to pay, the helper writes down what it is about to pay: the request's id, the server and its identity key, the derivation prefix and suffix, the satoshis, and a wallet label `x402-request-<id>`. The record is `~/.x402/pending/<id>.json`, readable only by you. The helper then calls the wallet's `createAction` once. When the wallet answers, the transaction joins the record, which is renamed `~/.x402/pending/<txid>.json`, and the payment is presented to the door.
+
+**No path calls `createAction` twice for one request.** If the wallet's answer is lost (a timeout, a dropped connection), the helper asks the wallet what it did (BRC-100 `listActions` by the request's label), writes the answer into the record (the txid and its status, "no such action", or "the wallet could not be asked") and stops, printing the record's path. A transaction the helper never received cannot be presented, so a payment the wallet made in that moment is not presented again; the record holds the txid, prefix and suffix the door's operator needs to take or return it. `retry-payment <record>` on such a record only asks the wallet again. A wallet refusal (an error answer) that the wallet confirms (no action under the label) closes the record as `wallet-refused`: nothing was paid.
+
+Every send of a presented payment carries the same bytes, re-signed. Each send waits up to 900 seconds for its answer (`X402_PAID_TIMEOUT`, in seconds), because a generation job can take minutes; a timeout re-presents the same payment, never a new one. Sends start only within the quote's five-minute window.
+
+### What the helper does with each answer
+
+| The door's answer to a presented payment | What the helper does | The record |
+|:--|:--|:--|
+| No answer (connection error, timeout), or an answer without a body or a verified signature | Presents the SAME payment again after 2, 5 and 10 s, inside the quote window | kept |
+| 401 | One fresh handshake, then the SAME payment | kept |
+| Any 402 (signed or not) | Stops. Never pays again; names the txid and the record | kept; `retry-payment` presents the same payment |
+| 409, or `ERR_PAYMENT_REPLAYED` (fleet: presented twice; reference: its wallet did not newly accept) | Stops. Tells the caller the payment's state | kept as `replayed-unconfirmed` |
+| 4xx `ERR_QUOTE_EXPIRED` | Stops | kept as `expired-unclaimed` |
+| Signed 503 with `retryable: true`, or `ERR_PAYMENT_UNAVAILABLE`, or `ERR_HEADER_SERVICE_UNAVAILABLE` | Presents the SAME payment again after `Retry-After` (5 s without it), up to six sends | kept |
+| Signed 202 | Presents the SAME payment again after `Retry-After`, inside the quote window | kept |
+| A signed body carrying `refund` or `excessRefund` | Imports the refund into the wallet, then as 200 below | closed; kept open with an `import-refund` command if the import fails |
+| Signed 200 | Returns the answer | closed: moved to `~/.x402/closed/`, kept 30 days |
+| Any other signed status: 400 (`ERR_PAYMENT_INVALID`, `ERR_INVALID_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_MALFORMED_PAYMENT`, `ERR_PAYMENT_FAILED`), 413, another 5xx, 201 | Stops. Returns the answer; names the txid and the record | kept as `terminal-unresolved` |
+
+The codes are read under both the fleet's names and the reference middleware's (`@bsv/payment-express-middleware`): `ERR_PAYMENT_INVALID` and `ERR_INVALID_PAYMENT` are the same row, and a 409 is a stop under either door, because the fleet sends it for a payment presented twice and the reference sends it when its wallet did not newly accept the payment. A record is never deleted on a 409: if the door did not take the coins, the record is how they are found. A stopped record names its txid; `retry-payment` presents the same payment again by hand where the table allows it, and `import-refund` imports a refund saved from a failed import. A signed 200 or an imported refund closes the record: it moves to `~/.x402/closed/<txid>.json` and is kept 30 days for your own audit (to match a wallet history line or a door's receipt to a request), then pruned on the next paid request. Thirty days outlasts every door's job and status window and a monthly reconciliation without letting the folder grow without bound.
+
 ## Refunds
 
-If a paid response is lost, the helper retries the identical payment up to three times after 2, 5, and 10 seconds. Signed retryable 503 responses use a separate six-attempt bound and honour `Retry-After`. Signed 202 and retryable 503 waits are capped at the remaining quote window. Each send must start within the quote's five-minute window; a started request retains its full 300-second response timeout so slow work can finish. It never pays twice for that quote. Before sending, it saves the payment and request in `~/.x402/pending/<txid>.json`. Unresolved calls report the txid and an exact `retry-payment` command while the window remains open. A signed `ERR_PAYMENT_REPLAYED` refusal stops retries and removes the file because the payment was already claimed for service or refund. A signed `ERR_QUOTE_EXPIRED` refusal stops retries and keeps the file marked `expired-unclaimed` with the time, server code and message: the quote expired; the server may not have claimed this payment; the sats are yours if no service was delivered; keep this file and recover with the server operator using its saved payment details through the refund path or a later receipt query, then use `import-refund` when refund data is available. Local quote expiry also retains and marks the file, without an unusable retry command. Other unconfirmed responses retain a terminal recovery record. A signed HTTP 200 for the same payment or successfully imported refund removes the file. If refund import fails, the response is returned and saved in the pending file, with an `import-refund` command to recover the refund without resending the payment.
+A refund in any signed body is imported into the wallet: on the paid answer itself, and on a later poll of a job's `/status/{id}` with either `auth` or `pay`. A door marks a deferred refund delivered once it has served it, so poll with the helper, not with plain `curl`. A refund the wallet does not accept is saved, with an `import-refund` command.
+
+## Multipart payments
+
+A payment normally rides in the `x-bsv-payment` header. When the payment JSON is over 8,192 bytes and the 402 advertises `x-bsv-payment-transports: header,multipart`, it goes in a `multipart/form-data` body instead (the BRC-105 multipart amendment): part `x-bsv-payment` (`application/json`) first, then the request's own body as part `body` with its content type. A wallet holding coins descended from large transactions can make a payment of megabytes, and a CDN caps request headers; every x402agency.com agent advertises and reads multipart.
+
+**The signing switch, `X402_SIGN_MULTIPART_BOUNDARY` (off in 1.1.5).** Off, the request signature covers the content type's media type only, `multipart/form-data`, as today's doors expect. On (`X402_SIGN_MULTIPART_BOUNDARY=1`), a `multipart/form-data` content type is signed whole, boundary included, which is the reference's form (ts-stack's `AuthFetch` and the auth middleware, and bsv-rs 0.9's `AuthFetch`); every other content type is still signed as its media type. It stays off because the doors in production read only the media-type form until they move to the adapter's next release, which reads both. It flips to on by default in the helper release that follows every x402agency.com door serving that adapter release. Either way the bytes on the wire are the same; only what the signature covers differs.
 
 ## Wallet selection and sessions
 
@@ -195,9 +236,13 @@ Then `session --clear-all` lists the filenames and deletes all wallets' sessions
 
 ## Development
 
-Run checks with `python3 -m pytest -q`. Regenerate the Available Services table from the live registry with `python3 scripts/gen_services.py`; do not edit the generated table by hand.
+Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the permanent count: for every answer in the table above, in header and multipart mode, exactly one `createAction` per request. `scripts/reference-check/` runs the helper against the reference's own auth and payment middleware (`@bsv/auth-express-middleware` 2.4.0, `@bsv/payment-express-middleware` 2.2.0, `@bsv/sdk` 4.2.0, the versions at ts-stack `57c5f130`): a sign-in, a 402, a paid 200, a lost answer re-presented and answered 409, and a payment over the multipart threshold. CI runs it as the `reference` job; locally, `scripts/reference-check/run.sh`. Regenerate the Available Services table from the live registry with `python3 scripts/gen_services.py`; do not edit the generated table by hand.
 
 ## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
+
+- **1.1.5** - One payment per request, recorded before the wallet is called; a lost wallet answer is asked of the wallet by label and never paid again; a 409 keeps the record; signed `ERR_HEADER_SERVICE_UNAVAILABLE` re-presents the same payment; a 200 closes the record for 30 days; paid sends wait 900 s; `auth` imports served refunds; the reference's multipart signing form behind `X402_SIGN_MULTIPART_BOUNDARY` (off).
 
 - **1.1.4** - Honour Retry-After on signed 503 payment-unavailable or retryable responses, reusing the identical payment and retaining expired recovery records. Both signed 202 and retryable 503 waits are capped at the remaining quote window and retain an expired-unclaimed record at expiry. Signed retryable 503s have a separate six-attempt bound, independent of the ordinary retry budget; exhaustion keeps the record for `retry-payment`.
 

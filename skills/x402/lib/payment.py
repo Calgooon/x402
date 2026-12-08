@@ -36,7 +36,7 @@ import tempfile
 from pathlib import Path
 from email.utils import parsedate_to_datetime
 
-from lib.metanet import get_public_key, create_action
+from lib.metanet import get_public_key, create_action, list_actions_by_label
 from lib.auth_request import authenticated_request
 from lib.handshake import get_or_create_session
 
@@ -59,6 +59,66 @@ PAYMENT_BACKOFF = (2, 5, 10)
 MAX_UNAVAILABLE_ATTEMPTS = 6
 QUOTE_WINDOW = 300
 PENDING_DIR = Path.home() / ".x402" / "pending"
+
+# How long one paid send waits for its answer.  A generation job (an image,
+# a video) can run for minutes; a timeout here never makes a new payment, it
+# only re-presents the same one, so the wait is long (issue #7).  Override
+# with X402_PAID_TIMEOUT (seconds).
+PAID_RESPONSE_TIMEOUT = 900
+
+# A served payment's record is closed, not deleted: it moves to
+# ~/.x402/closed/ and is kept this long for the caller's own audit (to match
+# a wallet history line or a door's receipt to a request).  Thirty days
+# outlasts every door's job and status window (24 to 72 hours) and a monthly
+# reconciliation, and keeps the folder from growing without bound.
+CLOSED_RETENTION_SECONDS = 30 * 24 * 3600
+
+# Every payment's wallet action carries this label, and one more naming the
+# request, so the wallet can be asked what it did when its answer is lost.
+PAYMENT_LABEL = "x402-payment"
+REQUEST_LABEL_PREFIX = "x402-request-"
+
+# Signed 503 codes that mean "the same payment will work later".
+RETRY_SAME_CODES = (
+    "ERR_PAYMENT_UNAVAILABLE",          # claim ledger down (fleet and reference)
+    "ERR_HEADER_SERVICE_UNAVAILABLE",   # the door's header service did not answer
+)
+
+# What the helper does with each answer to a PRESENTED payment.  One row per
+# case, in the order the code tests them.  README.md carries this same table
+# (tests/test_one_payment.py compares them).  No row calls createAction.
+PAID_ANSWERS = (
+    ("No answer (connection error, timeout), or an answer without a body or a verified signature",
+     "Presents the SAME payment again after 2, 5 and 10 s, inside the quote window",
+     "kept"),
+    ("401",
+     "One fresh handshake, then the SAME payment",
+     "kept"),
+    ("Any 402 (signed or not)",
+     "Stops. Never pays again; names the txid and the record",
+     "kept; `retry-payment` presents the same payment"),
+    ("409, or `ERR_PAYMENT_REPLAYED` (fleet: presented twice; reference: its wallet did not newly accept)",
+     "Stops. Tells the caller the payment's state",
+     "kept as `replayed-unconfirmed`"),
+    ("4xx `ERR_QUOTE_EXPIRED`",
+     "Stops",
+     "kept as `expired-unclaimed`"),
+    ("Signed 503 with `retryable: true`, or `ERR_PAYMENT_UNAVAILABLE`, or `ERR_HEADER_SERVICE_UNAVAILABLE`",
+     "Presents the SAME payment again after `Retry-After` (5 s without it), up to six sends",
+     "kept"),
+    ("Signed 202",
+     "Presents the SAME payment again after `Retry-After`, inside the quote window",
+     "kept"),
+    ("A signed body carrying `refund` or `excessRefund`",
+     "Imports the refund into the wallet, then as 200 below",
+     "closed; kept open with an `import-refund` command if the import fails"),
+    ("Signed 200",
+     "Returns the answer",
+     "closed: moved to `~/.x402/closed/`, kept 30 days"),
+    ("Any other signed status: 400 (`ERR_PAYMENT_INVALID`, `ERR_INVALID_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_MALFORMED_PAYMENT`, `ERR_PAYMENT_FAILED`), 413, another 5xx, 201",
+     "Stops. Returns the answer; names the txid and the record",
+     "kept as `terminal-unresolved`"),
+)
 
 
 class Payment(dict):
@@ -373,51 +433,16 @@ def build_p2pkh_script(pubkey_hex: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def create_payment(
-    derivation_prefix: str,
-    server_identity_key: str,
-    satoshis: int,
-    server_url: str = "",
-) -> dict:
-    """Create a BRC-29 payment.
+def new_derivation_suffix() -> str:
+    """A random base64 derivation suffix, as the TS SDK draws one."""
+    return base64.b64encode(os.urandom(32)).decode("ascii")
 
-    Derives a payment key, builds a P2PKH output, creates a transaction
-    via MetaNet Client, and packages everything into the payment JSON
-    structure expected by the server.
 
-    Args:
-        derivation_prefix:  From the server's 402 response header.
-        server_identity_key: Server's identity public key (66-char hex).
-        satoshis:           Amount to pay.
-        server_url:         For the transaction description (cosmetic).
-
-    Returns:
-        Dict with keys:
-            - ``derivationPrefix``: echoed from the 402 response
-            - ``derivationSuffix``: client-generated UUID
-            - ``transaction``:      base64-encoded BEEF transaction
-
-    Raises:
-        PaymentError: if key derivation, script building, or tx creation fails.
-    """
-    # Step 1: Generate a random derivation suffix.
-    # The storage server requires this to be a valid base64 string.
-    # The TS SDK uses a random base64 value (not UUID).
-    derivation_suffix = base64.b64encode(os.urandom(32)).decode("ascii")
-
-    log.info(
-        "Creating payment: %d sats to %s... (prefix=%s..., suffix=%s)",
-        satoshis,
-        server_identity_key[:16],
-        derivation_prefix[:16],
-        derivation_suffix[:8],
-    )
-
-    # Step 2: Derive the payment public key.
-    # The TS SDK uses:
-    #   protocolID: [2, '3241645161d8']
-    #   keyID: `${derivationPrefix} ${derivationSuffix}`
-    #   counterparty: serverIdentityKey
+def payment_locking_script(derivation_prefix: str, derivation_suffix: str,
+                           server_identity_key: str) -> str:
+    """Derive the BRC-29 payee key and return its P2PKH locking script (hex)."""
+    # The TS SDK uses protocolID [2, '3241645161d8'],
+    # keyID `${derivationPrefix} ${derivationSuffix}`, counterparty = server key.
     key_id = f"{derivation_prefix} {derivation_suffix}"
     try:
         payment_pubkey = get_public_key(
@@ -428,16 +453,44 @@ def create_payment(
         )
     except Exception as e:
         raise PaymentError(f"Failed to derive payment public key: {e}") from e
-
     log.debug("Derived payment pubkey: %s", payment_pubkey)
+    return build_p2pkh_script(payment_pubkey)
 
-    # Step 3: Build P2PKH locking script from the derived pubkey.
-    locking_script = build_p2pkh_script(payment_pubkey)
-    log.debug("P2PKH locking script: %s", locking_script)
 
-    # Step 4: Create the transaction via MetaNet Client.
-    # Matches TS SDK AuthFetch.createPaymentContext():
-    #   wallet.createAction({ outputs: [{satoshis, lockingScript, ...}], ... })
+def create_payment(
+    derivation_prefix: str,
+    server_identity_key: str,
+    satoshis: int,
+    server_url: str = "",
+    derivation_suffix: str | None = None,
+    locking_script: str | None = None,
+    labels: list[str] | None = None,
+) -> dict:
+    """Create a BRC-29 payment: ONE call to the wallet's ``createAction``.
+
+    Derives a payment key, builds a P2PKH output, creates a transaction
+    via the wallet, and packages everything into the payment JSON
+    structure expected by the server.  ``paid_request`` journals the
+    suffix, script and label before it calls this; direct callers that
+    pass nothing get a fresh suffix, as before.
+
+    Returns:
+        Dict with keys ``derivationPrefix``, ``derivationSuffix`` and
+        ``transaction`` (base64 Atomic BEEF), plus ``.txid``.
+
+    Raises:
+        PaymentError: if key derivation, script building, or tx creation fails.
+    """
+    if derivation_suffix is None:
+        derivation_suffix = new_derivation_suffix()
+    log.info(
+        "Creating payment: %d sats to %s... (prefix=%s..., suffix=%s)",
+        satoshis, server_identity_key[:16], derivation_prefix[:16], derivation_suffix[:8],
+    )
+    if locking_script is None:
+        locking_script = payment_locking_script(
+            derivation_prefix, derivation_suffix, server_identity_key)
+
     description = f"BRC-29 payment: {satoshis} sats"
     if server_url:
         description += f" to {server_url}"
@@ -452,6 +505,7 @@ def create_payment(
             description=description,
             accept_delayed_broadcast=False,
             randomize_outputs=False,
+            labels=labels,
         )
     except Exception as e:
         raise PaymentError(f"Failed to create payment transaction: {e}") from e
@@ -465,25 +519,14 @@ def create_payment(
         )
 
     log.info("Payment tx created: txid=%s, size=%d bytes", txid, len(tx_bytes))
-
-    # Step 5: Base64-encode the transaction.
     tx_b64 = base64.b64encode(tx_bytes).decode("ascii")
-
-    # Step 6: Build the payment JSON (camelCase keys to match server expectation).
-    # NOTE: no senderIdentityKey -- identity comes from BRC-31 auth context.
+    # camelCase keys to match the server; no senderIdentityKey (BRC-31 carries it).
     payment = Payment({
         "derivationPrefix": derivation_prefix,
         "derivationSuffix": derivation_suffix,
         "transaction": tx_b64,
     })
     payment.txid = txid
-
-    log.debug(
-        "Payment JSON: prefix=%s..., suffix=%s, tx_b64_len=%d",
-        derivation_prefix[:16],
-        derivation_suffix[:8],
-        len(tx_b64),
-    )
     return payment
 
 
@@ -548,6 +591,17 @@ def _recovery_command(path: Path, command: str) -> str:
     return shlex.join([sys.executable, str(helper), command, str(path)])
 
 
+def _closed_dir() -> Path:
+    return PENDING_DIR.parent / "closed"
+
+
+def _paid_timeout() -> float:
+    try:
+        return max(1.0, float(os.environ.get("X402_PAID_TIMEOUT", PAID_RESPONSE_TIMEOUT)))
+    except ValueError:
+        return PAID_RESPONSE_TIMEOUT
+
+
 def _save_pending(record: dict, path: Path | None = None) -> Path:
     """Persist payment bytes and request before sending, readable only by the payer."""
     path = path or PENDING_DIR / (record["txid"] + ".json")
@@ -564,6 +618,47 @@ def _save_pending(record: dict, path: Path | None = None) -> Path:
     return path
 
 
+def _close_record(record: dict, path: Path, state: str, status: int | None = None) -> Path | None:
+    """Move a finished record out of pending/, keeping it for the audit window."""
+    closed = _closed_dir()
+    try:
+        closed.mkdir(parents=True, exist_ok=True, mode=0o700)
+        record.update(state=state, closed_at=time.time(), closed_status=status)
+        record.pop("body", None)  # the request bytes are no longer needed
+        target = _save_pending(record, closed / path.name)
+        path.unlink(missing_ok=True)
+        return target
+    except OSError as exc:
+        log.warning("Could not close payment record %s: %s", path, exc)
+        path.unlink(missing_ok=True)
+        return None
+
+
+def prune_closed(now: float | None = None) -> int:
+    """Delete closed records older than CLOSED_RETENTION_SECONDS. Returns the count."""
+    closed = _closed_dir()
+    if not closed.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    removed = 0
+    for entry in closed.glob("*.json"):
+        try:
+            if now - json.loads(entry.read_text()).get("closed_at", now) > CLOSED_RETENTION_SECONDS:
+                entry.unlink()
+                removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed
+
+
+def _state(response, record: dict, path: Path, message: str) -> None:
+    """Attach the payment's state to a returned response, for the caller."""
+    response.payment_state = {
+        "txid": record.get("txid"), "state": record.get("state", "presented"),
+        "record": str(path), "message": message,
+    }
+
+
 def _expired_unclaimed(record: dict, path: Path, code=None, server_message=None) -> PaymentError:
     message = (
         "the quote expired; the server may not have claimed this payment; "
@@ -574,6 +669,23 @@ def _expired_unclaimed(record: dict, path: Path, code=None, server_message=None)
     record.update(state="expired-unclaimed", terminal_at=time.time(),
                   server_code=code, server_message=server_message,
                   recovery_message=message)
+    _save_pending(record, path)
+    error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.")
+    log.error("%s", error)
+    return error
+
+
+def _replayed(record: dict, path: Path, status: int, code, server_message) -> PaymentError:
+    message = (
+        f"the door answered HTTP {status} {code or ''}".rstrip() + ": it will not take this payment "
+        "on this send. Either an earlier send of this same payment was taken (its answer was lost: "
+        "for a job, poll the door's status route; any refund comes there), or the door's wallet did "
+        "not accept it (the reference door's 409). No new payment was made, and none will be. "
+        "Keep this file: it holds the txid, derivation prefix and suffix the operator needs "
+        "to find the payment or refund it."
+    )
+    record.update(state="replayed-unconfirmed", terminal_at=time.time(), server_code=code,
+                  server_status=status, server_message=server_message, recovery_message=message)
     _save_pending(record, path)
     error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.")
     log.error("%s", error)
@@ -616,8 +728,12 @@ def import_refund(path: str | Path) -> dict:
 
 
 def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Response:
-    """Re-sign the same payment and body, without ever asking for another quote."""
+    """Re-sign the same payment and body, without ever asking for another quote.
+
+    Implements PAID_ANSWERS.  Nothing here can reach createAction.
+    """
     body = base64.b64decode(record["body"]) if record["body"] is not None else None
+    sign_whole = bool(record.get("sign_whole_multipart_content_type", False))
     last_error = "quote window expired"
     retry_after = None
     ordinary_retries = 0
@@ -649,8 +765,9 @@ def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Respon
             response = authenticated_request(
                 method=record["method"], url=record["url"],
                 headers=dict(record["headers"]), body=body,
-                timeout=300,
+                timeout=_paid_timeout(),
                 _deadline=record["expires_at"],
+                sign_whole_multipart_content_type=sign_whole,
             )
         except Exception as exc:
             # The wallet has already broadcast. Local signing failures must
@@ -668,17 +785,17 @@ def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Respon
         except ValueError:
             parsed = None
         code = parsed.get("code") if isinstance(parsed, dict) else None
+        server_message = (parsed.get("message", parsed.get("description"))
+                          if isinstance(parsed, dict) else None)
         if 400 <= response.status_code < 500 and code == "ERR_QUOTE_EXPIRED":
-            raise _expired_unclaimed(record, path, code, parsed.get("message", parsed.get("description")))
-        if 400 <= response.status_code < 500 and code == "ERR_PAYMENT_REPLAYED":
-            path.unlink(missing_ok=True)
-            raise PaymentError(
-                f"Payment {record['txid']}: already claimed; the service was delivered "
-                "to the first request or will be refunded. No payment remains to retry.")
+            raise _expired_unclaimed(record, path, code, server_message)
+        if response.status_code == 409 or (
+                400 <= response.status_code < 500 and code == "ERR_PAYMENT_REPLAYED"):
+            raise _replayed(record, path, response.status_code, code, server_message)
         if response.status_code == 402:
             raise _unresolved(record, path, "paid request returned HTTP 402; no new payment created")
         unavailable = response.status_code == 503 and isinstance(parsed, dict) and (
-            code == "ERR_PAYMENT_UNAVAILABLE" or parsed.get("retryable") is True
+            code in RETRY_SAME_CODES or parsed.get("retryable") is True
         )
         if response.status_code == 202 or unavailable:
             last_error = "payment unavailable" if unavailable else "payment outcome still pending"
@@ -724,20 +841,97 @@ def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Respon
                 }
                 log.error("Payment %s: %s. Saved response: %s. Import by hand: %s",
                           record["txid"], error, path, command)
+                _state(response, record, path, error)
                 return response
         if response.status_code == 200 or refund:
-            path.unlink(missing_ok=True)
+            state = "refunded" if refund else "delivered"
+            closed = _close_record(record, path, state, response.status_code)
+            _state(response, record, closed or path, f"payment {state}; record closed")
         else:
             record.update(state="terminal-unresolved", terminal_at=time.time(),
                           recovery_message="The server did not confirm delivery or refund; keep this file "
                           "and contact the server operator for recovery through the refund path or a later receipt query.",
-                          server_code=code,
-                          server_message=parsed.get("message", parsed.get("description"))
-                          if isinstance(parsed, dict) else None)
+                          server_code=code, server_status=response.status_code,
+                          server_message=server_message)
             _save_pending(record, path)
-            _unresolved(record, path, f"returned signed HTTP {response.status_code}")
+            error = _unresolved(record, path, f"returned signed HTTP {response.status_code}")
+            _state(response, record, path, str(error))
         return response
     raise _unresolved(record, path, f"identical-payment retries exhausted: {last_error}")
+
+
+# ---------------------------------------------------------------------------
+# The record written BEFORE the wallet is asked to pay
+# ---------------------------------------------------------------------------
+
+_SPENT_STATUSES = {"completed", "unproven", "sending", "unprocessed"}
+
+
+def _ask_wallet(record: dict) -> str:
+    """Ask the wallet (listActions by the request's label) what it did. Read-only.
+
+    Updates ``record`` and returns one line saying what is known.
+    """
+    try:
+        actions = list_actions_by_label(record["label"])
+    except Exception as exc:
+        record.update(wallet_asked_at=time.time(), wallet_answer="unavailable")
+        return (f"the wallet could not be asked what it did ({type(exc).__name__}); "
+                "whether it made this payment is UNKNOWN")
+    record.update(wallet_asked_at=time.time())
+    if not actions:
+        record.update(wallet_answer="none")
+        return f"the wallet reports no action under label {record['label']}: it made no payment"
+    action = actions[0]
+    txid = action.get("txid")
+    status = action.get("status", "unknown")
+    record.update(wallet_answer="found", txid=txid, wallet_status=status,
+                  wallet_actions=len(actions))
+    spent = ("its inputs are spent and the payment output pays the door's derived key"
+             if status in _SPENT_STATUSES else "it was not broadcast")
+    return (f"the wallet made payment {txid} (status {status}; {spent}), but its answer was lost "
+            "before the transaction reached the helper, so it was never presented to the door")
+
+
+def _wallet_failed(record: dict, path: Path, exc: Exception) -> PaymentError:
+    """createAction raised. Never call it again for this request: ask, record, stop."""
+    cause = exc.__cause__ if exc.__cause__ is not None else exc
+    answered = bool(getattr(cause, "answered", False))
+    finding = _ask_wallet(record)
+    if answered and record.get("wallet_answer") == "none":
+        # The wallet refused and confirms it made nothing: nothing to recover.
+        record["wallet_error"] = str(cause)[:300]
+        _close_record(record, path, "wallet-refused")
+        return PaymentError(f"Failed to create payment transaction: {cause}. "
+                            "The wallet refused and made no payment.")
+    record.update(state="wallet-answer-lost", wallet_error=str(cause)[:300],
+                  terminal_at=time.time())
+    known = (f"{record['satoshis']} sats to {record['server']} under derivation prefix "
+             f"{record['derivationPrefix']} and suffix {record['derivationSuffix']} "
+             f"(payee key derived from the server key {record['server_identity_key']}), "
+             f"wallet label {record['label']}")
+    message = (f"Failed to create payment transaction: the wallet's answer was lost ({cause}); "
+               f"{finding}. No second payment will be made for this request. The record of what "
+               f"was asked holds {known}. Record: {path}. Ask the wallet again, without paying: "
+               f"{_recovery_command(path, 'retry-payment')}")
+    record["recovery_message"] = message
+    try:
+        _save_pending(record, path)
+    except OSError:
+        print("Payment intent recovery JSON: " + json.dumps(record), file=sys.stderr)
+    log.error(message)
+    return PaymentError(message)
+
+
+def _recheck_intent(record: dict, path: Path) -> PaymentError:
+    """retry-payment on a record whose wallet answer was lost: ask again, never pay."""
+    finding = _ask_wallet(record)
+    record["recovery_message"] = (
+        f"{finding}. This record never carried a transaction, so it cannot be presented; "
+        "nothing was or will be paid again for this request. If the wallet made the payment, "
+        "the door's operator can take it with the txid, derivation prefix and suffix in this file.")
+    _save_pending(record, path)
+    return PaymentError(f"Request {record['request_id']}: {record['recovery_message']} Record: {path}.")
 
 
 def retry_payment(path: str | Path) -> requests.Response:
@@ -747,7 +941,9 @@ def retry_payment(path: str | Path) -> requests.Response:
     record = json.loads(path.read_text())
     if record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
-    if record.get("state") in ("expired-unclaimed", "terminal-unresolved"):
+    if "payment" not in record:
+        raise _recheck_intent(record, path)
+    if record.get("state") in ("expired-unclaimed", "terminal-unresolved", "replayed-unconfirmed"):
         raise PaymentError(
             f"Payment {record['txid']}: {record['recovery_message']} Saved payment: {path}.")
     if "response" in record:
@@ -764,15 +960,23 @@ def paid_request(
     body: bytes | str | None = None,
     max_payment_attempts: int = MAX_PAYMENT_ATTEMPTS,
 ) -> requests.Response:
-    """Pay a verified quote once; retry the identical payment within bounded budgets.
+    """Pay a verified quote at most once; re-present that same payment within bounded budgets.
 
-    ``max_payment_attempts`` limits ordinary retries after the first paid send.
-    Signed retryable 503s have a separate six-attempt budget. All sends
-    must begin within five minutes of receiving the quote (or the server's
-    earlier Date within 60 seconds of local time). Responses may take 300 seconds
-    after a send starts. Failures before payment creation propagate without paid retries.
+    Before the wallet is asked to pay, the helper writes what it is about to
+    pay (request id, server, derivation prefix and suffix, satoshis, wallet
+    label) to ``~/.x402/pending/<request id>.json``.  When the wallet answers,
+    the transaction joins the record (renamed ``<txid>.json``).  If the
+    wallet's answer is lost, the helper asks the wallet by label what it did,
+    records that, and stops: no path calls ``createAction`` twice for one
+    request.  Answers to the presented payment follow ``PAID_ANSWERS``.
+
+    ``max_payment_attempts`` limits ordinary re-sends after the first paid
+    send.  Signed retryable 503s have a separate six-attempt budget.  All
+    sends must begin within five minutes of the quote; each send waits up to
+    ``X402_PAID_TIMEOUT`` seconds (default 900) for its answer.
     """
     from urllib.parse import urlparse
+    from lib.headers import sign_whole_multipart_content_type
 
     headers = {k.lower(): v for k, v in (headers or {}).items()}
     # Normalize once, then preserve exactly these bytes for every send and replay.
@@ -801,10 +1005,48 @@ def paid_request(
     server_base = f"{parsed_url.scheme}://{parsed_url.netloc}"
     session = get_or_create_session(server_base)
     PENDING_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        prune_closed()
+    except Exception:
+        pass
     if time.time() >= expires_at:
         raise PaymentError("Quote expired before payment creation; no payment created.")
-    payment = create_payment(payment_req.derivation_prefix, session.server_identity_key,
-                             payment_req.satoshis, server_base)
+
+    # 1. Decide everything the payment will be, and write it down, BEFORE the wallet pays.
+    request_id = os.urandom(16).hex()
+    label = REQUEST_LABEL_PREFIX + request_id
+    suffix = new_derivation_suffix()
+    locking_script = payment_locking_script(
+        payment_req.derivation_prefix, suffix, session.server_identity_key)
+    sign_whole = sign_whole_multipart_content_type()
+    record = {
+        "request_id": request_id, "state": "creating", "created_at": time.time(),
+        "url": url, "method": method, "server": server_base,
+        "server_identity_key": session.server_identity_key,
+        "identity_key": session.client_identity_key, "expires_at": expires_at,
+        "derivationPrefix": payment_req.derivation_prefix, "derivationSuffix": suffix,
+        "satoshis": payment_req.satoshis, "locking_script": locking_script,
+        "label": label, "labels": [PAYMENT_LABEL, label],
+        "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
+        "body_sha256": hashlib.sha256(body or b"").hexdigest(),
+        "sign_whole_multipart_content_type": sign_whole,
+    }
+    intent_path = PENDING_DIR / f"{request_id}.json"
+    try:
+        _save_pending(record, intent_path)
+    except OSError as exc:
+        raise PaymentError(f"Could not write the payment record before paying; "
+                           f"no payment created: {exc}") from exc
+
+    # 2. The one wallet call that pays.  Never repeated for this request.
+    try:
+        payment = create_payment(payment_req.derivation_prefix, session.server_identity_key,
+                                 payment_req.satoshis, server_base, derivation_suffix=suffix,
+                                 locking_script=locking_script, labels=[PAYMENT_LABEL, label])
+    except PaymentError as exc:
+        raise _wallet_failed(record, intent_path, exc) from exc
+
+    # 3. The transaction joins the record, which is renamed by txid.
     payment_json = json.dumps(payment, separators=(",", ":"))
     original_body = body
     if len(payment_json) > MULTIPART_THRESHOLD and payment_req.supports_multipart():
@@ -812,17 +1054,18 @@ def paid_request(
             payment_json, body, headers.get("content-type"))
     else:
         headers["x-bsv-payment"] = payment_json
-    record = {
-        "txid": payment.txid, "payment": payment, "url": url, "method": method,
-        "identity_key": session.client_identity_key, "expires_at": expires_at,
+    record.update({
+        "txid": payment.txid, "payment": payment, "state": "presenting",
         "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
         "body_sha256": hashlib.sha256(original_body or b"").hexdigest(),
-    }
+    })
     try:
         path = _save_pending(record)
     except OSError as exc:
         print(f"Payment {payment.txid} recovery JSON: {payment_json}", file=sys.stderr)
-        raise PaymentError(f"Payment {payment.txid}: could not save recovery file: {exc}") from exc
+        raise PaymentError(f"Payment {payment.txid}: could not save recovery file: {exc}. "
+                           f"The record of what was asked stays at {intent_path}.") from exc
+    intent_path.unlink(missing_ok=True)
     return _send_pending(record, path, max_payment_attempts)
 
 

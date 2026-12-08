@@ -311,6 +311,12 @@ def cmd_auth(args):
 
     print_response(resp)
 
+    # A status poll can carry a deferred refund the door serves once (issue #8).
+    from lib.refund import import_served_refund
+    refund = import_served_refund(resp)
+    if refund is not None:
+        print(json.dumps({"refund": refund}, indent=2))
+
     # Return non-zero for server errors (5xx), but 0 for client errors (4xx)
     # since those are valid protocol responses (e.g. 402 Payment Required).
     if resp.status_code >= 500 or getattr(resp, "signature_verdict", "UNSIGNED") != "signed":

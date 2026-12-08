@@ -66,3 +66,36 @@ def process_refund(refund):
     )
     log.info("Refund result: accepted=%s", result.get("accepted"))
     return result
+
+
+def import_served_refund(response):
+    """Import a refund carried in any SIGNED served body (issue #8).
+
+    A door marks a deferred refund delivered once it has served it (for
+    example on a ``/status`` poll), so whichever command read that body must
+    import it, ``auth`` as well as ``pay``.  Returns ``None`` when the body
+    carries no importable refund, else a summary dict.  An unsigned body is
+    never trusted with a refund.
+    """
+    if getattr(response, "signature_verdict", None) != "signed":
+        return None
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    refund = parse_refund(body)
+    if refund is None:
+        return None
+    try:
+        result = process_refund(refund)
+        return {"processed": True, "accepted": result.get("accepted", False),
+                "satoshis": refund.satoshis, "txid": refund.txid}
+    except Exception as exc:
+        log.error("Refund %s could not be imported: %s", refund.txid, exc)
+        return {"processed": False, "error": str(exc), "satoshis": refund.satoshis,
+                "txid": refund.txid, "transaction": refund.transaction,
+                "derivationPrefix": refund.derivation_prefix,
+                "derivationSuffix": refund.derivation_suffix,
+                "senderIdentityKey": refund.sender_identity_key}

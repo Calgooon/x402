@@ -120,9 +120,12 @@ def test_lost_then_already_claimed(server):
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     assert TXID in str(exc.value)
-    assert "already claimed; the service was delivered to the first request or will be refunded" in str(exc.value)
+    assert "No new payment was made" in str(exc.value)
     assert len(actions) == 1 and len(calls) == 3 and sleeps == [2]
-    assert not (payment.PENDING_DIR / f"{TXID}.json").exists()
+    # 1.1.5: a replay answer KEEPS the record (1.1.4 deleted it).
+    saved = json.loads((payment.PENDING_DIR / f"{TXID}.json").read_text())
+    assert saved["state"] == "replayed-unconfirmed"
+    assert saved["payment"]["derivationSuffix"]
     assert "retry-payment" not in str(exc.value)
 
 
@@ -341,7 +344,10 @@ def test_wallet_action_failure_does_not_send_payment(server, monkeypatch):
     with pytest.raises(payment.PaymentError, match="Failed to create payment transaction"):
         payment.paid_request("POST", URL)
     assert len(calls) == 1 and actions == [] and sleeps == []
-    assert list(payment.PENDING_DIR.iterdir()) == []
+    # A failure that is not a wallet answer may hide a payment: the record stays.
+    [intent] = list(payment.PENDING_DIR.iterdir())
+    saved = json.loads(intent.read_text())
+    assert saved["state"] == "wallet-answer-lost" and "payment" not in saved
 
 
 @pytest.mark.parametrize("hand_retry", [False, True])
@@ -378,8 +384,8 @@ def test_error_message_text_does_not_establish_replay(server):
 def test_slow_paid_response_keeps_full_read_timeout(server, monkeypatch):
     outcomes, actions, calls, _, now, _ = server
     original_create = payment.create_payment
-    def slow_create(*args):
-        result = original_create(*args)
+    def slow_create(*args, **kwargs):
+        result = original_create(*args, **kwargs)
         now[0] += 250
         return result
     monkeypatch.setattr(payment, "create_payment", slow_create)
@@ -387,7 +393,7 @@ def test_slow_paid_response_keeps_full_read_timeout(server, monkeypatch):
     def slow_response(**kwargs):
         response = original_request(**kwargs)
         if len(calls) == 2:
-            assert kwargs["timeout"] == 300
+            assert kwargs["timeout"] == payment.PAID_RESPONSE_TIMEOUT == 900
             now[0] += 240
         return response
     monkeypatch.setattr(requests, "request", slow_response)
@@ -436,16 +442,32 @@ def test_quoted_and_paid_body_bytes_match(server, monkeypatch, multipart):
         assert calls[0][0]["content-type"] == calls[1][0]["content-type"]
 
 
-def test_pending_write_failure_prints_payment_json(server, monkeypatch, capsys):
+def test_record_write_failure_before_paying_makes_no_payment(server, monkeypatch):
     _, actions, calls, _, _, _ = server
-    def fail(record):
+    def fail(record, path=None):
         raise OSError("disk full")
     monkeypatch.setattr(payment, "_save_pending", fail)
+    with pytest.raises(payment.PaymentError, match="no payment created"):
+        payment.paid_request("POST", URL)
+    assert actions == [] and len(calls) == 1
+
+
+def test_pending_write_failure_prints_payment_json(server, monkeypatch, capsys):
+    _, actions, calls, _, _, _ = server
+    save = payment._save_pending
+    def fail_txid_record(record, path=None):
+        if path is None:  # the record renamed by txid, after the wallet answered
+            raise OSError("disk full")
+        return save(record, path)
+    monkeypatch.setattr(payment, "_save_pending", fail_txid_record)
     with pytest.raises(payment.PaymentError, match=TXID):
         payment.paid_request("POST", URL)
     payment_json = capsys.readouterr().err.split("recovery JSON: ")[1]
     assert json.loads(payment_json)["transaction"] == "AQID"
     assert len(actions) == 1 and len(calls) == 1
+    # The record of what was asked, written before the wallet paid, is still there.
+    [intent] = list(payment.PENDING_DIR.glob("*.json"))
+    assert json.loads(intent.read_text())["state"] == "creating"
 
 
 def test_refund_save_failure_returns_response_and_prints_recovery(server, monkeypatch, capsys):
