@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import sys
 from lib.metanet import internalize_action
 
 log = logging.getLogger(__name__)
@@ -90,12 +91,54 @@ def import_served_refund(response):
         return None
     try:
         result = process_refund(refund)
-        return {"processed": True, "accepted": result.get("accepted", False),
-                "satoshis": refund.satoshis, "txid": refund.txid}
+        if result.get("accepted", False):
+            return {"processed": True, "accepted": True,
+                    "satoshis": refund.satoshis, "txid": refund.txid}
+        failure = "the wallet did not accept the refund"
     except Exception as exc:
         log.error("Refund %s could not be imported: %s", refund.txid, exc)
-        return {"processed": False, "error": str(exc), "satoshis": refund.satoshis,
-                "txid": refund.txid, "transaction": refund.transaction,
-                "derivationPrefix": refund.derivation_prefix,
-                "derivationSuffix": refund.derivation_suffix,
-                "senderIdentityKey": refund.sender_identity_key}
+        failure = f"the refund could not be imported ({type(exc).__name__})"
+    # A door serves a deferred refund once: save it, so it can be imported later.
+    return save_served_refund(response, refund, failure)
+
+
+def save_served_refund(response, refund, failure: str) -> dict:
+    """Save a served refund the wallet did not take, with its import-refund command."""
+    import json
+    from lib import payment
+    summary = {"processed": False, "accepted": False, "error": failure,
+               "satoshis": refund.satoshis, "txid": refund.txid}
+    if not payment.valid_txid(refund.txid):
+        summary["error"] += "; the refund's txid is not 64 hex, so it was not saved"
+        return summary
+    try:
+        from lib.metanet import get_identity_key
+        identity = get_identity_key()
+    except Exception:
+        identity = None
+    record = {
+        "state": "refund-not-imported", "refund_txid": refund.txid,
+        "satoshis": refund.satoshis, "identity_key": identity,
+        "url": getattr(response, "url", None),
+        "response": {"status": response.status_code,
+                     "body": base64.b64encode(response.content).decode("ascii")},
+    }
+    folder = payment.PENDING_DIR
+    path = folder / f"refund-{refund.txid}.json"
+    try:
+        payment._ensure_dirs()
+        payment._save_pending(record, path)
+    except OSError as exc:
+        print(f"Could not write the refund record {path} ({exc}). The refund, to import by "
+              "hand: " + json.dumps({
+                  "transaction": refund.transaction,
+                  "derivationPrefix": refund.derivation_prefix,
+                  "derivationSuffix": refund.derivation_suffix,
+                  "senderIdentityKey": refund.sender_identity_key,
+                  "satoshis": refund.satoshis, "txid": refund.txid}), file=sys.stderr)
+        summary["error"] += f"; the record could not be written to {path}; the refund was printed to stderr"
+        return summary
+    summary.update(path=str(path), command=payment._recovery_command(path, "import-refund"))
+    log.error("Refund %s: %s. Saved: %s. Import by hand: %s",
+              refund.txid, failure, path, summary["command"])
+    return summary

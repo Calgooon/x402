@@ -35,9 +35,10 @@ import sys
 import tempfile
 from pathlib import Path
 from email.utils import parsedate_to_datetime
+import re
 
-from lib.metanet import get_public_key, create_action, find_actions_paying
-from lib.auth_request import authenticated_request
+from lib.metanet import get_public_key, create_action, find_actions_paying, scan_actions_paying  # noqa: F401
+from lib.auth_request import authenticated_request, QuoteWindowClosed
 from lib.handshake import get_or_create_session
 
 log = logging.getLogger(__name__)
@@ -81,47 +82,57 @@ WALLET_LOOKBACK = 50
 
 # Signed 503 codes that mean "the same payment will work later".
 RETRY_SAME_CODES = (
-    "ERR_PAYMENT_UNAVAILABLE",          # claim ledger down (fleet and reference)
+    "ERR_PAYMENT_UNAVAILABLE",          # claim ledger down (x402agency.com doors and the reference)
     "ERR_HEADER_SERVICE_UNAVAILABLE",   # the door's header service did not answer
 )
+
+# Statuses that mean "the same payment, later", signed or not.
+RETRY_SAME_STATUSES = (408, 429)
 
 # What the helper does with each answer to a PRESENTED payment.  One row per
 # case, in the order the code tests them.  README.md carries this same table
 # (tests/test_one_payment.py compares them).  No row calls createAction.
+# The quote window bounds when a send STARTS, never how long its answer takes.
 PAID_ANSWERS = (
-    ("No answer (connection error, timeout), or a 5xx or 2xx without a body or a verified signature",
-     "Presents the SAME payment again after 2, 5 and 10 s, inside the quote window",
-     "kept"),
-    ("401",
-     "One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below",
-     "kept"),
-    ("Any 4xx without a verified signature (a proxy's 413, a 401 the fresh handshake did not cure)",
-     "Stops. Never pays again; names the txid and the record",
-     "kept; `retry-payment` presents the same payment"),
-    ("Any 402 (signed or not)",
-     "Stops. Never pays again; names the txid and the record",
-     "kept; `retry-payment` presents the same payment"),
-    ("409, or `ERR_PAYMENT_REPLAYED` (fleet: presented twice; reference: its wallet did not newly accept)",
-     "Stops. Tells the caller the payment's state",
-     "kept as `replayed-unconfirmed`"),
-    ("4xx `ERR_QUOTE_EXPIRED`",
-     "Stops",
-     "kept as `expired-unclaimed`"),
-    ("Signed 503 with `retryable: true`, or `ERR_PAYMENT_UNAVAILABLE`, or `ERR_HEADER_SERVICE_UNAVAILABLE`",
-     "Presents the SAME payment again after `Retry-After` (5 s without it), up to six sends",
-     "kept"),
-    ("Signed 202",
-     "Presents the SAME payment again after `Retry-After`, inside the quote window",
-     "kept"),
-    ("A signed body carrying `refund` or `excessRefund`",
-     "Imports the refund into the wallet, then as 200 below",
-     "closed; kept open with an `import-refund` command if the import fails"),
-    ("Signed 200",
-     "Returns the answer",
-     "closed: moved to `~/.x402/closed/`, kept 30 days"),
-    ("Any other signed status: any other 4xx (400 `ERR_PAYMENT_INVALID`, `ERR_INVALID_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_MALFORMED_PAYMENT`, `ERR_PAYMENT_FAILED`; 413; 422 for a script the door declined to judge under its work bound), a 507, another 5xx, 201",
-     "Stops. Never pays again; returns the answer and names the txid, the door's code and description, and the record",
-     "kept as `terminal-unresolved`"),
+    ('No answer (connection error, timeout), or a 5xx or 2xx without a body or a verified signature',
+     'Presents the SAME payment again after 2, 5 and 10 s while the quote window is open; a send that started inside the window and got no answer is presented once more even if the window has since closed',
+     'kept'),
+    ('A redirect (any 3xx, signed or not)',
+     'Stops. A paid send never follows a redirect; names the target',
+     'kept; `retry-payment` presents the same payment while the window is open'),
+    ('408 or 429 (signed or not), or any signed answer with `retryable: true`, or signed 503 `ERR_PAYMENT_UNAVAILABLE` or `ERR_HEADER_SERVICE_UNAVAILABLE`',
+     'Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open',
+     'kept'),
+    ('401',
+     'One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below; for a multipart payment the stop names the `X402_SIGN_MULTIPART_BOUNDARY` switch',
+     'kept'),
+    ("Any other 4xx without a verified signature (a proxy's 413, a 401 the fresh handshake did not cure)",
+     'Stops. Never pays again; names the txid and the record',
+     'kept; `retry-payment` presents the same payment while the window is open'),
+    ('4xx `ERR_QUOTE_EXPIRED`',
+     'Stops; the door says it did not take the payment',
+     'kept as `expired-unclaimed`'),
+    ('409, or `ERR_PAYMENT_REPLAYED` (x402agency.com doors: presented twice, or still being processed; reference: its wallet did not newly accept)',
+     'Stops. After a send whose answer was lost: says the door took the first send, so you have paid and the answer was lost, and what to do',
+     'kept as `replayed-unconfirmed`; `retry-payment` presents the same payment while the window is open'),
+    ('Any 402 (signed or not)',
+     'Stops. Never pays again; names the txid and the record',
+     'kept; `retry-payment` presents the same payment while the window is open'),
+    ('Signed 202',
+     'Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows',
+     'kept'),
+    ('A signed body carrying `refund` or `excessRefund`',
+     'Imports the refund into the wallet, then as 200 below',
+     'closed; if the wallet does not accept the refund, kept open with an `import-refund` command and the command exits non-zero'),
+    ('Signed 200',
+     'Returns the answer',
+     'closed: moved to `~/.x402/closed/` without the request body, headers or payment transaction, kept 30 days'),
+    ('Any other signed status: any other 4xx (400 `ERR_PAYMENT_INVALID`, `ERR_INVALID_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_MALFORMED_PAYMENT`, `ERR_PAYMENT_FAILED`; 413; 422 for a script the door declined to judge under its work bound), a 507, another 5xx, 201',
+     "Stops. Never pays again; returns the answer and names the txid, the door's status, code and description, and the record, whenever the answer arrives",
+     'kept as `terminal-unresolved`; `retry-payment` presents the same payment while the window is open'),
+    ('The quote window closes before a final answer (sends used up, or a 202 or 503 still pending)',
+     "Stops. Names the door's last answer, or that none arrived; says the door may have taken the payment",
+     'kept as `window-closed`'),
 )
 
 
@@ -599,6 +610,21 @@ def _closed_dir() -> Path:
     return PENDING_DIR.parent / "closed"
 
 
+def _ensure_dirs() -> None:
+    """~/.x402 and its folders, readable only by you."""
+    for folder in (PENDING_DIR.parent, PENDING_DIR):
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(folder, 0o700)
+
+
+_TXID = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def valid_txid(txid) -> bool:
+    """A txid is 64 hex characters; nothing else ever names a file."""
+    return isinstance(txid, str) and _TXID.fullmatch(txid) is not None
+
+
 def _paid_timeout() -> float:
     try:
         return max(1.0, float(os.environ.get("X402_PAID_TIMEOUT", PAID_RESPONSE_TIMEOUT)))
@@ -608,7 +634,10 @@ def _paid_timeout() -> float:
 
 def _save_pending(record: dict, path: Path | None = None) -> Path:
     """Persist payment bytes and request before sending, readable only by the payer."""
-    path = path or PENDING_DIR / (record["txid"] + ".json")
+    if path is None:
+        if not valid_txid(record.get("txid")):
+            raise OSError("a record is named by a 64-hex txid only")
+        path = PENDING_DIR / (record["txid"] + ".json")
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".payment-")
     try:
         with os.fdopen(fd, "w") as stream:
@@ -622,18 +651,46 @@ def _save_pending(record: dict, path: Path | None = None) -> Path:
     return path
 
 
+def _save_or_name(record: dict, path: Path) -> str:
+    """Save; on a write error say so with the record's path, never print the record."""
+    try:
+        _save_pending(record, path)
+        return ""
+    except OSError as exc:
+        print(f"Could not write the payment record {path} ({exc}). Payment "
+              f"{record.get('txid') or 'not yet made'}: derivation prefix "
+              f"{record.get('derivationPrefix')}, suffix {record.get('derivationSuffix')}, "
+              f"{record.get('satoshis')} sats to {record.get('server')}.", file=sys.stderr)
+        return f" (the record could not be written to {path}: {exc})"
+
+
+# What a closed record keeps: no request body, no caller's headers, no
+# payment transaction (its BEEF carries your coins' ancestry).
+CLOSED_KEEPS = (
+    "request_id", "txid", "derivationPrefix", "derivationSuffix", "satoshis",
+    "url", "method", "server", "state", "created_at", "expires_at", "terminal_at",
+    "closed_at", "closed_status", "wallet_answer", "wallet_status", "wallet_error",
+    "server_code", "server_status", "sign_whole_multipart_content_type",
+)
+
+
 def _close_record(record: dict, path: Path, state: str, status: int | None = None) -> Path | None:
-    """Move a finished record out of pending/, keeping it for the audit window."""
+    """Move a finished record out of pending/, keeping its identifiers for the audit window."""
     closed = _closed_dir()
     try:
         closed.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(closed, 0o700)
         record.update(state=state, closed_at=time.time(), closed_status=status)
-        target = _save_pending(record, closed / path.name)
-        path.unlink(missing_ok=True)
+        kept = {key: record[key] for key in CLOSED_KEEPS if key in record}
+        target = closed / path.name
+        _save_pending(kept, target)
+        if path.resolve() != target.resolve():
+            path.unlink(missing_ok=True)
         return target
     except OSError as exc:
         log.warning("Could not close payment record %s: %s", path, exc)
-        path.unlink(missing_ok=True)
+        if path.parent.resolve() != closed.resolve():
+            path.unlink(missing_ok=True)
         return None
 
 
@@ -654,6 +711,36 @@ def prune_closed(now: float | None = None) -> int:
     return removed
 
 
+OPEN_STATES = ("creating", "wallet-answer-lost", "presenting")
+
+
+def open_records() -> list[tuple[Path, dict]]:
+    """Records a crash, a stop or a lost answer left in pending/ that still need you."""
+    found = []
+    if not PENDING_DIR.is_dir():
+        return found
+    for entry in sorted(PENDING_DIR.glob("*.json")):
+        try:
+            record = json.loads(entry.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("state", "presenting") in OPEN_STATES:
+            found.append((entry, record))
+    return found
+
+
+def open_records_notice() -> str:
+    """One line per open record, with its retry-payment command. Empty if none."""
+    lines = []
+    for entry, record in open_records():
+        lines.append(
+            f"An earlier payment record is still open: {entry} (state "
+            f"{record.get('state', 'presenting')}, {record.get('satoshis')} sats to "
+            f"{record.get('server')}). Do not pay for that request again; check it with: "
+            f"{_recovery_command(entry, 'retry-payment')}")
+    return "\n".join(lines)
+
+
 def _state(response, record: dict, path: Path, message: str) -> None:
     """Attach the payment's state to a returned response, for the caller."""
     response.payment_state = {
@@ -662,48 +749,99 @@ def _state(response, record: dict, path: Path, message: str) -> None:
     }
 
 
+def _window_open(record: dict) -> bool:
+    return time.time() < record["expires_at"]
+
+
+def _when(seconds: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(seconds))
+
+
+def _retry_line(record: dict, path: Path) -> str:
+    return (f"While the quote window is open (until {_when(record['expires_at'])}), this same "
+            f"payment can be presented again, never a new one. Retry the same payment by hand: "
+            f"{_recovery_command(path, 'retry-payment')}")
+
+
+def _last_answer(record: dict) -> str:
+    last = record.get("last_answer")
+    if not last:
+        return "no answer from the door arrived"
+    said = " ".join(str(x) for x in (last.get("code"), last.get("message")) if x)
+    return (f"the door's last answer was {'signed' if last.get('signed') else 'unsigned'} "
+            f"HTTP {last.get('status')}" + (f" ({said})" if said else ""))
+
+
+def _window_closed(record: dict, path: Path, reason: str) -> PaymentError:
+    """The window closed with no final answer from the door. Never says 'unclaimed'."""
+    message = (
+        f"the quote window closed at {_when(record['expires_at'])} before the door gave a final "
+        f"answer; {_last_answer(record)}. The wallet made this payment and it was sent, so the door "
+        "may have taken it. No new payment was made, and none will be. Keep this file: it holds "
+        "the txid, derivation prefix and suffix. For a job, ask the door's status route; otherwise "
+        "give the door's operator this file's txid, derivation prefix and suffix.")
+    record.update(state="window-closed", terminal_at=time.time(), recovery_message=message)
+    unsaved = _save_or_name(record, path)
+    error = PaymentError(f"Payment {record['txid']}: {reason}; {message} Saved payment: {path}.{unsaved}")
+    log.error("%s", error)
+    return error
+
+
 def _expired_unclaimed(record: dict, path: Path, code=None, server_message=None) -> PaymentError:
     message = (
-        "the quote expired; the server may not have claimed this payment; "
-        "the sats are yours if no service was delivered: keep this file; "
-        "recover with the server operator using this saved payment and the refund path "
-        "or a later receipt query; import returned refund data with import-refund."
+        "the door answered that the quote expired, so it did not take this payment; "
+        "the sats sit at the door's derived key and come back only by the door's refund: "
+        "keep this file and give the door's operator its txid, derivation prefix and suffix; "
+        "import returned refund data with import-refund."
     )
     record.update(state="expired-unclaimed", terminal_at=time.time(),
                   server_code=code, server_message=server_message,
                   recovery_message=message)
-    _save_pending(record, path)
-    error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.")
+    unsaved = _save_or_name(record, path)
+    error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.{unsaved}")
     log.error("%s", error)
     return error
 
 
 def _replayed(record: dict, path: Path, status: int, code, server_message) -> PaymentError:
-    message = (
-        f"the door answered HTTP {status} {code or ''}".rstrip() + ": it will not take this payment "
-        "on this send. Either an earlier send of this same payment was taken (its answer was lost: "
-        "for a job, poll the door's status route; any refund comes there), or the door's wallet did "
-        "not accept it (the reference door's 409). No new payment was made, and none will be. "
-        "Keep this file: it holds the txid, derivation prefix and suffix the operator needs "
-        "to find the payment or refund it."
-    )
+    said = f"HTTP {status} {code or ''}".rstrip()
+    if record.get("answer_lost"):
+        message = (
+            f"the door answered {said}: it took the first send of this payment. You have paid; "
+            "the answer to that send was lost on the way back. No new payment was made, and none "
+            "will be. Keep this file: it holds the txid, derivation prefix and suffix. What to do: "
+            "if the door has a status or owed route for this request, ask it there; otherwise give "
+            "the door's operator this file's txid, derivation prefix and suffix.")
+    else:
+        message = (
+            f"the door answered {said}: it will not take this payment on this send (an earlier "
+            "send of it was taken or is still being processed, or the door's wallet did not "
+            "accept it: the reference door's 409). No new payment was made, and none will be. "
+            "Keep this file: it holds the txid, derivation prefix and suffix the operator needs "
+            "to find the payment or refund it.")
     record.update(state="replayed-unconfirmed", terminal_at=time.time(), server_code=code,
                   server_status=status, server_message=server_message, recovery_message=message)
-    _save_pending(record, path)
-    error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.")
+    unsaved = _save_or_name(record, path)
+    tail = f" {_retry_line(record, path)}" if _window_open(record) else ""
+    error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.{unsaved}{tail}")
     log.error("%s", error)
     return error
 
 
 def _unresolved(record: dict, path: Path, reason: str) -> PaymentError:
-    message = f"Payment {record['txid']}: {reason}. Saved payment: {path}. "
-    if time.time() >= record["expires_at"]:
-        return _expired_unclaimed(record, path, record.get("server_code"),
-                                  record.get("server_message"))
-    elif record.get("state") == "terminal-unresolved":
-        message += record["recovery_message"]
+    """A stop. A door's own answer is never rewritten as an expired quote."""
+    state = record.get("state")
+    if state in ("terminal-unresolved", "replayed-unconfirmed", "expired-unclaimed", "window-closed"):
+        message = (f"Payment {record['txid']}: {reason}. Saved payment: {path}. "
+                   f"{record.get('recovery_message', '')}")
+        if state != "expired-unclaimed" and state != "window-closed" and _window_open(record):
+            message += f" {_retry_line(record, path)}"
+    elif not _window_open(record):
+        return _window_closed(record, path, reason)
     else:
-        message += f"Retry the same payment by hand: {_recovery_command(path, 'retry-payment')}"
+        unsaved = _save_or_name(record, path)
+        message = (f"Payment {record['txid']}: {reason}. Saved payment: {path}.{unsaved} "
+                   f"{_retry_line(record, path)}")
     log.error(message)
     return PaymentError(message)
 
@@ -714,7 +852,7 @@ def import_refund(path: str | Path) -> dict:
     from lib.refund import parse_refund, process_refund
     path = Path(path).expanduser()
     record = json.loads(path.read_text())
-    if record["identity_key"] != get_identity_key():
+    if record.get("identity_key") and record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to import its refund.")
     if record.get("refund_imported"):
         return {"accepted": True, "already_imported": True}
@@ -730,60 +868,128 @@ def import_refund(path: str | Path) -> dict:
     return result
 
 
-def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Response:
+def _retry_after(response, default: float = 5) -> float:
+    """``Retry-After`` in seconds: a number or an HTTP date; ``default`` otherwise."""
+    value = (response.headers.get("Retry-After") or "").strip()
+    if not value:
+        return default
+    try:
+        return max(0, int(value))
+    except ValueError:
+        pass
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, IndexError):
+        return default
+
+
+def _multipart_note(record: dict, sign_whole: bool) -> str:
+    content_type = (record.get("headers") or {}).get("content-type", "")
+    if not content_type.lower().startswith("multipart/form-data"):
+        return ""
+    form = "whole, boundary included" if sign_whole else "as its media type only"
+    flip = ("unset X402_SIGN_MULTIPART_BOUNDARY" if sign_whole
+            else "set X402_SIGN_MULTIPART_BOUNDARY=1 (or pass --sign-multipart-whole)")
+    return (f"; this payment went in a multipart body whose content type was signed {form}: a "
+            f"door may want the other form (the X402_SIGN_MULTIPART_BOUNDARY switch: on for the "
+            f"reference middleware, off for x402agency.com doors today); {flip} and run "
+            f"retry-payment on this record")
+
+
+def _send_pending(record: dict, path: Path, max_retries: int,
+                  sign_whole: bool | None = None) -> requests.Response:
     """Re-sign the same payment and body, without ever asking for another quote.
 
-    Implements PAID_ANSWERS.  Nothing here can reach createAction.
+    Implements PAID_ANSWERS.  Nothing here can reach createAction.  The quote
+    window bounds when a send STARTS, never how long its answer takes.
     """
     body = base64.b64decode(record["body"]) if record["body"] is not None else None
-    sign_whole = bool(record.get("sign_whole_multipart_content_type", False))
-    last_error = "quote window expired"
+    if sign_whole is None:
+        sign_whole = bool(record.get("sign_whole_multipart_content_type", False))
+    record["sign_whole_multipart_content_type"] = sign_whole
+    last_error = "no answer"
     retry_after = None
     ordinary_retries = 0
     unavailable_attempts = 0
-    unavailable_retry = False
+    free_retry = False        # a 408/429/retryable or 202 answer: not an ordinary retry
+    late_allowed = False      # the last send started inside the window and got no answer
+    late_used = False
     first_send = True
     retry_limit = min(max(0, max_retries), len(PAYMENT_BACKOFF))
+
+    def no_answer(started: float) -> None:
+        nonlocal late_allowed
+        record["answer_lost"] = True
+        late_allowed = started < record["expires_at"]
+
     while True:
+        late = False
         if not first_send:
-            if not unavailable_retry:
+            if not free_retry:
                 if ordinary_retries >= retry_limit:
                     break
                 ordinary_retries += 1
-            delay = retry_after if retry_after is not None else PAYMENT_BACKOFF[ordinary_retries - 1]
             if retry_after is not None:
-                delay = min(delay, max(0, record["expires_at"] - time.time()))
-                time.sleep(delay)
+                time.sleep(min(retry_after, max(0, record["expires_at"] - time.time())))
                 retry_after = None
-            elif time.time() + delay >= record["expires_at"]:
-                break
             else:
+                delay = PAYMENT_BACKOFF[ordinary_retries - 1]
+                if time.time() + delay >= record["expires_at"] and not (late_allowed and not late_used):
+                    break
                 time.sleep(delay)
         first_send = False
-        unavailable_retry = False
-        remaining = record["expires_at"] - time.time()
-        if remaining <= 0:
-            break
+        free_retry = False
+        if not _window_open(record):
+            if not (late_allowed and not late_used):
+                break
+            # Once: the last send started inside the window and its answer never
+            # came.  The door answers the same payment from its claim or journal.
+            late = late_used = True
+        late_allowed = False
+        started = time.time()
         try:
             response = authenticated_request(
                 method=record["method"], url=record["url"],
                 headers=dict(record["headers"]), body=body,
                 timeout=_paid_timeout(),
-                _deadline=record["expires_at"],
+                _deadline=None if late else record["expires_at"],
                 sign_whole_multipart_content_type=sign_whole,
+                _paid=True,
             )
+        except QuoteWindowClosed:
+            break                                   # nothing was sent
         except Exception as exc:
             # The wallet has already broadcast. Local signing failures must
             # also retain the journal and can never restart payment creation.
             last_error = f"paid request failed ({type(exc).__name__})"
+            no_answer(started)
             continue
-        if not response.content or getattr(response, "signature_verdict", None) != "signed":
-            if 400 <= response.status_code < 500:
+        status = response.status_code
+        signed = bool(response.content) and getattr(response, "signature_verdict", None) == "signed"
+        if 300 <= status < 400:
+            target = response.headers.get("Location", "no Location given")
+            record["last_answer"] = {"status": status, "signed": signed}
+            raise _unresolved(record, path, f"the door answered HTTP {status}, a redirect to "
+                              f"{target}; a paid send never follows a redirect; no new payment created")
+        if not signed:
+            if status in RETRY_SAME_STATUSES:
+                record["last_answer"] = {"status": status, "signed": False}
+                last_error = f"HTTP {status}"
+                unavailable_attempts += 1
+                if unavailable_attempts >= MAX_UNAVAILABLE_ATTEMPTS:
+                    break
+                free_retry = True
+                retry_after = _retry_after(response)
+                continue
+            if 400 <= status < 500:
                 # Any 4xx stops, signed or not (a 401 here survived the one fresh
                 # handshake). The record stays open for retry-payment by hand.
+                record["last_answer"] = {"status": status, "signed": False}
+                note = _multipart_note(record, sign_whole) if status == 401 else ""
                 raise _unresolved(record, path, f"paid request returned unsigned HTTP "
-                                  f"{response.status_code}; no new payment created")
+                                  f"{status}; no new payment created{note}")
             last_error = "paid response missing a body or verified BRC-104 signature"
+            no_answer(started)
             continue
         # Only verified claim codes can establish a claimed payment outcome.
         try:
@@ -793,27 +999,29 @@ def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Respon
         code = parsed.get("code") if isinstance(parsed, dict) else None
         server_message = (parsed.get("message", parsed.get("description"))
                           if isinstance(parsed, dict) else None)
-        if 400 <= response.status_code < 500 and code == "ERR_QUOTE_EXPIRED":
+        record["last_answer"] = {"status": status, "signed": True, "code": code,
+                                 "message": server_message}
+        if 400 <= status < 500 and code == "ERR_QUOTE_EXPIRED":
             raise _expired_unclaimed(record, path, code, server_message)
-        if response.status_code == 409 or (
-                400 <= response.status_code < 500 and code == "ERR_PAYMENT_REPLAYED"):
-            raise _replayed(record, path, response.status_code, code, server_message)
-        if response.status_code == 402:
+        if status == 409 or (400 <= status < 500 and code == "ERR_PAYMENT_REPLAYED"):
+            raise _replayed(record, path, status, code, server_message)
+        if status == 402:
             raise _unresolved(record, path, "paid request returned HTTP 402; no new payment created")
-        unavailable = response.status_code == 503 and isinstance(parsed, dict) and (
-            code in RETRY_SAME_CODES or parsed.get("retryable") is True
-        )
-        if response.status_code == 202 or unavailable:
-            last_error = "payment unavailable" if unavailable else "payment outcome still pending"
-            if unavailable:
-                unavailable_attempts += 1
-                if unavailable_attempts >= MAX_UNAVAILABLE_ATTEMPTS:
-                    break
-                unavailable_retry = True
-            try:
-                retry_after = max(0, int(response.headers.get("Retry-After", "5")))
-            except ValueError:
-                retry_after = 5
+        if status == 202:
+            last_error = "payment outcome still pending (HTTP 202)"
+            free_retry = True
+            retry_after = max(1, _retry_after(response))
+            continue
+        retry_same = isinstance(parsed, dict) and (
+            status in RETRY_SAME_STATUSES or parsed.get("retryable") is True
+            or (status == 503 and code in RETRY_SAME_CODES))
+        if retry_same:
+            last_error = f"payment unavailable (HTTP {status})"
+            unavailable_attempts += 1
+            if unavailable_attempts >= MAX_UNAVAILABLE_ATTEMPTS:
+                break
+            free_retry = True
+            retry_after = _retry_after(response)
             continue
         # Keep a journal when a refund cannot be imported, so it can be recovered.
         from lib.refund import parse_refund, process_refund
@@ -829,43 +1037,53 @@ def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Respon
                 }
             except Exception as exc:
                 record["response"] = {
-                    "status": response.status_code, "headers": dict(response.headers),
+                    "status": status, "headers": dict(response.headers),
                     "body": base64.b64encode(response.content).decode("ascii"),
                 }
                 command = _recovery_command(path, "import-refund")
                 error = f"refund internalization failed ({type(exc).__name__})"
                 try:
                     _save_pending(record, path)
-                except OSError:
-                    # Return the response even if the disk has become unwritable.
-                    print("Could not save refund response. Recovery JSON: " +
-                          json.dumps(record), file=sys.stderr)
-                    error += "; response save failed; recovery JSON printed to stderr"
+                except OSError as save_exc:
+                    # The refund exists only in this answer: print the refund
+                    # (not the record) so it can still be imported.
+                    print(f"Could not write the payment record {path} ({save_exc}). "
+                          "The refund, to import by hand: " + json.dumps({
+                              "transaction": refund.transaction,
+                              "derivationPrefix": refund.derivation_prefix,
+                              "derivationSuffix": refund.derivation_suffix,
+                              "senderIdentityKey": refund.sender_identity_key,
+                              "satoshis": refund.satoshis, "txid": refund.txid}),
+                          file=sys.stderr)
+                    error += f"; the record could not be written to {path}; the refund was printed to stderr"
                 response.refund_result = {
-                    "processed": False, "error": error,
+                    "processed": False, "accepted": False, "error": error,
                     "path": str(path), "command": command,
                 }
                 log.error("Payment %s: %s. Saved response: %s. Import by hand: %s",
                           record["txid"], error, path, command)
                 _state(response, record, path, error)
                 return response
-        if response.status_code == 200 or refund:
+        if status == 200 or refund:
             state = "refunded" if refund else "delivered"
-            closed = _close_record(record, path, state, response.status_code)
+            closed = _close_record(record, path, state, status)
             _state(response, record, closed or path, f"payment {state}; record closed")
         else:
-            record.update(state="terminal-unresolved", terminal_at=time.time(),
-                          recovery_message="The server did not confirm delivery or refund; keep this file "
-                          "and contact the server operator for recovery through the refund path or a later receipt query.",
-                          server_code=code, server_status=response.status_code,
-                          server_message=server_message)
-            _save_pending(record, path)
             said = " ".join(str(x) for x in (code, server_message) if x)
-            error = _unresolved(record, path, f"returned signed HTTP {response.status_code}"
+            record.update(state="terminal-unresolved", terminal_at=time.time(),
+                          recovery_message=(
+                              f"The door answered signed HTTP {status}" + (f" ({said})" if said else "")
+                              + " and did not confirm delivery or refund; keep this file and give the "
+                              "door's operator its txid, derivation prefix and suffix."),
+                          server_code=code, server_status=status,
+                          server_message=server_message)
+            error = _unresolved(record, path, f"returned signed HTTP {status}"
                                 + (f" ({said})" if said else "") + "; no new payment created")
+            _save_or_name(record, path)
             _state(response, record, path, str(error))
         return response
-    raise _unresolved(record, path, f"identical-payment retries exhausted: {last_error}")
+    raise _unresolved(record, path, (f"identical-payment retries exhausted: {last_error}"
+                                     if _window_open(record) else f"sends ended ({last_error})"))
 
 
 # ---------------------------------------------------------------------------
@@ -875,22 +1093,38 @@ def _send_pending(record: dict, path: Path, max_retries: int) -> requests.Respon
 _SPENT_STATUSES = {"completed", "unproven", "sending", "unprocessed"}
 
 
-def _ask_wallet(record: dict) -> str:
+def _ask_wallet(record: dict, answered: bool = False) -> str:
     """Ask the wallet (listActions, matched by the payee script) what it did. Read-only.
 
-    Updates ``record`` and returns one line saying what is known.
+    Updates ``record`` and returns one line saying what is known.  A record
+    that already says ``found`` is never downgraded by a later miss.
     """
     try:
-        actions = find_actions_paying(record["locking_script"], WALLET_LOOKBACK)
+        actions, total, depth = scan_actions_paying(
+            record["locking_script"], WALLET_LOOKBACK, record.get("wallet_total"))
     except Exception as exc:
-        record.update(wallet_asked_at=time.time(), wallet_answer="unavailable")
+        record.update(wallet_asked_at=time.time())
+        if record.get("wallet_answer") == "found":
+            return (f"the wallet could not be asked again ({type(exc).__name__}); an earlier "
+                    f"lookup found payment {record.get('txid')} (status {record.get('wallet_status')})")
+        record.update(wallet_answer="unavailable")
         return (f"the wallet could not be asked what it did ({type(exc).__name__}); "
-                "whether it made this payment is UNKNOWN")
+                "whether it made this payment is UNKNOWN; do not pay again for this request")
     record.update(wallet_asked_at=time.time())
+    record.setdefault("wallet_total", total)
     if not actions:
-        record.update(wallet_answer="none")
-        return (f"none of the wallet's {WALLET_LOOKBACK} newest actions pays this payment's "
-                "script: it made no payment")
+        where = f"among the wallet's {depth} newest actions (read from both ends of its list)"
+        if record.get("wallet_answer") == "found":
+            return (f"an earlier lookup found payment {record.get('txid')} (status "
+                    f"{record.get('wallet_status')}); this lookup did not see it again {where}, "
+                    "and the earlier finding stands")
+        if answered:
+            record.update(wallet_answer="none")
+            return f"no action pays this payment's script {where}: it made no payment"
+        record.update(wallet_answer="not-found-yet")
+        return (f"not found {where} YET; the wallet may still be completing it (an approval "
+                "prompt may be on screen). Do not pay again: approve or reject in the wallet, "
+                "then run retry-payment on this record")
     action = actions[0]
     txid = action.get("txid")
     status = action.get("status", "unknown")
@@ -906,7 +1140,7 @@ def _wallet_failed(record: dict, path: Path, exc: Exception) -> PaymentError:
     """createAction raised. Never call it again for this request: ask, record, stop."""
     cause = exc.__cause__ if exc.__cause__ is not None else exc
     answered = bool(getattr(cause, "answered", False))
-    finding = _ask_wallet(record)
+    finding = _ask_wallet(record, answered)
     if answered and record.get("wallet_answer") == "none":
         # The wallet refused and confirms it made nothing: nothing to recover.
         record["wallet_error"] = str(cause)[:300]
@@ -924,12 +1158,9 @@ def _wallet_failed(record: dict, path: Path, exc: Exception) -> PaymentError:
                f"was asked holds {known}. Record: {path}. Ask the wallet again, without paying: "
                f"{_recovery_command(path, 'retry-payment')}")
     record["recovery_message"] = message
-    try:
-        _save_pending(record, path)
-    except OSError:
-        print("Payment intent recovery JSON: " + json.dumps(record), file=sys.stderr)
-    log.error(message)
-    return PaymentError(message)
+    unsaved = _save_or_name(record, path)
+    log.error(message + unsaved)
+    return PaymentError(message + unsaved)
 
 
 def _recheck_intent(record: dict, path: Path) -> PaymentError:
@@ -939,27 +1170,45 @@ def _recheck_intent(record: dict, path: Path) -> PaymentError:
         f"{finding}. This record never carried a transaction, so it cannot be presented; "
         "nothing was or will be paid again for this request. If the wallet made the payment, "
         "the door's operator can take it with the txid, derivation prefix and suffix in this file.")
-    _save_pending(record, path)
-    return PaymentError(f"Request {record['request_id']}: {record['recovery_message']} Record: {path}.")
+    unsaved = _save_or_name(record, path)
+    return PaymentError(f"Request {record['request_id']}: {record['recovery_message']} "
+                        f"Record: {path}.{unsaved}")
 
 
-def retry_payment(path: str | Path) -> requests.Response:
-    """Replay a saved request using the original wallet, without making a payment."""
+def retry_payment(path: str | Path, sign_whole: bool | None = None) -> requests.Response:
+    """Present a saved payment again, without making a payment.
+
+    Any record holding a transaction is presented while its quote window is
+    open (the same bytes can never pay twice); after the window it refuses.
+    The multipart signing form is read now: ``sign_whole`` if given, else the
+    ``X402_SIGN_MULTIPART_BOUNDARY`` switch.
+    """
     from lib.metanet import get_identity_key
+    from lib.headers import sign_whole_multipart_content_type
     path = Path(path).expanduser()
     record = json.loads(path.read_text())
+    if record.get("closed_at") is not None:
+        raise PaymentError(f"Record {path} is closed ({record.get('state')}): nothing to present "
+                           "and nothing to pay.")
     if record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
     if "payment" not in record:
         raise _recheck_intent(record, path)
-    if record.get("state") in ("expired-unclaimed", "terminal-unresolved", "replayed-unconfirmed"):
-        raise PaymentError(
-            f"Payment {record['txid']}: {record['recovery_message']} Saved payment: {path}.")
     if "response" in record:
         raise PaymentError(
             f"Payment {record['txid']}: response already saved at {path}; "
             f"import its refund by hand: {_recovery_command(path, 'import-refund')}")
-    return _send_pending(record, path, MAX_PAYMENT_ATTEMPTS)
+    if not _window_open(record):
+        message = record.get("recovery_message") or (
+            "the quote window has closed; no new payment was made. Keep this file and give "
+            "the door's operator its txid, derivation prefix and suffix.")
+        raise PaymentError(f"Payment {record['txid']}: the quote window closed at "
+                           f"{_when(record['expires_at'])}, so it is not presented again. "
+                           f"{message} Saved payment: {path}.")
+    if sign_whole is None:
+        sign_whole = sign_whole_multipart_content_type()
+    record["state"] = "presenting"
+    return _send_pending(record, path, MAX_PAYMENT_ATTEMPTS, sign_whole)
 
 
 def paid_request(
@@ -981,9 +1230,11 @@ def paid_request(
     request.  Answers to the presented payment follow ``PAID_ANSWERS``.
 
     ``max_payment_attempts`` limits ordinary re-sends after the first paid
-    send.  Signed retryable 503s have a separate six-attempt budget.  All
-    sends must begin within five minutes of the quote; each send waits up to
-    ``X402_PAID_TIMEOUT`` seconds (default 900) for its answer.
+    send.  Retryable answers have a separate six-send budget; a signed 202 is
+    bounded by the window.  Every send must START within five minutes of the
+    quote; each waits up to ``X402_PAID_TIMEOUT`` seconds (default 900) for
+    its answer, and a send that started inside the window and got no answer is
+    presented once more after it.
     """
     from urllib.parse import urlparse
     from lib.headers import sign_whole_multipart_content_type
@@ -1003,6 +1254,13 @@ def paid_request(
     if response.status_code != 402 or response.signature_verdict != "signed":
         return response
     payment_req = parse_402_response(response)
+    # A GET or HEAD carries no body, so its payment can only go in the header
+    # (as the reference's client decides): refuse BEFORE paying if the door
+    # does not take a header payment.
+    bodyless = method.upper() in ("GET", "HEAD")
+    if bodyless and payment_req.transports and "header" not in payment_req.transports:
+        raise PaymentError(f"A {method.upper()} request cannot carry a multipart payment and "
+                           "the door does not take one in the header; no payment created.")
     if response.headers.get("Date"):
         try:
             server_time = parsedate_to_datetime(response.headers["Date"]).timestamp()
@@ -1014,7 +1272,7 @@ def paid_request(
     parsed_url = urlparse(url)
     server_base = f"{parsed_url.scheme}://{parsed_url.netloc}"
     session = get_or_create_session(server_base)
-    PENDING_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_dirs()
     try:
         prune_closed()
     except Exception:
@@ -1043,7 +1301,7 @@ def paid_request(
     try:
         _save_pending(record, intent_path)
     except OSError as exc:
-        raise PaymentError(f"Could not write the payment record before paying; "
+        raise PaymentError(f"Could not write the payment record {intent_path} before paying; "
                            f"no payment created: {exc}") from exc
 
     # 2. The one wallet call that pays.  Never repeated for this request.
@@ -1054,10 +1312,10 @@ def paid_request(
     except PaymentError as exc:
         raise _wallet_failed(record, intent_path, exc) from exc
 
-    # 3. The transaction joins the record, which is renamed by txid.
+    # 3. The transaction joins the record, renamed by txid (a 64-hex txid only).
     payment_json = json.dumps(payment, separators=(",", ":"))
     original_body = body
-    if len(payment_json) > MULTIPART_THRESHOLD and payment_req.supports_multipart():
+    if len(payment_json) > MULTIPART_THRESHOLD and payment_req.supports_multipart() and not bodyless:
         body, headers["content-type"] = build_multipart_body(
             payment_json, body, headers.get("content-type"))
     else:
@@ -1067,13 +1325,18 @@ def paid_request(
         "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
         "body_sha256": hashlib.sha256(original_body or b"").hexdigest(),
     })
+    path = PENDING_DIR / f"{payment.txid}.json" if valid_txid(payment.txid) else intent_path
     try:
-        path = _save_pending(record)
+        _save_pending(record, path)
     except OSError as exc:
-        print(f"Payment {payment.txid} recovery JSON: {payment_json}", file=sys.stderr)
-        raise PaymentError(f"Payment {payment.txid}: could not save recovery file: {exc}. "
+        print(f"Could not write the payment record {path} ({exc}). Payment {payment.txid}: "
+              f"derivation prefix {payment['derivationPrefix']}, suffix "
+              f"{payment['derivationSuffix']}, {payment_req.satoshis} sats to {server_base}. "
+              "The wallet holds its transaction.", file=sys.stderr)
+        raise PaymentError(f"Payment {payment.txid}: could not save recovery file {path}: {exc}. "
                            f"The record of what was asked stays at {intent_path}.") from exc
-    intent_path.unlink(missing_ok=True)
+    if path != intent_path:
+        intent_path.unlink(missing_ok=True)
     return _send_pending(record, path, max_payment_attempts)
 
 

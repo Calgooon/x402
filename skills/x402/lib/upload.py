@@ -17,7 +17,9 @@ import urllib.parse
 import requests
 
 from lib import registry
-from lib.payment import paid_request
+from pathlib import Path
+
+from lib.payment import paid_request, PaymentError, _recovery_command
 
 # A year, in minutes (UHRP retention is expressed in minutes; 525600 = 365d).
 DEFAULT_RETENTION_MINUTES = 525_600
@@ -111,17 +113,26 @@ def do_upload(
         {"fileSize": file_size, "retentionPeriod": int(retention_minutes)},
         separators=(",", ":"),
     )
-    resp = paid_request("POST", f"{base}/upload", body=body)
+    try:
+        resp = paid_request("POST", f"{base}/upload", body=body)
+    except PaymentError as exc:
+        raise UploadError(f"/upload payment stopped: {exc}") from exc
 
+    state = getattr(resp, "payment_state", None) or {}
+    record = state.get("record")
+    if resp.status_code != 200 and record:
+        # A payment was made and presented: never advise another payment.
+        command = _recovery_command(Path(record), "retry-payment")
+        raise UploadError(
+            f"/upload answered HTTP {resp.status_code} after payment {state.get('txid')} was "
+            f"made: {resp.text[:300]}. Do not pay again. The payment is recorded at {record}; "
+            f"present the same payment again with: {command} (it never makes a new payment), "
+            "or give the server's operator the record's txid, derivation prefix and suffix."
+        )
     if resp.status_code == 413:
         raise UploadError(
-            "413 from /upload: the BRC-29 payment (its BEEF) exceeds this "
-            "server's request/header size limit. This happens when the paying "
-            "wallet funds from coins with heavy ancestry (large proof BEEFs). "
-            "Fix: pay from a wallet with lighter UTXOs, or use a server that "
-            "accepts large requests / advertises BRC-105 multipart transport. "
-            "(Cloudflare-hosted UHRP servers accept large headers; some "
-            "GCS-fronted ones cap near 8KB.)"
+            "413 from /upload before any payment: the request exceeds this "
+            "server's request/header size limit."
         )
     if resp.status_code != 200:
         raise UploadError(f"/upload failed: HTTP {resp.status_code}: {resp.text[:400]}")

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import re
+from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,10 +22,19 @@ from conftest import FakeResponse
 from lib import auth_request, metanet, payment
 from lib.headers import filter_signable_headers
 from lib.serialize import serialize_request
-from test_payment_retry import TXID, URL, server  # noqa: F401  (fixture)
+from test_payment_retry import SENDS, TXID, URL, server  # noqa: F401  (fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
 BAD_SIGNATURE = {"x-bsv-auth-signature": "00"}
+ELSEWHERE = {"Location": "https://elsewhere.example.test/paid"}
+
+
+def _after(seconds, answer):
+    """An answer that arrives only after ``seconds`` on the clock, INSIDE the send."""
+    def outcome(now):
+        now[0] += seconds
+        return answer
+    return outcome
 
 # (name, outcome) where outcome is what the door answers to a paid send:
 # an exception, or (status, body, signed[, extra headers]).
@@ -55,6 +65,23 @@ OUTCOMES = [
     ("signed 402 ERR_PAYMENT_NOT_CREDITED", (402, {"code": "ERR_PAYMENT_NOT_CREDITED"}, True)),
     ("fresh signed 402", (402, {"code": "ERR_PAYMENT_REQUIRED"}, True)),
     ("unsigned 402", (402, {"code": "ERR_PAYMENT_REQUIRED"}, False)),
+    # The folds of the 1.1.5 review: 408, 429, retryable, redirects, Retry-After
+    # as an HTTP date, and the clock advanced inside a send.
+    ("unsigned 408", (408, None, False)),
+    ("signed 408", (408, {"code": "ERR_REQUEST_TIMEOUT"}, True)),
+    ("unsigned 429", (429, {"error": "slow down"}, False, {"Retry-After": "1"})),
+    ("signed 429", (429, {"code": "ERR_RATE_LIMITED"}, True, {"Retry-After": "1"})),
+    ("signed 400 retryable", (400, {"code": "OTHER", "retryable": True}, True)),
+    ("signed 500 retryable", (500, {"code": "ERR_SERVER_MISCONFIGURED", "retryable": True}, True)),
+    ("signed 503 Retry-After date", (503, {"code": "ERR_PAYMENT_UNAVAILABLE"}, True,
+                                     {"Retry-After": formatdate(1004, usegmt=True)})),
+    ("signed 307 redirect", (307, {"moved": True}, True, ELSEWHERE)),
+    ("unsigned 302 redirect", (302, None, False, ELSEWHERE)),
+    ("timeout at 900 s", _after(900, requests.ReadTimeout("slow job"))),
+    ("connection drop at 299 s", _after(299, requests.ConnectionError("dropped"))),
+    ("signed 400 at 400 s", _after(400, (400, {"code": "ERR_PAYMENT_INVALID", "description": "bad script"}, True))),
+    ("signed 409 at 400 s", _after(400, (409, {"code": "ERR_PAYMENT_REPLAYED"}, True))),
+    ("signed 200 at 600 s", _after(600, (200, {"ok": True}, True))),
 ]
 
 STOPS = {  # outcome -> the state its record is kept in
@@ -73,14 +100,19 @@ STOPS = {  # outcome -> the state its record is kept in
     "signed 402 ERR_PAYMENT_NOT_CREDITED": "presenting",
     "fresh signed 402": "presenting",
     "unsigned 402": "presenting",
+    "signed 307 redirect": "presenting",
+    "unsigned 302 redirect": "presenting",
+    "signed 400 at 400 s": "terminal-unresolved",
+    "signed 409 at 400 s": "replayed-unconfirmed",
 }
+DELIVERED_FIRST = {"signed 200 at 600 s"}
 
 
 def _run(server, monkeypatch, outcome, mode, persistent):
     outcomes, actions, calls, _, _, _ = server
     if mode == "multipart":
         monkeypatch.setattr(payment, "MULTIPART_THRESHOLD", 1)
-    outcomes.extend([outcome] * 40 if persistent else [outcome] + [(200, {"ok": True}, True)] * 40)
+    outcomes.extend([outcome] * 400 if persistent else [outcome] + [(200, {"ok": True}, True)] * 40)
     try:
         result = payment.paid_request("POST", URL, body='{"input": "hello"}')
     except payment.PaymentError as exc:
@@ -91,6 +123,8 @@ def _run(server, monkeypatch, outcome, mode, persistent):
             assert "x-bsv-payment" not in headers and b'name="x-bsv-payment"' in data
         else:
             assert "x-bsv-payment" in headers
+    # A paid send never follows a redirect.
+    assert all(options.get("allow_redirects") is False for options in SENDS[1:])
     return result, actions, calls
 
 
@@ -112,7 +146,15 @@ def test_exactly_one_create_action(server, monkeypatch, name, outcome, mode, per
         if name == "signed 422 work bound":
             assert "ERR_PAYMENT_UNJUDGED" in result.payment_state["message"]
             assert "work bound" in result.payment_state["message"]
-    elif not persistent:
+        if name == "signed 400 at 400 s":
+            # A door's own late answer reaches the caller as the door's answer.
+            assert "ERR_PAYMENT_INVALID" in result.payment_state["message"]
+            assert "bad script" in result.payment_state["message"]
+            assert "quote expired" not in result.payment_state["message"]
+        if "redirect" in name:
+            assert "elsewhere.example.test" in str(result)
+            assert all("elsewhere" not in str(c[0]) for c in calls)
+    elif not persistent or name in DELIVERED_FIRST:
         assert getattr(result, "status_code", None) == 200
         assert closed.exists() and not record.exists()
         assert json.loads(closed.read_text())["state"] == "delivered"
@@ -182,7 +224,8 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
 
 def test_wallet_refusal_it_confirms_closes_the_record(server, monkeypatch):
     error, actions, calls, lists = _lost_wallet(server, monkeypatch, [], answered=True)
-    assert len(actions) == 1 and len(calls) == 1 and len(lists) == 2
+    # The count, then the newest 50 from each end (BRC-100 promises no order).
+    assert len(actions) == 1 and len(calls) == 1 and len(lists) == 3
     assert "made no payment" in str(error)
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))
@@ -226,7 +269,7 @@ def _door_reading_both(monkeypatch, accepts=("media-type", "whole")):
                         lambda data, **kw: hashlib.sha256(data).digest())
     seen = []
 
-    def request(method, url, headers, data, timeout):
+    def request(method, url, headers, data, timeout, **options):
         parsed = urlparse(url)
         signed = bytes.fromhex(headers["x-bsv-auth-signature"])
         form = None

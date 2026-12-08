@@ -72,7 +72,7 @@ class FakeNet:
             })
         raise requests.ConnectionError(f"unexpected POST {url}")
 
-    def request(self, method, url, headers=None, data=None, timeout=None):
+    def request(self, method, url, headers=None, data=None, timeout=None, **options):
         self.general.append((url, headers.get("x-bsv-auth-identity-key")))
         return FakeResponse(self.general_status, {"ok": self.general_status == 200})
 

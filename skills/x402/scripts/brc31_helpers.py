@@ -11,7 +11,8 @@ Usage:
   brc31_helpers.py session --clear-all              List and clear all stored sessions
   brc31_helpers.py auth <METHOD> <url> [body]      Authenticated request
   brc31_helpers.py pay <METHOD> <url> [body]       Auth + payment request
-  brc31_helpers.py retry-payment <saved-file>      Replay the identical saved payment
+  brc31_helpers.py retry-payment <saved-file> [--sign-multipart-whole]
+                                                   Present the identical saved payment again
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
   brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL]
                                                    UHRP file upload (pay /upload + PUT + public URL)
@@ -111,7 +112,7 @@ def main():
         if refund is not None:
             result["refund"] = refund
         print(json.dumps(result, indent=2))
-        if resp.signature_verdict != "signed":
+        if resp.signature_verdict != "signed" or (refund is not None and not refund.get("accepted")):
             sys.exit(1)
 
     elif cmd == "import-refund":
@@ -119,8 +120,15 @@ def main():
 
     elif cmd in ("pay", "retry-payment"):
         if cmd == "retry-payment":
-            resp = retry_payment(sys.argv[2])
+            # The multipart signing form is read at retry time: the
+            # X402_SIGN_MULTIPART_BOUNDARY switch, or --sign-multipart-whole.
+            args = [a for a in sys.argv[2:] if a != "--sign-multipart-whole"]
+            resp = retry_payment(args[0], sign_whole=True if len(args) < len(sys.argv) - 2 else None)
         else:
+            from lib.payment import open_records_notice
+            notice = open_records_notice()
+            if notice:
+                print(notice, file=sys.stderr)
             resp = _pay_from_args()
         result = {
             "status": resp.status_code,
@@ -128,13 +136,13 @@ def main():
             "headers": dict(resp.headers),
             "body": resp.text,
         }
-        if resp.signature_verdict != "signed":
-            print(json.dumps(result, indent=2))
-            sys.exit(1)
         if hasattr(resp, "refund_result"):
             result["refund"] = resp.refund_result
         if hasattr(resp, "payment_state"):
             result["payment"] = resp.payment_state
+        if resp.signature_verdict != "signed":
+            print(json.dumps(result, indent=2))
+            sys.exit(1)
         # Parse response body once for auto-detection
         body_parsed = None
         try:
@@ -162,6 +170,9 @@ def main():
         except Exception:
             pass
         print(json.dumps(result, indent=2))
+        if "refund" in result and not result["refund"].get("accepted"):
+            # A refund the wallet did not take is saved; its import-refund command is printed.
+            sys.exit(1)
 
     elif cmd == "upload":
         # upload <file> [server] [retention_min] [--public-base URL]

@@ -54,6 +54,10 @@ class AuthRequestError(Exception):
     pass
 
 
+class QuoteWindowClosed(AuthRequestError):
+    """A paid send was not sent: the quote window closed before it could start."""
+
+
 def verify_response(response, session: Session, request_id_bytes: bytes) -> str:
     """Verify the response payload against the session identity and request ID."""
     h = {k.lower(): v for k, v in response.headers.items()}
@@ -96,6 +100,7 @@ def authenticated_request(
     timeout: float = 300,
     _deadline: float | None = None,
     sign_whole_multipart_content_type: bool | None = None,
+    _paid: bool = False,
 ) -> _requests.Response:
     """Make an authenticated BRC-31 request.
 
@@ -267,7 +272,10 @@ def authenticated_request(
     if _deadline is not None:
         remaining = _deadline - time.time()
         if remaining <= 0:
-            raise AuthRequestError("Payment quote window expired before send.")
+            raise QuoteWindowClosed("Payment quote window expired before send.")
+    # A paid send never follows a redirect: the payment would go to whatever
+    # host the Location names.  The caller sees the 3xx and stops.
+    extra = {"allow_redirects": False} if _paid else {}
     try:
         response = _requests.request(
             method=method.upper(),
@@ -275,6 +283,7 @@ def authenticated_request(
             headers=merged_headers,
             data=body_bytes,
             timeout=timeout,
+            **extra,
         )
     except _requests.RequestException as e:
         raise AuthRequestError(f"HTTP request failed: {e}") from e
@@ -312,6 +321,7 @@ def authenticated_request(
             _deadline=_deadline,
             _allow_session_refresh=False,  # only retry once; avoid loops
             sign_whole_multipart_content_type=sign_whole_multipart_content_type,
+            _paid=_paid,
         )
 
     return response
