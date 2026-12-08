@@ -12,6 +12,9 @@
 - **`auth` imports a refund** carried in any signed body, as `pay` does, so a `/status` poll with either command takes a deferred refund (issue #8).
 - **SKILL.md** no longer says no agent advertises multipart; every x402agency.com agent does (issue #1).
 - **Multipart signing switch** `X402_SIGN_MULTIPART_BOUNDARY`, off: on, a `multipart/form-data` content type is signed whole, boundary included, as the reference signs it. Off until the doors in production read both forms. The wire bytes are unchanged.
+- **Handshake session nonce is 48 bytes** (the reference's auth middleware refuses an `initialNonce` of any other length; the fleet's doors accept any). Witnessed against a production door.
+- **Any 4xx to a presented payment stops**, signed or not, with the record kept and the door's code and description named (a 422 work-bound decline is the same result as a 400).
+- **No label on the wallet action**: MetaNet Client asks permission for each new label. A lost answer is matched by the payment's payee script.
 - **Checks:** `tests/test_one_payment.py` counts `createAction` for every answer, header and multipart; `scripts/reference-check/` runs the helper against the reference's own auth and payment middleware.
 
 ## 1.1.4
