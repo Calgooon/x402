@@ -252,12 +252,15 @@ def test_multipart_record_members_from_the_moment_of_choice(door, monkeypatch):
     assert pending["signing_fallback_used"] is False
     payment_json = json.dumps(pending["payment"], separators=(",", ":"))
     assert pending["payment_json_bytes"] == len(payment_json.encode())
-    assert pending["request_body_bytes"] == len(base64.b64decode(pending["body"]))
+    # The caller's body, not the envelope; the envelope has its own member.
+    assert pending["request_body_bytes"] == len(json.dumps(json.loads(BODY), separators=(",", ":")))
+    assert pending["multipart_body_bytes"] == len(base64.b64decode(pending["body"]))
     assert pending["transaction_bytes"] == 3
     closed = _record()
     assert "payment" not in closed and "body" not in closed and "headers" not in closed
     assert closed["signing_form"] == WHOLE and closed["signing_fallback_used"] is True
     assert closed["request_body_bytes"] == pending["request_body_bytes"]
+    assert closed["multipart_body_bytes"] == pending["multipart_body_bytes"]
     for key in payment.TRANSPORT_KEYS:
         assert result.payment_state[key] == closed[key]
         assert isinstance(closed[key], (str, int, bool, type(None)))
@@ -296,7 +299,8 @@ def test_retry_payment_auto_tries_the_other_form_once(door, monkeypatch):
     door.sends.clear()
     [path] = payment.PENDING_DIR.glob("*.json")
     assert payment.retry_payment(path, signing="auto").status_code == 200
-    assert [f for _, f, _ in door.sends] == [MEDIA, MEDIA, WHOLE] and len(door.actions) == 1
+    # The record's media-type form was refused: auto starts in the whole form.
+    assert [f for _, f, _ in door.sends] == [WHOLE] and len(door.actions) == 1
 
 
 def test_retry_payment_refuses_an_unknown_form(door, monkeypatch):
@@ -407,3 +411,113 @@ def test_preimage_is_115s(index):
         whole = serialize_request(RID, "POST", "/paid", "?q=1",
                                   filter_signable_headers(sent, whole_multipart=True), body)
         assert whole.hex() == expected
+
+
+# --- The review's folds (1.1.6) ---
+
+def _refused_record(door, monkeypatch, switch):
+    """A multipart record the door refused (unsigned 401s) under ``switch``."""
+    door.reads = ()
+    _pay(monkeypatch, switch)
+    door.sends.clear()
+    [path] = payment.PENDING_DIR.glob("*.json")
+    return path
+
+
+@pytest.mark.parametrize("env, kwargs, expected", [
+    # 1. An explicit argument wins over the environment, True and False alike.
+    ("on", {"sign_whole": False}, MEDIA),
+    ("auto", {"sign_whole": False}, MEDIA),
+    ("off", {"sign_whole": True}, WHOLE),
+    # signing= is named before sign_whole=.
+    ("off", {"signing": "on", "sign_whole": False}, WHOLE),
+    # 2. No argument: the environment.
+    ("on", {}, WHOLE),
+    ("on", {"sign_whole": None}, WHOLE),
+    # 3. Neither: the default, off.
+    (None, {}, MEDIA),
+])
+def test_retry_signing_source_order(door, monkeypatch, env, kwargs, expected):
+    path = _refused_record(door, monkeypatch, "on" if expected == MEDIA else "off")
+    door.reads = (MEDIA, WHOLE)
+    if env is None:
+        monkeypatch.delenv("X402_SIGN_MULTIPART_BOUNDARY", raising=False)
+    else:
+        monkeypatch.setenv("X402_SIGN_MULTIPART_BOUNDARY", env)
+    assert payment.retry_payment(path, **kwargs).status_code == 200
+    assert [f for _, f, _ in door.sends] == [expected] and len(door.actions) == 1
+
+
+@pytest.mark.parametrize("tried, untried", [(MEDIA, WHOLE), (WHOLE, MEDIA)])
+def test_retry_auto_starts_in_the_untried_form(door, monkeypatch, tried, untried):
+    path = _refused_record(door, monkeypatch, "on" if tried == WHOLE else "off")
+    door.reads = (untried,)
+    response = payment.retry_payment(path, signing="auto")
+    assert response.status_code == 200
+    assert [f for _, f, _ in door.sends] == [untried] and len(door.actions) == 1
+    assert _record()["signing_form"] == untried and _record()["signing_fallback_used"] is True
+
+
+def test_retry_auto_does_not_repeat_a_refused_form(door, monkeypatch):
+    path = _refused_record(door, monkeypatch, "off")
+    # The door reads neither: the untried form is refused too, and the refused
+    # media-type form is not presented again.
+    with pytest.raises(payment.PaymentError, match="both forms"):
+        payment.retry_payment(path, signing="auto")
+    assert [f for _, f, _ in door.sends] == [WHOLE, WHOLE] and len(door.actions) == 1
+    assert json.loads(path.read_text())["signing_fallback_used"] is True
+
+
+def test_retry_auto_falls_back_to_a_form_not_refused(door, monkeypatch):
+    path = _refused_record(door, monkeypatch, "off")
+    record = json.loads(path.read_text())
+    record["last_answer"] = {"status": 503, "signed": False}    # media-type form never refused
+    path.write_text(json.dumps(record))
+    door.reads = (MEDIA,)
+    assert payment.retry_payment(path, signing="auto").status_code == 200
+    assert [f for _, f, _ in door.sends] == [WHOLE, WHOLE, MEDIA] and len(door.actions) == 1
+
+
+def test_retry_auto_after_both_forms_presents_nothing(door, monkeypatch):
+    path = _refused_record(door, monkeypatch, "auto")
+    assert json.loads(path.read_text())["signing_fallback_used"] is True
+    door.reads = (MEDIA, WHOLE)
+    with pytest.raises(payment.PaymentError, match="both multipart signing forms") as exc:
+        payment.retry_payment(path, signing="auto")
+    assert "nothing was presented" in str(exc.value) and "--sign-multipart off|on" in str(exc.value)
+    assert door.sends == [] and len(door.actions) == 1
+    # A named form still presents it.
+    assert payment.retry_payment(path, signing="on").status_code == 200
+    assert [f for _, f, _ in door.sends] == [WHOLE]
+
+
+@pytest.mark.parametrize("body, caller_bytes", [(BODY, 17), ("", 0), (None, 0)])
+def test_request_body_bytes_is_the_callers(door, monkeypatch, body, caller_bytes):
+    monkeypatch.setattr(payment, "MULTIPART_THRESHOLD", 1)
+    monkeypatch.delenv("X402_SIGN_MULTIPART_BOUNDARY", raising=False)
+    response = payment.paid_request("POST", URL, body=body)
+    record = _record()
+    envelope = door.sends[-1][2]
+    assert record["transport"] == "multipart"
+    assert record["request_body_bytes"] == caller_bytes
+    assert record["multipart_body_bytes"] == len(envelope) > caller_bytes
+    assert response.payment_state["request_body_bytes"] == caller_bytes
+
+
+def test_request_body_bytes_read_from_a_115_record(door, monkeypatch):
+    """A record written by 1.1.5 holds only the envelope: the caller's body is read from it."""
+    path = _refused_record(door, monkeypatch, "off")
+    record = json.loads(path.read_text())
+    for key in payment.TRANSPORT_KEYS + ("signing_form",):
+        record.pop(key, None)
+    facts = payment._transport_facts(record)
+    assert facts["request_body_bytes"] == 17
+    assert facts["multipart_body_bytes"] == len(base64.b64decode(record["body"]))
+    assert facts["transport"] == "multipart"
+
+
+def test_header_record_has_no_envelope(door, monkeypatch):
+    _pay(monkeypatch, None, multipart=False)
+    record = _record()
+    assert record["transport"] == "header" and record["multipart_body_bytes"] is None
+    assert record["request_body_bytes"] == 17
