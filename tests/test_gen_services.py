@@ -1,4 +1,5 @@
 """Service generation preserves registry values and README boundaries."""
+from __future__ import annotations
 
 import runpy
 from decimal import Decimal

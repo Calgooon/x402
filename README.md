@@ -60,7 +60,16 @@ Requires [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and eithe
 
 ### Prerequisites
 
-Install **Python 3** with `requests` (`pip install requests`), then choose a wallet. Both paths speak BRC-100 over HTTP; the helper sends every wallet call to `X402_WALLET_URL`.
+Python 3.9 or later: the one macOS ships works. Install `requests` into a virtual environment (a system or Homebrew Python refuses a plain `pip install` as externally managed):
+
+```sh
+python3 -m venv ~/.x402-venv
+~/.x402-venv/bin/python -m pip install requests
+```
+
+Then run the helper with `~/.x402-venv/bin/python` wherever these pages say `python3`. On the Python macOS ships, `requests` prints a `NotOpenSSLWarning` (its ssl module is built on LibreSSL); the helper still works over HTTPS with certificates checked. A Python older than 3.9, or one without `requests`, gets one sentence saying what to do and exit code 2, not a traceback.
+
+Then choose a wallet. Both paths speak BRC-100 over HTTP; the helper sends every wallet call to `X402_WALLET_URL`.
 
 1. **For a person: MetaNet Client.** Download [MetaNet Client](https://getmetanet.com) and run it at `localhost:3321`, the helper's default wallet URL.
 2. **For an agent with no human: bsv-wallet-cli.** Use the self-hosted headless daemon from the [public wallet README](https://github.com/Calhooon/bsv-wallet-cli#readme). Its current installation and inspection commands are:
@@ -177,7 +186,8 @@ All payment is automatic - no confirmation prompts for typical micropayments (1â
 
 | Version | State |
 |:--|:--|
-| **1.1.6** | Current. Either multipart signing form, one fallback, and a record of how each payment travelled. No default changed. |
+| **1.1.7** | Current. Runs on Python 3.9, the Python a Mac ships with. Nothing about paying changed. |
+| 1.1.6 | Superseded. Does not start on Python 3.9; update when convenient. |
 | 1.1.5 | Superseded. Update when convenient. |
 | 1.1.3, 1.1.4 | Superseded. Update. |
 | 1.1.2 and older | Superseded. **Update before the next payment.** |
@@ -266,6 +276,8 @@ Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the perma
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
+
+- **1.1.7** - Runs on Python 3.9, the Python a Mac ships with (1.1.6 stopped at import there with a `TypeError`); a plain sentence and exit code 2 for a Python older than 3.9 or a missing `requests`; CI tests 3.9, 3.10, 3.12 and 3.14. Nothing about paying changed.
 
 - **1.1.6** - The multipart signing switch has three states, `off` (still the default), `on` and `auto` (one second try in the other form after an unsigned 401, never a second payment); `retry-payment --sign-multipart off|on|auto`; every record and `pay`'s output say how the payment travelled; the multipart boundary and parts as the reference builds them.
 

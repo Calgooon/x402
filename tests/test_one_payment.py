@@ -7,6 +7,7 @@ Then the lost-wallet-answer cases, the answer table against the README, and
 the multipart signing switch against a local door that reads both forms.
 No real wallet or network is touched.
 """
+from __future__ import annotations
 import base64
 import hashlib
 import json

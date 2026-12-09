@@ -4,6 +4,7 @@ No real wallet or network is touched. ``requests.post`` (wallet + handshake)
 and ``requests.request`` (general messages) are replaced with fakes that route
 by URL.
 """
+from __future__ import annotations
 import base64
 import json
 import os

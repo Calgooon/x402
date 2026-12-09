@@ -1,4 +1,5 @@
 """Registry discovery must separate R2 uploads from public downloads."""
+from __future__ import annotations
 import pytest
 import cli
 from lib.upload import _derive_public_url

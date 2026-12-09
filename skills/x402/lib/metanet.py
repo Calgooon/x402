@@ -12,6 +12,7 @@ second wallet daemon (e.g. ``http://localhost:3322``). Every wallet call
 
 All methods make synchronous HTTP calls using the requests library.
 """
+from __future__ import annotations
 
 import requests
 import json

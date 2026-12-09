@@ -19,13 +19,30 @@ Usage:
   brc31_helpers.py execute-action <json>           Execute a pending action template (broadcasts tx)
 """
 import sys
+
+# Before anything else, in syntax older Pythons parse (no annotations, no
+# f-strings; this whole file parses on 3.7 and later): the helper needs
+# Python 3.9 or later (the one macOS ships at /usr/bin/python3 is 3.9).
+if sys.version_info < (3, 9):
+    sys.stderr.write(
+        "x402 needs Python 3.9 or later, but this is Python %d.%d.%d (%s); "
+        "run the helper with a newer python3%s.\n" % (
+            sys.version_info[0], sys.version_info[1], sys.version_info[2],
+            sys.executable,
+            ", for example /usr/bin/python3, the one macOS ships"
+            if sys.platform == "darwin" else ""))
+    sys.exit(2)
+
 import os
 import json
-import requests as _requests
 
 # Add project root to path so lib/ imports work
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from lib.preflight import require_requests
+require_requests()
+
+import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
 from lib.payment import paid_request, retry_payment, import_refund

@@ -21,6 +21,7 @@ the helper from this checkout:
 Usage: run.py <directory holding the .mjs files and node_modules>
 Prints one JSON line per step and exits 1 if a step's result is not the expected one.
 """
+from __future__ import annotations
 import base64
 import json
 import os

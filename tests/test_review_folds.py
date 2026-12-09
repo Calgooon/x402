@@ -4,6 +4,7 @@ M1 and M2 (the must-folds), S1 to S6, and the second reader's confirmed
 claims 4, 6, 7 and 8. No real wallet or network is touched; the clock is the
 fixture's, advanced inside sends where a case needs it.
 """
+from __future__ import annotations
 import base64
 import json
 import os

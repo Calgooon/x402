@@ -7,6 +7,7 @@ BRC-31 authentication uses random nonces at two levels:
 
 All are represented as base64 strings in HTTP headers and JSON bodies.
 """
+from __future__ import annotations
 
 import os
 import base64

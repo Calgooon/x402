@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.7
+
+**Who it was broken for.** Anyone who ran the helper on Python 3.9, which is the `python3` a current Mac ships at `/usr/bin/python3` (3.9.6). 1.1.6 stopped at import with `TypeError: unsupported operand type(s) for |` from `lib/metanet.py`: two modules (`lib/metanet.py`, `lib/session.py`) wrote six annotations as `X | None`, which Python evaluates when a function is defined and which needs 3.10. A visitor following "Start in 60 seconds" on a stock Mac got a traceback, and nothing said which Python was needed.
+
+**Nothing about paying changed.** The same requests, the same signatures, the same records, the same answers: the 1.1.6 tests pass unchanged in content, the wire vectors and the signed preimage pins are byte-equal, and the default path's requests for the same inputs are byte-equal to 1.1.6's. Records left in `~/.x402/` by 1.1.6 are read by 1.1.7 unchanged. Installed plugin copies update from the manifest's `version`: `/plugin marketplace update calgooon-x402`, then `/plugin update x402@calgooon-x402`.
+
+- **Python 3.9 or later: the one macOS ships works.** Every module but the two entry points starts with `from __future__ import annotations`, so no annotation is evaluated at run time; nothing else in the helper needs 3.10 (no `match`, no `zip(strict=)`, no `X | Y` in `isinstance`, no standard library added after 3.9).
+- **A plain sentence instead of a traceback.** `scripts/brc31_helpers.py` and `cli.py` check the version first, in syntax Python 3.7 and 3.8 parse, and a Python older than 3.9 gets one sentence naming the version needed, the version found and what to do, with exit code 2. A Python without `requests` gets one sentence with the command that installs it: into the active virtual environment, or, outside one, into a new one at `~/.x402-venv` (never `--break-system-packages`); exit code 2.
+- **The floor cannot rot.** `tests/test_python_floor.py` imports every module in a fresh interpreter, checks that every module but the entry points carries the future import and that none uses a construct that needs 3.10, and checks both sentences. CI runs the suite on Python 3.9, 3.10, 3.12 and 3.14; the reference check stays on 3.12.
+- **The words.** README and SKILL.md say "Python 3.9 or later: the one macOS ships works" where setup is described, and show `requests` installed in a virtual environment. On the Python macOS ships, `requests` prints a `NotOpenSSLWarning` (LibreSSL); HTTPS works and certificates are checked.
+
 ## 1.1.6
 
 **No default changed.** The multipart signing switch is still off unless you set it; the threshold (8,192 bytes of payment JSON), the header path, the table of answers and the one-payment rule are as in 1.1.5.

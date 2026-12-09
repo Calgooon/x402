@@ -11,12 +11,19 @@ permissions:
 
 jobs:
   test:
+    # Python 3.9 is the floor (the python3 macOS ships at /usr/bin/python3);
+    # 3.14 is the newest stable release.
+    name: test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.10', '3.12', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: python3 -m pip install -r skills/x402/requirements.txt pytest
       - name: Run tests

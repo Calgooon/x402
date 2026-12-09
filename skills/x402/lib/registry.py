@@ -1,4 +1,5 @@
 """Agent name registry — resolves short names to full URLs via x402agency.com."""
+from __future__ import annotations
 import json
 import os
 import time
