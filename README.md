@@ -67,7 +67,7 @@ python3 -m venv ~/.x402-venv
 ~/.x402-venv/bin/python -m pip install requests
 ```
 
-Then run the helper with `~/.x402-venv/bin/python` wherever these pages say `python3`. On the Python macOS ships, `requests` prints a `NotOpenSSLWarning` (its ssl module is built on LibreSSL); the helper still works over HTTPS with certificates checked. A Python older than 3.9, or one without `requests`, gets one sentence saying what to do and exit code 2, not a traceback.
+Then run the helper with `~/.x402-venv/bin/python` wherever these pages say `python3`. The helper works with the Mac's own Python and its LibreSSL, over HTTPS with certificates checked. A Python older than 3.9, or one without `requests`, gets one sentence saying what to do and exit code 2, not a traceback.
 
 Then choose a wallet. Both paths speak BRC-100 over HTTP; the helper sends every wallet call to `X402_WALLET_URL`.
 
