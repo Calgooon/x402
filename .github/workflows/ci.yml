@@ -26,7 +26,9 @@ jobs:
     # The helper against the reference's own auth and payment middleware
     # (ts-stack 57c5f130 versions, pinned in scripts/reference-check/package-lock.json):
     # a sign-in, a 402, a paid 200, a lost answer re-presented (409), and a
-    # payment over the multipart threshold under both signing forms.
+    # payment over the multipart threshold under each state of the signing
+    # switch (off, on, auto), and the reference's own multipart body compared
+    # byte for byte with the helper's.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
