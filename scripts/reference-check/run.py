@@ -12,12 +12,16 @@ the helper from this checkout:
   4. repeat         a paid request whose first answer the proxy drops: the helper
                     re-presents the SAME payment; the door answers 409; one createAction
   5. multipart      a payment over 8,192 bytes, multipart body, read by the door's
-                    own multipartPayment.ts: once with today's signing form (switch
-                    off) and once with the reference's (X402_SIGN_MULTIPART_BOUNDARY=1)
+                    own multipartPayment.ts, under each state of the signing switch:
+                    off (refused), on (served), auto (refused unsigned in the media-type
+                    form, then the SAME payment signed whole, served); one createAction each
+  6. wire           the reference's own buildMultipartPayment (vector.mjs) and the
+                    helper's build_multipart_body, byte for byte, for the same inputs
 
 Usage: run.py <directory holding the .mjs files and node_modules>
 Prints one JSON line per step and exits 1 if a step's result is not the expected one.
 """
+import base64
 import json
 import os
 import socket
@@ -84,9 +88,15 @@ def paid(base, body, **kw):
     before = wallet("_count")["createAction"]
     try:
         r = payment.paid_request("POST", f"{base}/paid", body=body)
-        out = {"status": r.status_code, "verdict": r.signature_verdict, "body": r.text[:160]}
+        out = {"status": r.status_code, "verdict": r.signature_verdict, "body": r.text[:160],
+               "record": {k: (getattr(r, "payment_state", None) or {}).get(k)
+                          for k in payment.TRANSPORT_KEYS}}
     except Exception as exc:  # noqa: BLE001
         out = {"error": f"{type(exc).__name__}: {str(exc)[:240]}"}
+        kept = sorted(payment.PENDING_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        if kept:
+            record = json.loads(kept[-1].read_text())
+            out["record"] = {k: record.get(k) for k in payment.TRANSPORT_KEYS}
     out["createAction"] = wallet("_count")["createAction"] - before
     return out
 
@@ -114,15 +124,37 @@ try:
          answer=out.get("error", out.get("status")))
 
     wallet("_pad", {"bytes": 9000})
-    for form, switch, expected in (("media-type (today's, switch off)", None, "refused"),
-                                   ("whole (reference's, switch on)", "1", 200)):
+    for form, switch, expected, fallback in (
+            ("media-type (switch off, the default)", None, "refused", False),
+            ("whole (switch on, as 1.1.5's =1)", "1", 200, False),
+            ("auto (media-type, then whole once)", "auto", 200, True)):
         if switch:
             os.environ["X402_SIGN_MULTIPART_BOUNDARY"] = switch
         else:
             os.environ.pop("X402_SIGN_MULTIPART_BOUNDARY", None)
         out = paid(door, '{"q":4}')
         got = out.get("status") if out.get("status") == 200 else "refused"
-        step(f"multipart {form}", [expected, 1], [got, out["createAction"]], **out)
+        step(f"multipart {form}", [expected, 1, fallback],
+             [got, out["createAction"], out.get("record", {}).get("signing_fallback_used")], **out)
+    os.environ.pop("X402_SIGN_MULTIPART_BOUNDARY", None)
+
+    cases = [{"payment": json.dumps({"derivationPrefix": "p", "transaction": "QUJD"}),
+              "body": base64.b64encode(b'{"q":5}').decode(), "contentType": "application/json"},
+             {"payment": "{}", "body": None, "contentType": None},
+             {"payment": "{}", "body": "", "contentType": "application/octet-stream"},
+             {"payment": '{"x":1}', "body": base64.b64encode(bytes(range(256))).decode(),
+              "contentType": "image/png"}]
+    for case in cases:
+        case["boundary"] = payment.new_multipart_boundary()
+    reference = json.loads(subprocess.run([NODE, str(WORK / "vector.mjs")], cwd=WORK, check=True,
+                                          input=json.dumps(cases).encode(), capture_output=True).stdout)
+    same = []
+    for case, ref in zip(cases, reference):
+        body, content_type = payment.build_multipart_body(
+            case["payment"], None if case["body"] is None else base64.b64decode(case["body"]),
+            case["contentType"], boundary=case["boundary"])
+        same.append(content_type == ref["contentType"] and body == base64.b64decode(ref["body"]))
+    step("wire", [True] * len(cases), same)
 finally:
     for p in procs:
         p.terminate()

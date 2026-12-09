@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.6
+
+**No default changed.** The multipart signing switch is still off unless you set it; the threshold (8,192 bytes of payment JSON), the header path, the table of answers and the one-payment rule are as in 1.1.5. Records left in `~/.x402/pending/` by 1.1.5 are read by 1.1.6 unchanged. Installed plugin copies update from the manifest's `version`: `/plugin marketplace update calgooon-x402`, then `/plugin update x402@calgooon-x402`.
+
+- **The multipart signing switch has three states**, named in one place (`lib/headers.py`, and the README's "Large payments"): `off`, the default, signs a multipart content type as its media type alone; `on` signs it whole, boundary included, as the reference does; `auto` signs the media type alone and, if the door answers that multipart request with an unsigned 401, presents the same payment once more signed whole, then stops. `X402_SIGN_MULTIPART_BOUNDARY=1` and `--sign-multipart-whole` work exactly as in 1.1.5 (they mean `on`).
+- **One fallback, under `auto` only.** The second try carries the same payment bytes, the same body and the same derivation prefix and suffix, with a new signature (and a fresh sign-in if the door asks for one). The wallet is never asked for a second payment. A signed 401, and any 401 to a payment sent in the header, is not a trigger.
+- **Any 401 to a multipart payment names the remedy**, signed or not, under every state: the switch, and `retry-payment --sign-multipart off|on|auto`, which presents the same payment in the form you name while the quote window is open.
+- **The record says how the payment travelled.** Every record (from the moment the transport is chosen) and every closed record keep `transport` (`header` or `multipart`), `payment_json_bytes`, `transaction_bytes`, `request_body_bytes`, `signing_form` (`media-type` or `whole`, multipart only) and `signing_fallback_used`. The `payment` member of `pay`'s output carries the same.
+- **The multipart body as the reference builds it.** The boundary is `----BsvPayment` and 16 random bytes in hex (32 characters), drawn again if it occurs in the payment or the body; the parts, their order and their headers equal ts-stack's `buildMultipartPayment` byte for byte (pinned by `tests/multipart_vectors.json`). An empty request body now travels as an empty `body` part, as the reference sends it.
+- **To turn `auto` on:** `export X402_SIGN_MULTIPART_BOUNDARY=auto`. A future release will sign whole by default once the public x402agency.com agents read both forms.
+- **Checks:** `tests/test_multipart_forms.py` runs each state against a door that reads only the media-type form, one that reads only the whole form and one that reads both, counting one `createAction` in every run; a request's signed preimage is pinned against 1.1.5's. `scripts/reference-check/` adds `auto` against the reference's middleware and compares the reference's own multipart body with the helper's.
+
 ## 1.1.5
 
 **Migration: update.** A copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment. Installed plugin copies update from the manifest's `version`: `/plugin marketplace update calgooon-x402`, then `/plugin update x402@calgooon-x402`. Records left in `~/.x402/pending/` by 1.1.3 or 1.1.4 are read by 1.1.5 unchanged.

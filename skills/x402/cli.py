@@ -414,7 +414,10 @@ def cmd_pay(args):
 def cmd_retry_payment(args):
     """Present a saved payment again without creating a new transaction."""
     try:
-        response = retry_payment(args.file, sign_whole=True if args.sign_multipart_whole else None)
+        if args.sign_multipart is not None:
+            response = retry_payment(args.file, signing=args.sign_multipart)
+        else:
+            response = retry_payment(args.file, sign_whole=True if args.sign_multipart_whole else None)
     except (PaymentError, OSError, ValueError) as exc:
         print_err(str(exc))
         return 1
@@ -572,6 +575,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_retry.add_argument(
         "--sign-multipart-whole", action="store_true",
         help="Sign a multipart content type whole, boundary included (the reference's form); "
+             "the same as --sign-multipart on.")
+    p_retry.add_argument(
+        "--sign-multipart", choices=("off", "on", "auto"), default=None, metavar="FORM",
+        help="The multipart signing form for this retry: off (the media type only), on (whole, "
+             "boundary included) or auto (off, then once on after an unsigned 401); "
              "default: the X402_SIGN_MULTIPART_BOUNDARY switch at retry time.")
 
     # --- upload ---

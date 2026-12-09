@@ -1,6 +1,6 @@
 ---
 name: x402
-version: 1.1.5
+version: 1.1.6
 description: "Make BSV-authenticated or paid API requests. Use for: BRC-31 auth, 402 payment, BSV micropayments, x402, paid API calls. Requires a BRC-100 wallet (MetaNet Client at localhost:3321, or X402_WALLET_URL)."
 argument-hint: [URL or description of API to call]
 ---
@@ -161,7 +161,7 @@ A paid send must START inside the quote's five-minute window; it then waits up t
 
 Payment is sent via `x-bsv-payment` header as JSON: `{"derivationPrefix":"...","derivationSuffix":"...","transaction":"<base64 BEEF>"}`. The client handles this automatically.
 
-**Transport:** Payment normally rides in the `x-bsv-payment` header. For payments larger than 8KB, the client uses BRC-105 multipart/form-data transport **when the server advertises it** (`x-bsv-payment-transports: multipart` on the 402); otherwise it keeps the payment in the header. Typical payments are ~2KB, so the header is the usual transport, but a wallet holding coins descended from large transactions can make a payment of megabytes, far past any CDN's header cap: multipart is the transport that carries it. Every x402agency.com agent advertises `x-bsv-payment-transports: header,multipart` on its 402 and reads BRC-105 multipart bodies, so the client's switch above 8KB does engage against them.
+**Transport:** Payment normally rides in the `x-bsv-payment` header. For payments larger than 8KB, the client uses BRC-105 multipart/form-data transport **when the server advertises it** (`x-bsv-payment-transports: multipart` on the 402); otherwise it keeps the payment in the header. Typical payments are ~2KB, so the header is the usual transport, but a wallet holding coins descended from large transactions can make a payment of megabytes, far past any CDN's header cap: multipart is the transport that carries it. Every x402agency.com agent advertises `x-bsv-payment-transports: header,multipart` on its 402 and reads BRC-105 multipart bodies, so the client's switch above 8KB does engage against them. The request signature covers a multipart content type in one of two forms, set by `X402_SIGN_MULTIPART_BOUNDARY`: `off` (the default) signs the media type alone, `on` signs it whole as the reference does, `auto` signs the media type alone and, after an unsigned 401, presents the same payment once more signed whole (never a second payment). A 401 to a multipart payment names `retry-payment --sign-multipart off|on|auto`. Each payment record says how it travelled (`transport`, sizes in bytes, `signing_form`, `signing_fallback_used`).
 
 ## Testing without a live door
 

@@ -177,7 +177,8 @@ All payment is automatic - no confirmation prompts for typical micropayments (1â
 
 | Version | State |
 |:--|:--|
-| **1.1.5** | Current. One payment per request, recorded before the wallet is called. |
+| **1.1.6** | Current. Either multipart signing form, one fallback, and a record of how each payment travelled. No default changed. |
+| 1.1.5 | Superseded. Update when convenient. |
 | 1.1.3, 1.1.4 | Superseded. Update. |
 | 1.1.2 and older | Superseded. **Update before the next payment.** |
 
@@ -191,7 +192,7 @@ Before the wallet is asked to pay, the helper writes down what it is about to pa
 
 Every send of a presented payment carries the same bytes, re-signed, and never follows a redirect. The quote's five-minute window bounds when a send STARTS, never how long its answer takes: each send waits up to 900 seconds for its answer (`X402_PAID_TIMEOUT`, in seconds), because a generation job can take minutes, and a send that started inside the window and got no answer is presented once more after its timeout, even if the window has closed since. A door that journals its payments (nano-banana) answers that late send from its journal; most doors check the quote before the payment and answer `ERR_QUOTE_EXPIRED`, which after an earlier send means the door may already have taken it (the table below). A door's own answer, whenever it arrives, reaches you as that answer (its status, code and description), never relabelled as an expired quote. A paid GET or HEAD carries its payment in the header (it has no body), or is refused before the wallet is called if the door takes no header payment.
 
-`pay` lists, before it pays, any record `retry-payment` can still act on, each with its command: one holding no transaction (`creating`, `wallet-answer-lost`: the wallet can be asked again, at any age), or one in `presenting` whose quote window is still open. A record past its window, or closed out, is not listed again. `retry-payment` presents any record that holds a transaction again while its quote window is open (the same bytes can never pay twice), and refuses after it. It signs a multipart payment in the form the `X402_SIGN_MULTIPART_BOUNDARY` switch says at retry time, or whole with `--sign-multipart-whole`.
+`pay` lists, before it pays, any record `retry-payment` can still act on, each with its command: one holding no transaction (`creating`, `wallet-answer-lost`: the wallet can be asked again, at any age), or one in `presenting` whose quote window is still open. A record past its window, or closed out, is not listed again. `retry-payment` presents any record that holds a transaction again while its quote window is open (the same bytes can never pay twice), and refuses after it. It signs a multipart payment in the form the `X402_SIGN_MULTIPART_BOUNDARY` switch says at retry time, or in the form you name with `--sign-multipart off|on|auto` (`--sign-multipart-whole` is `on`).
 
 ### What the helper does with each answer
 
@@ -200,7 +201,7 @@ Every send of a presented payment carries the same bytes, re-signed, and never f
 | No answer (connection error, timeout), or a 5xx or 2xx without a body or a verified signature | Presents the SAME payment again after 2, 5 and 10 s while the quote window is open; a send that started inside the window and got no answer is presented once more even if the window has since closed | kept |
 | A redirect (any 3xx, signed or not) | Stops. A paid send never follows a redirect; names the target | kept; `retry-payment` presents the same payment while the window is open |
 | 408 or 429 (signed or not), or any signed answer with `retryable: true`, or signed 503 `ERR_PAYMENT_UNAVAILABLE` or `ERR_HEADER_SERVICE_UNAVAILABLE` | Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open | kept |
-| 401 | One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below; for a multipart payment the stop names the `X402_SIGN_MULTIPART_BOUNDARY` switch | kept |
+| 401 | One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below; for a multipart payment the stop names the `X402_SIGN_MULTIPART_BOUNDARY` switch and `retry-payment --sign-multipart`, and under `auto` an unsigned 401 first gets the SAME payment once more, signed in the other form | kept |
 | Any other 4xx without a verified signature (a proxy's 413, a 401 the fresh handshake did not cure) | Stops. Never pays again; names the txid and the record | kept; `retry-payment` presents the same payment while the window is open |
 | 4xx `ERR_QUOTE_EXPIRED` to the first send of a payment | Stops; the door says the quote expired before it took the payment | kept as `expired-unclaimed` |
 | 4xx `ERR_QUOTE_EXPIRED` to a payment presented again (after a lost answer, or by `retry-payment`) | Stops. Says the door may already have taken an earlier send (most doors check the quote before the payment), so you may have paid; never pays again; names the door's status or owed route if an earlier answer gave one, else the operator | kept as `expired-after-send` |
@@ -220,11 +221,25 @@ The codes are read under both the x402agency.com doors' names and the reference 
 
 A refund in any signed body is imported into the wallet: on the paid answer itself, and on a later poll of a job's `/status/{id}` with either `auth` or `pay`. A door marks a deferred refund delivered once it has served it, so poll with the helper, not with plain `curl`. A refund the wallet does not accept is saved to a record, with an `import-refund` command, and the command exits non-zero. `pay` and `retry-payment` print the payment's state (`payment`: txid, state, record, message) and any refund (`refund`).
 
-## Multipart payments
+## Large payments
 
-A payment normally rides in the `x-bsv-payment` header. When the payment JSON is over 8,192 bytes and the 402 advertises `x-bsv-payment-transports: header,multipart`, it goes in a `multipart/form-data` body instead (the BRC-105 multipart amendment): part `x-bsv-payment` (`application/json`) first, then the request's own body as part `body` with its content type. A wallet holding coins descended from large transactions can make a payment of megabytes, and a CDN caps request headers; every x402agency.com agent advertises and reads multipart.
+**When the payment goes in the body.** A payment normally rides in the `x-bsv-payment` header. When the payment JSON is over 8,192 bytes and the door's 402 says `x-bsv-payment-transports: header,multipart`, the helper sends it in the request body instead, as a `multipart/form-data` body (the BRC-105 multipart amendment): part `x-bsv-payment` (`application/json`) first, then your request's own body as part `body` with its content type. The parts, their order and their headers are the reference's, byte for byte (ts-stack's `buildMultipartPayment`), and so is the boundary: `----BsvPayment` and 32 random hex characters, drawn again if it occurs in either part. A wallet holding coins descended from large transactions can make a payment of megabytes, and a CDN caps request headers; every x402agency.com agent advertises and reads multipart. A GET or HEAD has no body, so its payment always goes in the header.
 
-**The signing switch, `X402_SIGN_MULTIPART_BOUNDARY` (off in 1.1.5).** Off, the request signature covers the content type's media type only, `multipart/form-data`, as today's doors expect. On (`X402_SIGN_MULTIPART_BOUNDARY=1`), a `multipart/form-data` content type is signed whole, boundary included, which is the reference's form (ts-stack's `AuthFetch` and the auth middleware, and bsv-rs 0.9's `AuthFetch`); every other content type is still signed as its media type. It stays off because x402agency.com doors read only the media-type form today, until they move to the adapter's next release, which reads both. It flips to on by default in the helper release that follows every x402agency.com door serving that adapter release. Either way the bytes on the wire are the same; only what the signature covers differs.
+**What the signature covers.** A request's signature covers its content type. For a multipart body there are two ways to sign it: the media type alone (`multipart/form-data`), or the whole value, boundary included, which is how the reference signs it (ts-stack's `AuthFetch` and auth middleware, bsv-rs 0.9's `AuthFetch`). The bytes on the wire are the same either way; only what the signature covers differs. Every other content type is signed as its media type, always.
+
+**The switch, `X402_SIGN_MULTIPART_BOUNDARY`, has three states:**
+
+| State | Set it with | What the helper signs |
+|:--|:--|:--|
+| off (the default) | unset, or `X402_SIGN_MULTIPART_BOUNDARY=off` (also `0`) | The media type alone, the form x402agency.com doors read today. |
+| on | `X402_SIGN_MULTIPART_BOUNDARY=on` (also `1`, as in 1.1.5) | The whole content type, boundary included, the form the reference's middleware reads. |
+| auto | `X402_SIGN_MULTIPART_BOUNDARY=auto` | The media type alone first. If the door answers that multipart request with an unsigned 401 (it did not accept the request's signature, even after a fresh sign-in), the helper presents the SAME payment once more, signed whole, and then stops. |
+
+Under `auto` the second try carries the same payment, the same body bytes and the same derivation prefix and suffix, with a new signature; the wallet is never asked for a second payment. A signed 401, and any 401 to a payment sent in the header, does not trigger it. Under `off` and `on` there is no second try: any 401 to a multipart payment ends with a line naming the switch and the command that presents the same payment in the other form, `retry-payment --sign-multipart on` (or `off`, or `auto`) on its record, inside the quote window.
+
+**The record says how it paid.** Every record, open or closed, and the `payment` member of the `pay` command's output, carry: `transport` (`header` or `multipart`), `payment_json_bytes`, `transaction_bytes`, `request_body_bytes` (the body as sent), `signing_form` (`media-type` or `whole`, for a multipart payment; `null` for a header payment) and `signing_fallback_used`.
+
+No default changed in 1.1.6. A future release will sign whole by default once the public x402agency.com agents read both forms.
 
 ## Wallet selection and sessions
 
@@ -244,11 +259,13 @@ Then `session --clear-all` lists the filenames and deletes all wallets' sessions
 
 ## Development
 
-Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the permanent count: for every answer in the table above, in header and multipart mode, exactly one `createAction` per request. `scripts/reference-check/` runs the helper against the reference's own auth and payment middleware (`@bsv/auth-express-middleware` 2.4.0, `@bsv/payment-express-middleware` 2.2.0, `@bsv/sdk` 4.2.0, the versions at ts-stack `57c5f130`): a sign-in, a 402, a paid 200, a lost answer re-presented and answered 409, and a payment over the multipart threshold. CI runs it as the `reference` job; locally, `scripts/reference-check/run.sh`. Regenerate the Available Services table from the live registry with `python3 scripts/gen_services.py`; do not edit the generated table by hand.
+Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the permanent count: for every answer in the table above, in header and multipart mode, exactly one `createAction` per request. `scripts/reference-check/` runs the helper against the reference's own auth and payment middleware (`@bsv/auth-express-middleware` 2.4.0, `@bsv/payment-express-middleware` 2.2.0, `@bsv/sdk` 4.2.0, the versions at ts-stack `57c5f130`): a sign-in, a 402, a paid 200, a lost answer re-presented and answered 409, and a payment over the multipart threshold under each state of the signing switch, plus the reference's own multipart body compared byte for byte with the helper's. CI runs it as the `reference` job; locally, `scripts/reference-check/run.sh`. Regenerate the Available Services table from the live registry with `python3 scripts/gen_services.py`; do not edit the generated table by hand.
 
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
+
+- **1.1.6** - The multipart signing switch has three states, `off` (still the default), `on` and `auto` (one second try in the other form after an unsigned 401, never a second payment); `retry-payment --sign-multipart off|on|auto`; every record and `pay`'s output say how the payment travelled; the multipart boundary and parts as the reference builds them.
 
 - **1.1.5** - One payment per request, recorded before the wallet is called; a lost wallet answer is asked of the wallet (matched by the payee script) and never paid again; a 409 keeps the record; signed `ERR_HEADER_SERVICE_UNAVAILABLE` re-presents the same payment; a 200 closes the record for 30 days; paid sends wait 900 s; `auth` imports served refunds; the reference's multipart signing form behind `X402_SIGN_MULTIPART_BOUNDARY` (off).
 

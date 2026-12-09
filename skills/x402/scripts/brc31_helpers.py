@@ -11,7 +11,7 @@ Usage:
   brc31_helpers.py session --clear-all              List and clear all stored sessions
   brc31_helpers.py auth <METHOD> <url> [body]      Authenticated request
   brc31_helpers.py pay <METHOD> <url> [body]       Auth + payment request
-  brc31_helpers.py retry-payment <saved-file> [--sign-multipart-whole]
+  brc31_helpers.py retry-payment <saved-file> [--sign-multipart off|on|auto | --sign-multipart-whole]
                                                    Present the identical saved payment again
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
   brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL]
@@ -121,9 +121,28 @@ def main():
     elif cmd in ("pay", "retry-payment"):
         if cmd == "retry-payment":
             # The multipart signing form is read at retry time: the
-            # X402_SIGN_MULTIPART_BOUNDARY switch, or --sign-multipart-whole.
-            args = [a for a in sys.argv[2:] if a != "--sign-multipart-whole"]
-            resp = retry_payment(args[0], sign_whole=True if len(args) < len(sys.argv) - 2 else None)
+            # X402_SIGN_MULTIPART_BOUNDARY switch, --sign-multipart off|on|auto,
+            # or --sign-multipart-whole (the same as --sign-multipart on).
+            rest = sys.argv[2:]
+            form = None
+            for i, a in enumerate(rest):
+                if a.startswith("--sign-multipart="):
+                    form = a.split("=", 1)[1]
+                    rest = rest[:i] + rest[i + 1:]
+                    break
+                if a == "--sign-multipart":
+                    if i + 1 >= len(rest):
+                        print("--sign-multipart needs a form: off, on or auto", file=sys.stderr)
+                        sys.exit(2)
+                    form = rest[i + 1]
+                    rest = rest[:i] + rest[i + 2:]
+                    break
+            args = [a for a in rest if a != "--sign-multipart-whole"]
+            whole = True if len(args) < len(rest) else None
+            if form is not None:
+                resp = retry_payment(args[0], signing=form)
+            else:
+                resp = retry_payment(args[0], sign_whole=whole)
         else:
             from lib.payment import open_records_notice
             notice = open_records_notice()
