@@ -1104,8 +1104,9 @@ def _send_pending(record: dict, path: Path, max_retries: int,
     ``signing`` is the multipart switch's state (lib.headers.SIGNING_STATES):
     under ``auto`` an UNSIGNED 401 to a multipart send is answered once by
     presenting the same payment signed in the other form.  ``other_form``: this
-    send presents a form the record has not tried yet (``retry_payment`` under
-    auto), so once it is sent the record has tried both.  ``fallback=False``
+    send presents the form other than the one the record was last presented in
+    (``retry_payment`` under auto), so once it is sent the record shows the
+    automatic fallback has tried both forms.  ``fallback=False``
     shuts the one fallback for this call.
     """
     from lib.headers import SIGNING_AUTO, signing_form
@@ -1425,10 +1426,13 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
     The multipart signing form is read now: ``signing`` (off, on or auto) if
     given, else ``sign_whole`` if given (True is on, False is off), else the
     ``X402_SIGN_MULTIPART_BOUNDARY`` switch, else off.  Under auto a
-    multipart record is presented first in the form it has NOT tried; the form
-    it tried is presented once more only if the door did not refuse it with an
-    unsigned 401.  A record that has tried both forms is refused under auto,
-    with nothing presented.
+    multipart record is presented first in the form other than the one it was
+    last presented in (the record keeps only that last form, so after
+    presentations by hand in both forms this may be a form the door has already
+    refused); the last form tried is presented once more only if the door's
+    last answer to the record was not an unsigned 401.  A record whose
+    automatic fallback has tried both forms is refused under auto, with nothing
+    presented.
     """
     from lib.metanet import get_identity_key
     from lib.headers import (FORM_WHOLE, SIGNING_AUTO, SIGNING_OFF, SIGNING_ON,
@@ -1468,8 +1472,9 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
     if "transport" not in record:          # a record written by 1.1.5
         record.update(_transport_facts(record))
     if signing == SIGNING_AUTO and record["transport"] == "multipart":
-        # The record has been presented (see ``sends`` below) in its form; auto
-        # starts in the other one, so it never spends a refusal on a form tried.
+        # The record keeps only the form it was last presented in (see ``sends``
+        # below); auto starts in the other one, which after presentations by hand
+        # in both forms may be a form the door has already refused.
         if record.get("signing_fallback_used"):
             from lib.headers import SIGN_MULTIPART_BOUNDARY_ENV
             raise PaymentError(
@@ -1484,7 +1489,8 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
                        else bool(record.get("sign_whole_multipart_content_type")))
         sign_whole, other_form = not tried_whole, True
         last = record.get("last_answer") or {}
-        # An unsigned 401 refused the tried form: present the untried form only.
+        # The door's last answer was an unsigned 401 to the last form tried:
+        # present the other form only, never that one again.
         fallback = not (last.get("status") == 401 and not last.get("signed"))
     record["state"] = "presenting"
     # A record on disk may have been sent already (the save before a send is not
