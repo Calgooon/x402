@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  python:
     # Python 3.9 is the floor (the python3 macOS ships at /usr/bin/python3);
     # 3.14 is the newest stable release. setup-python has no 3.9 build for
     # the newest Ubuntu image, so the floor runs on ubuntu-24.04.
@@ -33,6 +33,23 @@ jobs:
         run: python3 -m pip install -r skills/x402/requirements.txt pytest
       - name: Run tests
         run: python3 -m pytest -q
+
+  test:
+    # The required check: main's protection asks for a check named exactly
+    # 'test'. It passes only when every Python leg above succeeded; a failed,
+    # cancelled or skipped leg fails it, and 'if: always()' makes it report
+    # on every run instead of being skipped.
+    name: test
+    needs: [python]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Python leg succeeded
+        env:
+          RESULT: ${{ needs.python.result }}
+        run: |
+          echo "python legs: $RESULT"
+          test "$RESULT" = "success"
 
   reference:
     # The helper against the reference's own auth and payment middleware
