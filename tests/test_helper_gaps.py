@@ -1,4 +1,5 @@
 """Regression coverage for issue #2 without paid network calls."""
+from __future__ import annotations
 import base64
 import hashlib
 import importlib.util

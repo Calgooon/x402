@@ -23,6 +23,7 @@ Binary format — Response:
 EMPTY_SENTINEL is 9 bytes of 0xFF, equivalent to writeVarIntNum(-1) in the
 TS SDK. It signals "missing/empty" for optional fields (path, query, body).
 """
+from __future__ import annotations
 
 import struct
 from io import BytesIO

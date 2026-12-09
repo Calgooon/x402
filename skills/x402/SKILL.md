@@ -1,11 +1,15 @@
 ---
 name: x402
-version: 1.1.6
+version: 1.1.7
 description: "Make BSV-authenticated or paid API requests. Use for: BRC-31 auth, 402 payment, BSV micropayments, x402, paid API calls. Requires a BRC-100 wallet (MetaNet Client at localhost:3321, or X402_WALLET_URL)."
 argument-hint: [URL or description of API to call]
 ---
 
 ## Prerequisites
+
+Python 3.9 or later: the one macOS ships works. It needs `requests`; install it in a
+virtual environment (`python3 -m venv ~/.x402-venv && ~/.x402-venv/bin/python -m pip install requests`)
+and run the helper with `~/.x402-venv/bin/python` if `python3` has no `requests`.
 
 Run a BRC-100 HTTP wallet: **MetaNet Client** for a person, or the headless
 **bsv-wallet-cli** daemon for an agent with no human. See the repository

@@ -6,6 +6,7 @@ one that reads only the media-type form, one that reads only the whole form,
 one that reads both.  Every run makes exactly one createAction.  No real
 wallet or network is touched.
 """
+from __future__ import annotations
 import base64
 import hashlib
 import json

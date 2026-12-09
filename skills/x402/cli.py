@@ -1,10 +1,27 @@
 #!/usr/bin/env python3
 """x402-client CLI: BRC-31 authentication + BRC-29 payment client."""
 import sys
+
+# Before anything else, in syntax older Pythons parse (no annotations, no
+# f-strings; this whole file parses on 3.7 and later): the helper needs
+# Python 3.9 or later (the one macOS ships at /usr/bin/python3 is 3.9).
+if sys.version_info < (3, 9):
+    sys.stderr.write(
+        "x402 needs Python 3.9 or later, but this is Python %d.%d.%d (%s); "
+        "run the helper with a newer python3%s.\n" % (
+            sys.version_info[0], sys.version_info[1], sys.version_info[2],
+            sys.executable,
+            ", for example /usr/bin/python3, the one macOS ships"
+            if sys.platform == "darwin" else ""))
+    sys.exit(2)
+
 import os
 
 # Ensure lib/ imports work regardless of cwd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from lib.preflight import require_requests
+require_requests()
 
 import argparse
 import json

@@ -16,6 +16,7 @@ Design decisions:
 - JSON format for easy debugging/inspection
 - Default 1 hour TTL; expired sessions auto-cleaned on load
 """
+from __future__ import annotations
 
 import json
 import hashlib

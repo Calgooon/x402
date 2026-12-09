@@ -1,4 +1,5 @@
 """A BRC-31 session is never reused across two wallets (Calgooon/agents#38)."""
+from __future__ import annotations
 import json
 
 from conftest import KEY_A, KEY_B, SERVER

@@ -1,4 +1,5 @@
 """Lost paid responses reuse one transaction and persist recoverable requests."""
+from __future__ import annotations
 import base64
 import hashlib
 import json
