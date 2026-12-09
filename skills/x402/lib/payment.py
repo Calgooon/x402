@@ -693,17 +693,38 @@ CLOSED_KEEPS = (
     "server_code", "server_status", "sign_whole_multipart_content_type",
     # How the payment travelled (1.1.6): identifiers and numbers only.
     *("transport", "payment_json_bytes", "transaction_bytes", "request_body_bytes",
-      "signing_form", "signing_fallback_used"),
+      "multipart_body_bytes", "signing_form", "signing_fallback_used"),
 )
 
 # The members of a record (and of the ``pay`` command's ``payment`` output)
 # that say how the payment travelled.
 TRANSPORT_KEYS = ("transport", "payment_json_bytes", "transaction_bytes",
-                  "request_body_bytes", "signing_form", "signing_fallback_used")
+                  "request_body_bytes", "multipart_body_bytes", "signing_form",
+                  "signing_fallback_used")
 
 
-def _transport_facts(record: dict, payment_json: str | None = None) -> dict:
-    """How this record's payment travels: transport, sizes in bytes, signing form."""
+def _caller_body_from_envelope(envelope: bytes, content_type: str) -> bytes | None:
+    """The caller's body inside a multipart envelope this helper built (None if it has none)."""
+    boundary = content_type.split("boundary=", 1)[1].split(";")[0].strip().strip('"')
+    marker = (f"\r\n--{boundary}\r\nContent-Disposition: form-data; "
+              f"name=\"body\"\r\n").encode("utf-8")
+    at = envelope.find(marker)
+    if at < 0:
+        return None
+    start = envelope.index(b"\r\n\r\n", at + len(marker)) + 4
+    end = envelope.rindex(f"\r\n--{boundary}--".encode("utf-8"))
+    return envelope[start:end]
+
+
+def _transport_facts(record: dict, payment_json: str | None = None,
+                     caller_body: bytes | None = None) -> dict:
+    """How this record's payment travels: transport, sizes in bytes, signing form.
+
+    ``request_body_bytes`` is the caller's body; ``multipart_body_bytes`` the
+    whole multipart body sent (payment and caller's body), null in the header.
+    ``caller_body`` is the caller's body when known; otherwise a multipart
+    record's body part is read from its envelope.
+    """
     from lib.headers import signing_form
     headers = record.get("headers") or {}
     pay = record.get("payment") or {}
@@ -714,13 +735,21 @@ def _transport_facts(record: dict, payment_json: str | None = None) -> dict:
     except (ValueError, TypeError):
         transaction_bytes = None
     body = record.get("body")
-    multipart = "x-bsv-payment" not in headers and headers.get(
-        "content-type", "").split(";")[0].strip().lower() == "multipart/form-data"
+    content_type = headers.get("content-type", "")
+    multipart = "x-bsv-payment" not in headers and content_type.split(
+        ";")[0].strip().lower() == "multipart/form-data"
+    sent = base64.b64decode(body) if body is not None else b""
+    if caller_body is None:
+        if multipart:
+            caller_body = _caller_body_from_envelope(sent, content_type)
+        elif body is not None:
+            caller_body = sent
     return {
         "transport": "multipart" if multipart else "header",
         "payment_json_bytes": len(payment_json.encode("utf-8")),
         "transaction_bytes": transaction_bytes,
-        "request_body_bytes": len(base64.b64decode(body)) if body is not None else 0,
+        "request_body_bytes": len(caller_body or b""),
+        "multipart_body_bytes": len(sent) if multipart else None,
         "signing_form": (record.get("signing_form") or signing_form(
             bool(record.get("sign_whole_multipart_content_type")))) if multipart else None,
         "signing_fallback_used": bool(record.get("signing_fallback_used", False)),
@@ -1047,7 +1076,7 @@ def _multipart_note(record: dict, sign_whole: bool) -> str:
     from lib.headers import SIGN_MULTIPART_BOUNDARY_ENV, SIGNING_OFF, SIGNING_ON
     if record.get("signing_fallback_used"):
         return (f"; this payment went in a multipart body and was presented signed in both forms "
-                f"(media type only, then whole, boundary included); the door took neither. To "
+                f"(media type only, and whole, boundary included); the door took neither. To "
                 f"present this same payment again in one form while the quote window is open: "
                 f"retry-payment --sign-multipart {SIGNING_OFF}|{SIGNING_ON} on this record (the "
                 f"{SIGN_MULTIPART_BOUNDARY_ENV} switch: {SIGNING_OFF}, {SIGNING_ON} or auto)")
@@ -1065,14 +1094,19 @@ def _multipart_note(record: dict, sign_whole: bool) -> str:
 
 def _send_pending(record: dict, path: Path, max_retries: int,
                   sign_whole: bool | None = None,
-                  signing: str | None = None) -> requests.Response:
+                  signing: str | None = None,
+                  other_form: bool = False,
+                  fallback: bool = True) -> requests.Response:
     """Re-sign the same payment and body, without ever asking for another quote.
 
     Implements PAID_ANSWERS.  Nothing here can reach createAction.  The quote
     window bounds when a send STARTS, never how long its answer takes.
     ``signing`` is the multipart switch's state (lib.headers.SIGNING_STATES):
     under ``auto`` an UNSIGNED 401 to a multipart send is answered once by
-    presenting the same payment signed in the other form.
+    presenting the same payment signed in the other form.  ``other_form``: this
+    send presents a form the record has not tried yet (``retry_payment`` under
+    auto), so once it is sent the record has tried both.  ``fallback=False``
+    shuts the one fallback for this call.
     """
     from lib.headers import SIGNING_AUTO, signing_form
     body = base64.b64decode(record["body"]) if record["body"] is not None else None
@@ -1086,7 +1120,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
     multipart = record["transport"] == "multipart"
     if multipart:
         record["signing_form"] = signing_form(sign_whole)
-    fallback_open = (multipart and signing == SIGNING_AUTO
+    fallback_open = (fallback and multipart and signing == SIGNING_AUTO
                      and not record.get("signing_fallback_used"))
     last_error = "no answer"
     retry_after = None
@@ -1131,6 +1165,9 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         started = time.time()
         # Counted before the send: a send that fails may still have reached the door.
         record["sends"] = record.get("sends", 0) + 1
+        if other_form:
+            record["signing_fallback_used"] = True    # both forms tried, once this goes
+            other_form = False
         try:
             response = authenticated_request(
                 method=record["method"], url=record["url"],
@@ -1386,13 +1423,16 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
     Any record holding a transaction is presented while its quote window is
     open (the same bytes can never pay twice); after the window it refuses.
     The multipart signing form is read now: ``signing`` (off, on or auto) if
-    given, else ``sign_whole`` if given, else the
-    ``X402_SIGN_MULTIPART_BOUNDARY`` switch.  Under auto the other form is
-    tried once only if this record has not tried it already.
+    given, else ``sign_whole`` if given (True is on, False is off), else the
+    ``X402_SIGN_MULTIPART_BOUNDARY`` switch, else off.  Under auto a
+    multipart record is presented first in the form it has NOT tried; the form
+    it tried is presented once more only if the door did not refuse it with an
+    unsigned 401.  A record that has tried both forms is refused under auto,
+    with nothing presented.
     """
     from lib.metanet import get_identity_key
-    from lib.headers import (SIGNING_ON, SIGNING_STATES, multipart_signing_state,
-                             parse_signing_state)
+    from lib.headers import (FORM_WHOLE, SIGNING_AUTO, SIGNING_OFF, SIGNING_ON,
+                             SIGNING_STATES, multipart_signing_state, parse_signing_state)
     if signing is not None:
         state = parse_signing_state(signing, default="")
         if state not in SIGNING_STATES:
@@ -1419,13 +1459,39 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
                            f"{_when(record['expires_at'])}, so it is not presented again. "
                            f"{message} Saved payment: {path}.")
     if signing is None:
-        signing = SIGNING_ON if sign_whole else multipart_signing_state()
+        if sign_whole is None:
+            signing = multipart_signing_state()
+        else:
+            signing = SIGNING_ON if sign_whole else SIGNING_OFF
     sign_whole = signing == SIGNING_ON
+    other_form, fallback = False, True
+    if "transport" not in record:          # a record written by 1.1.5
+        record.update(_transport_facts(record))
+    if signing == SIGNING_AUTO and record["transport"] == "multipart":
+        # The record has been presented (see ``sends`` below) in its form; auto
+        # starts in the other one, so it never spends a refusal on a form tried.
+        if record.get("signing_fallback_used"):
+            from lib.headers import SIGN_MULTIPART_BOUNDARY_ENV
+            raise PaymentError(
+                f"Payment {record['txid']}: this payment was already presented in both "
+                f"multipart signing forms (media type only, and whole, boundary included), "
+                f"so auto has no form left to try; nothing was presented. To present it "
+                f"again in one form while the quote window is open: "
+                f"{_recovery_command(path, 'retry-payment')} --sign-multipart "
+                f"{SIGNING_OFF}|{SIGNING_ON} (the {SIGN_MULTIPART_BOUNDARY_ENV} switch: "
+                f"{SIGNING_OFF}, {SIGNING_ON} or auto). Saved payment: {path}.")
+        tried_whole = (record.get("signing_form") == FORM_WHOLE if record.get("signing_form")
+                       else bool(record.get("sign_whole_multipart_content_type")))
+        sign_whole, other_form = not tried_whole, True
+        last = record.get("last_answer") or {}
+        # An unsigned 401 refused the tried form: present the untried form only.
+        fallback = not (last.get("status") == 401 and not last.get("signed"))
     record["state"] = "presenting"
     # A record on disk may have been sent already (the save before a send is not
     # undone by a crash), so the next send is never treated as the first.
     record["sends"] = max(record.get("sends", 0), 1)
-    return _send_pending(record, path, MAX_PAYMENT_ATTEMPTS, sign_whole, signing)
+    return _send_pending(record, path, MAX_PAYMENT_ATTEMPTS, sign_whole, signing,
+                         other_form=other_form, fallback=fallback)
 
 
 def paid_request(
@@ -1544,7 +1610,7 @@ def paid_request(
         "body_sha256": hashlib.sha256(original_body or b"").hexdigest(),
     })
     # How it travels, from the moment the transport is chosen.
-    record.update(_transport_facts(record, payment_json))
+    record.update(_transport_facts(record, payment_json, original_body))
     path = PENDING_DIR / f"{payment.txid}.json" if valid_txid(payment.txid) else intent_path
     try:
         _save_pending(record, path)
