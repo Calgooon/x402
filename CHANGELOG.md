@@ -2,7 +2,7 @@
 
 ## 1.1.7
 
-**Who it was broken for.** Anyone who ran the helper on Python 3.9, which is the `python3` a current Mac ships at `/usr/bin/python3` (3.9.6). 1.1.6 stopped at import with `TypeError: unsupported operand type(s) for |` from `lib/metanet.py`: two modules (`lib/metanet.py`, `lib/session.py`) wrote six annotations as `X | None`, which Python evaluates when a function is defined and which needs 3.10. A visitor following "Start in 60 seconds" on a stock Mac got a traceback, and nothing said which Python was needed.
+**Who it was broken for.** Anyone who ran the helper on Python 3.9, which is the `python3` a current Mac ships at `/usr/bin/python3` (3.9.6). 1.1.6 stopped at import with `TypeError: unsupported operand type(s) for |` from `lib/metanet.py`: two modules (`lib/metanet.py`, `lib/session.py`) wrote six annotations as `X | None`, which Python evaluates when a function is defined and which needs 3.10. A reader following the README's Install and Prerequisites steps on a stock Mac got a traceback: those steps said only "Install **Python 3** with `requests`", and nothing said which Python was needed.
 
 **Nothing about paying changed.** The same requests, the same signatures, the same records, the same answers: the 1.1.6 tests pass unchanged in content, the wire vectors and the signed preimage pins are byte-equal, and the default path's requests for the same inputs are byte-equal to 1.1.6's. Records left in `~/.x402/` by 1.1.6 are read by 1.1.7 unchanged. Installed plugin copies update from the manifest's `version`: `/plugin marketplace update calgooon-x402`, then `/plugin update x402@calgooon-x402`.
 
