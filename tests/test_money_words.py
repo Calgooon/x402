@@ -42,11 +42,15 @@ def _histories():
         yield History("unsent", txid=txid, status="unsigned", seen_at=EXP - 100, **base)
     for status in ("failed", "gone"):
         yield History("gone", status=status, seen_at=EXP - 50, **base)
-    for txid, failed_at in itertools.product((TXID, ""), (None, EXP - 20)):
-        yield History("sent", txid=txid, status="sending", seen_at=EXP - 100,
+    # Every status a sent finding can hold (_SPENT_STATUSES).
+    for txid, failed_at, status in itertools.product((TXID, ""), (None, EXP - 20),
+                                                     ("sending", "unproven", "completed")):
+        yield History("sent", txid=txid, status=status, seen_at=EXP - 100,
                       failed_at=failed_at, **base)
-    for sends, door in itertools.product((0, 1, 2), DOORS):
-        yield History("made", txid=TXID, sends=sends, door=door, **base)
+    # A made payment may keep a failed_at: a found payment listed failed and then
+    # fetched and presented (_present_payment does not clear the mark).
+    for sends, door, failed_at in itertools.product((0, 1, 2), DOORS, (None, EXP - 20)):
+        yield History("made", txid=TXID, sends=sends, door=door, failed_at=failed_at, **base)
 
 
 # --- the combinations the helper never reaches, each with its reason ---
@@ -93,8 +97,8 @@ def allowed(h: History, look: str, clock: str) -> set:
         ok |= {NOT_SENT_YET, COINS_HELD}
     if h.kind in ("sent", "made"):
         ok |= {WALLET_MADE, OPERATOR_IF}
-        if look not in (LOOK_FAILED, LISTS_UNSENT) and h.failed_at is None:
-            ok |= {COINS_AT_DOOR, OPERATOR_CAN_TAKE}   # never flat once listed failed
+        if _flat(h, look):
+            ok |= {COINS_AT_DOOR, OPERATOR_CAN_TAKE}
         if clock == payment.CLOCK_OPEN and h.txid:
             ok |= {PRESENTING, RETRY_OFFERED}
     if h.kind == "made" and h.sends > 0:
@@ -109,14 +113,36 @@ def allowed(h: History, look: str, clock: str) -> set:
     return ok
 
 
+def _flat(h: History, look: str) -> bool:
+    """May a sent or made payment be said flat to be at the door, for the operator
+    to take in (COINS_AT_DOOR, OPERATOR_CAN_TAKE)?  One rule per line:"""
+    # sent (no bytes held; the source never served it): only if the present look lists it sent.
+    if h.kind == "sent":
+        return look == LISTS_SENT
+    # made, listed as sent now: yes.
+    if look == LISTS_SENT:
+        return True
+    # made, not asked or could not be asked, the wallet's own answer held, never
+    # listed failed: yes (dated: LAST_SEEN or WALLET_UNKNOWN, see _required).
+    if look in (LISTS_UNKNOWN, payment.LOOK_NOT) and h.failed_at is None:
+        return True
+    # made, any other look (not listed, listed unsent, listed failed, or failed before): no.
+    return False
+
+
 def _required(h: History, look: str, clock: str) -> set:
-    """What the sentence must say: the unknown said as unknown, the failed said."""
+    """What the sentence must say: the unknown said as unknown, the conditional
+    said wherever the flat claim is not allowed."""
     need = set()
+    # Could not be asked: said, for every history.
+    if look == LISTS_UNKNOWN:
+        need.add(WALLET_UNKNOWN)
     if look == LISTS_UNKNOWN and h.kind in ("none", "unsent"):
-        need |= {WALLET_UNKNOWN, MAYBE_PAID}
-    if h.kind in ("sent", "made") and (look == LOOK_FAILED or (
-            h.failed_at is not None and look not in ASKED)):
-        need.add(OPERATOR_IF)
+        need.add(MAYBE_PAID)
+    # A sent or made payment not allowed the flat claim gets the conditional:
+    # "if the network took it, the operator can take it in; if not, nothing was paid".
+    if h.kind in ("sent", "made") and not _flat(h, look):
+        need |= {OPERATOR_IF, MAYBE_PAID}
     if h.kind == "gone" and look not in ASKED:
         need.add(LAST_SEEN)
     return need
@@ -142,6 +168,9 @@ def test_every_sentence_claims_only_what_its_inputs_allow(h, look, clock, why):
     assert not extra, (extra, said.text)
     missing = _required(h, look, clock) - said.tags
     assert not missing, (missing, said.text)
+    # A flat claim on a look this run did not make is dated to the wallet's answer.
+    if COINS_AT_DOOR in said.tags and look == payment.LOOK_NOT:
+        assert LAST_SEEN in said.tags, said.text
     # No sentence names an empty txid, and none carries an em dash.
     assert "payment  " not in said.text and "payment None" not in said.text
     assert "\u2014" not in said.text
@@ -208,3 +237,42 @@ def test_presenting_is_not_said_after_the_quote():
         assert "presenting it" not in money_words(h, LISTS_SENT, clock).text
     assert re.search(r"nothing to run again", money_words(h, LISTS_SENT,
                                                           payment.CLOCK_LATER).text)
+
+
+# --- a sentence is its tags' clauses, and nothing else ---
+
+def _composed(said, h, why) -> str:
+    """The sentence rebuilt from its parts: each part's words are its tag's
+    clause (MONEY_CLAUSES), joined by connecting words that claim nothing."""
+    clauses = getattr(payment, "MONEY_CLAUSES", {})
+    connectors = getattr(payment, "CONNECTORS", ())
+    out = []
+    for joiner, tag, form in getattr(said, "parts", ()):
+        assert joiner in connectors, joiner
+        out.append(joiner + clauses[tag][form](h, why))
+    return "".join(out)
+
+
+@pytest.mark.parametrize("h,look,clock,why", COMBOS)
+def test_every_sentence_is_the_composition_of_its_tags_clauses(h, look, clock, why):
+    said = money_words(h, look, clock, why)
+    assert said.text == _composed(said, h, why), said.text
+    assert said.tags == frozenset(tag for _, tag, _ in said.parts)
+
+
+def test_money_words_holds_no_words_of_its_own():
+    """Every string in money_words is a connector or a one-word name (a form, a
+    door's word, a call's end): the words that make a claim live only in
+    MONEY_CLAUSES, one entry per tag."""
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(money_words)))
+    func = tree.body[0]
+    doc = func.body[0].value if isinstance(func.body[0], ast.Expr) else None
+    connectors = set(getattr(payment, "CONNECTORS", ()))
+    own = [node.value for node in ast.walk(func)
+           if isinstance(node, ast.Constant) and isinstance(node.value, str) and node is not doc
+           and node.value not in connectors and not re.fullmatch(r"[a-z_-]+", node.value)]
+    assert own == [], own
+    assert set(payment.MONEY_CLAUSES) <= set(CLAIM_TAGS)

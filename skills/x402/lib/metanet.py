@@ -17,6 +17,7 @@ from __future__ import annotations
 import requests
 import json
 import os
+import time
 
 
 DEFAULT_WALLET_URL = "http://localhost:3321"
@@ -343,7 +344,8 @@ SCAN_CAP = 5000
 
 
 def scan_actions_paying(locking_script: str, window: int = 50,
-                        since_total: int | None = None) -> tuple[list[dict], int, int]:
+                        since_total: int | None = None,
+                        budget: float | None = None) -> tuple[list[dict], int, int]:
     """Ask the wallet which of its newest actions pay ``locking_script``. Read-only.
 
     BRC-100 ``listActions`` with no label filter (a label filter asks the
@@ -357,9 +359,24 @@ def scan_actions_paying(locking_script: str, window: int = 50,
     ``SCAN_CAP`` per end).  A BRC-29 payee script is unique to its derivation
     prefix and suffix, so a match is that payment.
 
+    ``budget`` (seconds) bounds the whole scan: each call waits only for what
+    is left of it, and a scan that runs out raises MetaNetClientError, as a
+    wallet that cannot be asked does.
+
     Returns ``(matching actions, the wallet's action count, depth read)``.
     """
-    head = _call("listActions", {"labels": [], "limit": 1})
+    give_up = None if budget is None else time.monotonic() + budget
+
+    def ask(params: dict) -> dict:
+        if give_up is None:
+            return _call("listActions", params)
+        left = give_up - time.monotonic()
+        if left <= 0:
+            raise MetaNetClientError(
+                f"the wallet's listing did not finish within {budget:g} seconds")
+        return _call("listActions", params, timeout=min(30, left))
+
+    head = ask({"labels": [], "limit": 1})
     total = head.get("totalActions")
     if not isinstance(total, int) or total < 0:
         raise MetaNetClientError(
@@ -383,7 +400,7 @@ def scan_actions_paying(locking_script: str, window: int = 50,
         begin += LIST_PAGE
     want = locking_script.lower()
     for start, stop in pages:
-        result = _call("listActions", {
+        result = ask({
             "labels": [],
             "offset": start,
             "limit": stop - start,

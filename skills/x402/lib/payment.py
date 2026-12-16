@@ -1368,13 +1368,16 @@ _SPENT_STATUSES = {"completed", "unproven", "sending"}
 LOOK_FAILED, LOOK_NOT = "only-failed", "not-looked"
 
 
-def _wallet_lists(record: dict, window: int, keep: bool = True) -> tuple[str, str, str]:
+def _wallet_lists(record: dict, window: int, keep: bool = True,
+                  budget: float | None = None) -> tuple[str, str, str]:
     """What the wallet lists now for the record's payee script: the class in
     one word (LISTS_*), for the sentences how deep it read (or why it could
     not be asked), and the look (one of LOOKS: LISTS_NOTHING split into
     nothing listed and LOOK_FAILED).  The one place an action's status is
     read; every reader of listActions comes here.  ``keep=False`` reads
     without writing anything to the record (one that holds its transaction).
+    ``budget`` bounds the whole read in seconds (see STOP_LOOK_BUDGET); a read
+    that runs out is LISTS_UNKNOWN.
 
     LISTS_SENT or LISTS_UNSENT: such an action is listed, and becomes the
     record's finding (its txid and status, and when: ``wallet_seen_at``).
@@ -1393,7 +1396,7 @@ def _wallet_lists(record: dict, window: int, keep: bool = True) -> tuple[str, st
                   "wallet_total": record.get("wallet_total")}
     try:
         actions, total, depth = scan_actions_paying(
-            record["locking_script"], window, record.get("wallet_total"))
+            record["locking_script"], window, record.get("wallet_total"), budget)
     except Exception as exc:
         record.update(wallet_asked_at=time.time())
         return LISTS_UNKNOWN, type(exc).__name__, LISTS_UNKNOWN
@@ -1575,8 +1578,11 @@ def _present_found(record: dict, path: Path, max_attempts: int,
         raise _undelivered(record, path, f"the answer {TX_SOURCE_HOST} gave was refused "
                            f"({exc})", look) from None
     if raw is None:
-        raise _undelivered(record, path, f"its transaction could not be had from {TX_SOURCE_HOST} "
-                           f"before the quote ran out at {_when(record['expires_at'])}", look)
+        # fetch_beef gives up a few seconds before the quote ends: say it ran out only if it has.
+        ran_out = ("" if _window_open(record)
+                   else f" before the quote ran out at {_when(record['expires_at'])}")
+        raise _undelivered(record, path, f"its transaction could not be had from {TX_SOURCE_HOST}"
+                           f"{ran_out}", look)
     try:
         atomic = atomic_payment(raw, txid, 0, record["locking_script"], record["satoshis"])
     except BeefError as exc:
@@ -1934,9 +1940,16 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
     return (WAIT, "sheet") if ended < SHEET_GRACE else (STOP, "unknown")
 
 
+# A look made before a stop speaks (earlier_answer's, or the one bounded read)
+# holds the request's locks, so it has one overall time budget, about one wallet
+# call's timeout: a deep read of a slow wallet (up to 201 calls) that runs past
+# it is "could not be asked", and the stop still prints its sentence.
+STOP_LOOK_BUDGET = 30
+
+
 def _lists_now(record: dict) -> str:
     """What the wallet lists now for the record's payee script, read as deep as it allows."""
-    return _wallet_lists(record, _scan_cap())[0]
+    return _wallet_lists(record, _scan_cap(), budget=STOP_LOOK_BUDGET)[0]
 
 
 def _scan_cap() -> int:
@@ -1947,7 +1960,7 @@ def _scan_cap() -> int:
 def _lists_now_into(record: dict, looked: list):
     """``lists_now`` for earlier_answer that also keeps the look, for the words."""
     def lists_now() -> str:
-        listed, _, look = _wallet_lists(record, _scan_cap())
+        listed, _, look = _wallet_lists(record, _scan_cap(), budget=STOP_LOOK_BUDGET)
         looked.append(look)
         return listed
     return lists_now
@@ -1956,7 +1969,8 @@ def _lists_now_into(record: dict, looked: list):
 def _look(record: dict) -> str:
     """One bounded read, before a money sentence is printed by a run that has
     not asked the wallet: a record holding its transaction is not written to."""
-    return _wallet_lists(record, WALLET_LOOKBACK, keep="payment" not in record)[2]
+    return _wallet_lists(record, WALLET_LOOKBACK, keep="payment" not in record,
+                         budget=STOP_LOOK_BUDGET)[2]
 
 
 def _named(record: dict) -> str:
@@ -2034,8 +2048,12 @@ class History(NamedTuple):
 
 
 class Said(NamedTuple):
+    """A money sentence: its text, its claims, and how it was made: ``parts`` is
+    (connector, tag, form) per clause, the text being each connector followed by
+    MONEY_CLAUSES[tag][form] of the history."""
     text: str
     tags: frozenset
+    parts: tuple = ()
 
 
 def _history(record: dict) -> History:
@@ -2072,165 +2090,305 @@ def _clock(expires_at: float, now: float) -> str:
     return CLOCK_GRACE if now - expires_at < SHEET_GRACE else CLOCK_LATER
 
 
+def _t(h: History) -> str:
+    return f"payment {h.txid}" if h.txid else "a payment"
+
+
+def _amount(h: History) -> str:
+    return f"{h.sats} sats to {h.host}"
+
+
+def _seen(h: History) -> str:
+    return f" at {_when(h.seen_at)}" if h.seen_at else ""
+
+
+def _until(h: History) -> str:
+    return f"until {_when(h.expires_at)}"
+
+
+# Every clause about the buyer's money, by the claim it makes: tag -> form ->
+# words (from the history ``h`` and, for a found payment not delivered, the
+# reason ``why``).  money_words picks tags and forms and joins them with
+# CONNECTORS; it writes no words of its own (tests/test_money_words.py checks
+# that every sentence is exactly this composition).  A clause about what the
+# wallet lists NOW is ASKED_WALLET's or WALLET_UNKNOWN's and says only what the
+# present look gave; a clause about an earlier look is LAST_SEEN's and is dated.
+MONEY_CLAUSES = {
+    WALLET_MADE: {
+        "made": lambda h, why: f"Your wallet made {_t(h)} of {_amount(h)}",
+        "listed": lambda h, why: f"Your wallet listed {_t(h)} of {_amount(h)} as sent{_seen(h)}",
+        "found": lambda h, why: f"The wallet's answer was lost; found {_t(h)}",
+    },
+    PRESENTING: {"now": lambda h, why: "presenting it"},
+    SENT_TO_DOOR: {
+        "sent": lambda h, why: "and it was sent",
+        "expired": lambda h, why: (f"{h.host} answered that the quote expired, so it did not "
+                                   "take this payment"),
+        "expired_after": lambda h, why: (f"{h.host} answered that the quote expired, but this "
+                                         "payment had been presented to it before"),
+        "replayed": lambda h, why: (f"{h.host} answered {h.said or 'HTTP 409'}: it will not "
+                                    "take this payment on this send"),
+        "unresolved": lambda h, why: (f"{h.host} answered signed {h.said or 'HTTP'} and did "
+                                      "not confirm delivery or refund"),
+    },
+    NEVER_SENT: {
+        "not_yet": lambda h, why: f"and it has not been presented to {h.host} yet",
+        "never": lambda h, why: (f"and it was never sent to {h.host}: no send started inside "
+                                 "its quote, so the door holds no claim to it"),
+        "why": lambda h, why: f"it was not delivered because {why}",
+        "none_had": lambda h, why: "it has not been presented: no transaction for it could be had",
+    },
+    MAYBE_PAID: {
+        "door_may": lambda h, why: f"so {h.host} may have taken it",
+        "earlier_send": lambda h, why: (
+            f"and {h.host} may already have taken that earlier send (most doors check the quote "
+            "before they look at the payment). You may have paid"),
+        "replayed": lambda h, why: (
+            "an earlier send of it was taken or is still being processed"
+            + (" (the answer to an earlier send was lost on the way back)"
+               if h.door == "replayed-lost" else "")
+            + ", or the door's wallet did not accept it. You may have paid"),
+        "if_not": lambda h, why: "if the network never took it, nothing was paid",
+        "if_not_failed": lambda h, why: ("if the network never took it, nothing was paid and "
+                                         "your coins are yours"),
+        "since_sent": lambda h, why: ("so whether it has since been sent is unknown: do not pay "
+                                      "again until it can be asked"),
+        "made_unknown": lambda h, why: ("so whether it made a payment for this request is "
+                                        "UNKNOWN; do not pay again for this request"),
+        "made_unknown_sheet": lambda h, why: (
+            "so whether it made a payment for this request is UNKNOWN: it may still be asking "
+            "you to approve one; do not pay again for this request"),
+        "not_known": lambda h, why: "so whether it made one is not known here",
+    },
+    OPERATOR_IF: {
+        "if_did": lambda h, why: (f"if it did, {h.host}'s operator can take it in from this "
+                                  "payment's record"),
+    },
+    COINS_AT_DOOR: {
+        "sent": lambda h, why: "the money is not lost",
+        "made": lambda h, why: ("its coins sit at the door's derived key and come back only by "
+                                "the door's refund"),
+    },
+    OPERATOR_CAN_TAKE: {
+        "record": lambda h, why: f"{h.host}'s operator can take it in from this payment's record",
+    },
+    RETRY_OFFERED: {
+        "retry": lambda h, why: (f"while the quote is open ({_until(h)}) retry-payment on this "
+                                 "record can still present it, never a new one"),
+        "looks": lambda h, why: (f"while the quote is open ({_until(h)}) this helper looks for "
+                                 "it at the public source and presents it if the network has it"),
+    },
+    NOTHING_TO_RUN: {"none": lambda h, why: "there is nothing to run again"},
+    ASKED_WALLET: {
+        "failed": lambda h, why: "and your wallet now lists it as failed",
+        "unsent": lambda h, why: "and your wallet now lists it as not sent",
+        "unlisted": lambda h, why: "and your wallet, asked now, does not list it as sent",
+        "not_sent": lambda h, why: "this look does not list it as sent",
+        "gone_failed": lambda h, why: ("Your wallet held an unsent payment for this request and "
+                                       "no longer holds it (it lists it as failed)"),
+        "gone_nowhere": lambda h, why: ("Your wallet held an unsent payment for this request and "
+                                        "no longer holds it (it lists it nowhere)"),
+        "only_failed": lambda h, why: "(it lists one only as failed, which it will never send)",
+        "none_yet": lambda h, why: "your wallet lists no payment for this request yet",
+        "none": lambda h, why: "your wallet lists no payment for this request",
+    },
+    WALLET_UNKNOWN: {
+        "now": lambda h, why: "(the wallet could not be asked now)",
+        "it": lambda h, why: "it could not be asked now",
+        "what": lambda h, why: "your wallet could not be asked what it did",
+    },
+    LAST_SEEN: {
+        "not_asked": lambda h, why: "(the wallet was not asked again by this run)",
+        "it_not_asked": lambda h, why: "it was not asked again by this run",
+        "failed_at": lambda h, why: f"and your wallet listed it as failed at {_when(h.failed_at)}",
+        "unsent": lambda h, why: (f"Your wallet held {_t(h)} for this request, not sent (status "
+                                  f"{h.status}), when last seen{_seen(h)}"),
+        "gone": lambda h, why: (
+            "Your wallet held an unsent payment for this request and, when last seen"
+            f"{_seen(h)}, listed it {'as failed' if h.status == 'failed' else 'nowhere'}"),
+        "none": lambda h, why: ("your wallet has shown no payment for this request (it was not "
+                                "asked again by this run)"),
+    },
+    NOT_SENT_YET: {
+        "holds": lambda h, why: (f"Your wallet holds {_t(h) if h.txid else 'an unsent payment'} "
+                                 "for this request but has not sent it"),
+        "never_presents": lambda h, why: ("the helper never presents a payment the wallet has "
+                                          "not sent"),
+    },
+    COINS_HELD: {
+        "held": lambda h, why: ("no coins have left it, and the coins it would spend stay yours "
+                                "but are held by the wallet until it sends or aborts it"),
+    },
+    NOT_PAID: {
+        "plain": lambda h, why: "nothing was paid",
+        "as_last_seen": lambda h, why: "as last seen, nothing had been paid by it",
+        "refused": lambda h, why: "The wallet refused and made no payment",
+        "until": lambda h, why: ("it may still be completing it (an approval prompt may be on "
+                                 "screen): nothing is paid until it lists one"),
+        "grace": lambda h, why: ("but it may still be asking you to approve it: nothing has been "
+                                 "paid"),
+        "ended": lambda h, why: (f"and its quote ended at {_when(h.expires_at)}: nothing was paid "
+                                 "for it"),
+    },
+    COINS_FREE: {
+        "yours": lambda h, why: "and your coins are yours",
+        "dropped": lambda h, why: ("and a payment a wallet has dropped is never sent later, so "
+                                   "its coins are yours"),
+    },
+}
+# The only words money_words adds between clauses: they claim nothing.
+CONNECTORS = ("", " ", ", ", "; ", ": ", ", and ")
+
+
+def flat_operator_claim(kind: str, look: str, failed_at) -> bool:
+    """May the sentence say flat that the money is at the door and the operator can
+    take it in?  A sent finding (no bytes held): only while the present look lists
+    it as sent.  A made payment (the wallet's own answer held): while the present
+    look lists it as sent, or when this run could not ask or did not ask and no
+    look ever listed it failed.  Every other look gets the conditional."""
+    if kind == "sent":
+        return look == LISTS_SENT
+    return kind == "made" and (look == LISTS_SENT or (
+        look in (LISTS_UNKNOWN, LOOK_NOT) and failed_at is None))
+
+
 def money_words(h: History, look: str, clock: str, why: str | None = None) -> Said:
     """Every sentence the helper prints about the buyer's money comes from here.
 
     Its only inputs: the history ``h`` (what the wallet was seen to list
     before, and what this helper did), the present ``look`` (one of LOOKS)
-    and the ``clock``.  ``why`` (a payment found sent and not delivered: the
-    reason) is words for the reader and changes no claim.  A fact is said
-    only if those inputs entail it; each part carries the tags of what it
-    claims (tests/test_money_words.py checks them against a table of what
-    each state allows).
+    and the ``clock``; ``why`` (a payment found sent and not delivered: the
+    reason) changes no claim.  A sentence is a list of claims, each a tag
+    and a form of MONEY_CLAUSES, joined by CONNECTORS: this function chooses
+    claims, and MONEY_CLAUSES alone holds their words.
     """
-    parts: list[tuple[str, tuple]] = []
+    parts: list[tuple[str, str, str]] = []
 
-    def say(text: str, *tags: str) -> None:
-        parts.append((text, tags))
+    def say(connector: str, tag: str, form: str) -> None:
+        parts.append((connector, tag, form))
 
-    payment_t = f"payment {h.txid}" if h.txid else "a payment"
-    amount = f"{h.sats} sats to {h.host}"
-    seen = f" at {_when(h.seen_at)}" if h.seen_at else ""
-    until = f"until {_when(h.expires_at)}"
     asked = look in (LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LOOK_FAILED)
-    # Listed failed now, or before and not listed sent since: never a flat claim.
-    failed_now = look == LOOK_FAILED or (h.failed_at is not None and look != LISTS_SENT)
-    now_note = ("" if asked else " (the wallet could not be asked now)" if look == LISTS_UNKNOWN
-                else " (the wallet was not asked again by this run)")
-    now_tags = ((ASKED_WALLET,) if asked else (WALLET_UNKNOWN, LAST_SEEN)
-                if look == LISTS_UNKNOWN else (LAST_SEEN,))
+    open_now = clock == CLOCK_OPEN
 
-    def failed_clause(listed: str) -> None:
+    def now_note() -> None:
+        if look == LISTS_UNKNOWN:
+            say(" ", WALLET_UNKNOWN, "now")
+        elif look == LOOK_NOT:
+            say(" ", LAST_SEEN, "not_asked")
+
+    # What the looks said, then the conditional claim (OPERATOR_IF, MAYBE_PAID).
+    def conditional() -> None:
         if look == LOOK_FAILED:
-            when = "now lists it as failed"
-        elif look == LISTS_UNSENT and h.failed_at is None:
-            when = f"now lists it as not sent (status {h.status})"
+            say(", ", ASKED_WALLET, "failed")
+        elif look == LISTS_UNSENT:
+            say(", ", ASKED_WALLET, "unsent")
+        elif h.failed_at is not None:
+            say(", ", LAST_SEEN, "failed_at")
+            if look == LISTS_NOTHING:
+                say("; ", ASKED_WALLET, "not_sent")
+            else:
+                now_note()
+        elif look == LISTS_NOTHING:
+            say(", ", ASKED_WALLET, "unlisted")
         else:
-            when = f"listed it as failed at {_when(h.failed_at)}" + (
-                "; this look does not list it as sent" if asked else now_note)
-        coins = "" if look == LISTS_UNSENT else " and your coins are yours"
-        say(f"{listed}, and your wallet {when}: if the network never took it, nothing was "
-            f"paid{coins}; if it did, {h.host}'s operator can take it in from this payment's "
-            "record", MAYBE_PAID, OPERATOR_IF, *now_tags)
+            now_note()
+        failed = look == LOOK_FAILED or (h.failed_at is not None and look != LISTS_UNSENT)
+        say(": ", MAYBE_PAID, "if_not_failed" if failed else "if_not")
+        say("; ", OPERATOR_IF, "if_did")
 
+    flat = flat_operator_claim(h.kind, look, h.failed_at)
     if h.kind == "made":
-        made = f"Your wallet made {payment_t} of {amount}"
+        say("", WALLET_MADE, "made")
         if h.door is None:
             if h.sends > 0:
-                made += f", and it was sent, so {h.host} may have taken it"
-                tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
-            elif clock == CLOCK_OPEN:
-                made += f", and it has not been presented to {h.host} yet"
-                tags = (WALLET_MADE, NEVER_SENT)
+                say(", ", SENT_TO_DOOR, "sent")
+                say(", ", MAYBE_PAID, "door_may")
             else:
-                made += (f", and it was never sent to {h.host}: no send started inside its "
-                         "quote, so the door holds no claim to it")
-                tags = (WALLET_MADE, NEVER_SENT)
+                say(", ", NEVER_SENT, "not_yet" if open_now else "never")
         elif h.door == "expired":
-            made += (f"; {h.host} answered that the quote expired, so it did not take this "
-                     "payment")
-            tags = (WALLET_MADE, SENT_TO_DOOR)
+            say("; ", SENT_TO_DOOR, "expired")
         elif h.door == "expired-after":
-            made += (f"; {h.host} answered that the quote expired, but this payment had been "
-                     f"presented to it before, and {h.host} may already have taken that earlier "
-                     "send (most doors check the quote before they look at the payment). You "
-                     "may have paid")
-            tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
+            say("; ", SENT_TO_DOOR, "expired_after")
+            say(", ", MAYBE_PAID, "earlier_send")
         elif h.door in ("replayed", "replayed-lost"):
-            lost = (" (the answer to an earlier send was lost on the way back)"
-                    if h.door == "replayed-lost" else "")
-            made += (f"; {h.host} answered {h.said or 'HTTP 409'}: it will not take this payment "
-                     f"on this send: an earlier send of it was taken or is still being "
-                     f"processed{lost}, or the door's wallet did not accept it. You may have paid")
-            tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
+            say("; ", SENT_TO_DOOR, "replayed")
+            say(": ", MAYBE_PAID, "replayed")
         else:
-            made += (f"; {h.host} answered signed {h.said or 'HTTP'} and did not confirm "
-                     f"delivery or refund, so it may have taken it")
-            tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
-        if failed_now:
-            failed_clause(made)
-        else:
-            say(made, *tags)
-            if h.door == "expired" or (h.door is None and h.sends == 0
-                                       and clock != CLOCK_OPEN):
-                say("its coins sit at the door's derived key and come back only by the door's "
-                    f"refund, and {h.host}'s operator can take it in from this payment's record",
-                    COINS_AT_DOOR, OPERATOR_CAN_TAKE)
+            say("; ", SENT_TO_DOOR, "unresolved")
+            say(", ", MAYBE_PAID, "door_may")
+        at_door = h.door == "expired" or (h.door is None and h.sends == 0 and not open_now)
+        if not flat:
+            conditional()
+        elif look == LISTS_UNKNOWN or (at_door and look == LOOK_NOT):
+            now_note()
+        if flat and at_door:
+            say("; ", COINS_AT_DOOR, "made")
+            say(", and ", OPERATOR_CAN_TAKE, "record")
     elif h.kind == "sent":
-        listed = f"Your wallet listed {payment_t} of {amount} as sent{seen}"
-        if failed_now or look == LISTS_UNSENT:
-            failed_clause(listed)
-            if clock == CLOCK_OPEN and h.txid:
-                say(f"while the quote is open ({until}) this helper looks for it at the public "
-                    "source and presents it if the network has it", RETRY_OFFERED)
-        elif why is None and clock == CLOCK_OPEN and h.txid:
-            say(f"The wallet's answer was lost; found {payment_t}; presenting it", WALLET_MADE,
-                PRESENTING)
+        if flat and why is None and open_now and h.txid:
+            say("", WALLET_MADE, "found")
+            say("; ", PRESENTING, "now")
         else:
-            if look == LISTS_NOTHING:
-                listed += "; this look did not list it as sent or held"
-            say(listed + now_note, WALLET_MADE, *now_tags)
+            say("", WALLET_MADE, "listed")
             if why is not None:
-                say(f"it was not delivered because {why}")
-            elif clock == CLOCK_OPEN:
-                say("it has not been presented: no transaction for it could be had", NEVER_SENT)
-            say(f"the money is not lost: {h.host}'s operator can take it in from this payment's "
-                "record", COINS_AT_DOOR, OPERATOR_CAN_TAKE)
-            if clock == CLOCK_OPEN and h.txid:
-                say(f"while the quote is open ({until}) retry-payment on this record can still "
-                    "present it, never a new one", RETRY_OFFERED)
-            elif clock != CLOCK_OPEN:
-                say("there is nothing to run again", NOTHING_TO_RUN)
+                say("; ", NEVER_SENT, "why")
+            elif open_now and not h.txid:
+                say("; ", NEVER_SENT, "none_had")
+            if flat:
+                say("; ", COINS_AT_DOOR, "sent")
+                say(": ", OPERATOR_CAN_TAKE, "record")
+                if open_now and h.txid:
+                    say("; ", RETRY_OFFERED, "retry")
+                elif not open_now:
+                    say("; ", NOTHING_TO_RUN, "none")
+            else:
+                conditional()
+                if open_now and h.txid:
+                    say("; ", RETRY_OFFERED, "looks")
     elif h.kind == "unsent":
-        held = f"payment {h.txid}" if h.txid else "an unsent payment"
         if look == LISTS_UNSENT:
-            say(f"Your wallet holds {held} for this request but has not sent it (status "
-                f"{h.status}): no coins have left it, and the coins it would spend stay yours but "
-                "are held by the wallet until it sends or aborts it; the helper never presents "
-                "a payment the wallet has not sent", NOT_SENT_YET, COINS_HELD, ASKED_WALLET)
+            say("", NOT_SENT_YET, "holds")
+            say(": ", COINS_HELD, "held")
+            say("; ", NOT_SENT_YET, "never_presents")
         else:
-            held = f"payment {h.txid}" if h.txid else "a payment"
-            now = ("it could not be asked now" if look == LISTS_UNKNOWN
-                   else "it was not asked again by this run")
-            say(f"Your wallet held {held} for this request, not sent (status {h.status}), when "
-                f"last seen{seen}; {now}, so whether it has since been sent is unknown: do not "
-                "pay again until it can be asked", MAYBE_PAID, *now_tags)
+            say("", LAST_SEEN, "unsent")
+            if look == LISTS_UNKNOWN:
+                say("; ", WALLET_UNKNOWN, "it")
+            else:
+                say("; ", LAST_SEEN, "it_not_asked")
+            say(", ", MAYBE_PAID, "since_sent")
     elif h.kind == "gone":
-        how = "as failed" if h.status == "failed" else "no longer"
         if asked:
-            say(f"Your wallet held an unsent payment for this request and no longer holds it "
-                f"(it lists it {'as failed' if look == LOOK_FAILED else 'nowhere'}): nothing was "
-                "paid, and your coins are yours", NOT_PAID, COINS_FREE, ASKED_WALLET)
+            say("", ASKED_WALLET, "gone_failed" if look == LOOK_FAILED else "gone_nowhere")
+            say(": ", NOT_PAID, "plain")
+            say(", ", COINS_FREE, "yours")
         else:
-            say(f"Your wallet held an unsent payment for this request and listed it {how}"
-                f"{seen}{now_note}: as last seen, nothing had been paid by it, and a payment a "
-                "wallet has dropped is never sent later", NOT_PAID, COINS_FREE, *now_tags)
+            say("", LAST_SEEN, "gone")
+            now_note()
+            say(": ", NOT_PAID, "as_last_seen")
+            say(", ", COINS_FREE, "dropped")
+    elif asked:
+        # The refusal; or what it lists now, and what that means at this clock.
+        ending = (None if h.call == "refused" else "until" if open_now else "grace"
+                  if clock == CLOCK_GRACE and h.call == "no-answer" else "ended")
+        if ending is None:
+            say("", NOT_PAID, "refused")
+        else:
+            say("", ASKED_WALLET, "none" if ending == "ended" else "none_yet")
+        if look == LOOK_FAILED:
+            say(" ", ASKED_WALLET, "only_failed")
+        if ending is not None:
+            say({"until": "; ", "grace": ", ", "ended": " "}[ending], NOT_PAID, ending)
+    elif look == LISTS_UNKNOWN:
+        say("", WALLET_UNKNOWN, "what")
+        say(", ", MAYBE_PAID, "made_unknown_sheet" if h.call == "no-answer"
+            and clock != CLOCK_LATER else "made_unknown")
     else:
-        failed_note = (" (it lists one only as failed, which it will never send)"
-                       if look == LOOK_FAILED else "")
-        if asked and h.call == "refused":
-            say(f"The wallet refused and made no payment{failed_note}", NOT_PAID, ASKED_WALLET)
-        elif asked and clock == CLOCK_OPEN:
-            say(f"your wallet lists no payment for this request yet{failed_note}; it may still "
-                "be completing it (an approval prompt may be on screen): nothing is paid until it "
-                "lists one", NOT_PAID, ASKED_WALLET)
-        elif asked and clock == CLOCK_GRACE and h.call == "no-answer":
-            say(f"your wallet lists no payment for this request yet{failed_note}, but it may "
-                "still be asking you to approve it: nothing has been paid", NOT_PAID, ASKED_WALLET)
-        elif asked:
-            say(f"your wallet lists no payment for this request{failed_note} and its quote ended "
-                f"at {_when(h.expires_at)}: nothing was paid for it", NOT_PAID, ASKED_WALLET)
-        elif look == LISTS_UNKNOWN:
-            sheet = (": it may still be asking you to approve one"
-                     if h.call == "no-answer" and clock != CLOCK_LATER else "")
-            say("your wallet could not be asked what it did, so whether it made a payment for "
-                f"this request is UNKNOWN{sheet}; do not pay again for this request",
-                MAYBE_PAID, WALLET_UNKNOWN)
-        else:
-            say("your wallet has shown no payment for this request (it was not asked again by "
-                "this run), so whether it made one is not known here", MAYBE_PAID, LAST_SEEN)
-    text = "; ".join(part for part, _ in parts)
-    return Said(text, frozenset(tag for _, tags in parts for tag in tags))
+        say("", LAST_SEEN, "none")
+        say(", ", MAYBE_PAID, "not_known")
+    text = "".join(connector + MONEY_CLAUSES[tag][form](h, why)
+                   for connector, tag, form in parts)
+    return Said(text, frozenset(tag for _, tag, _ in parts), tuple(parts))
 
 
 def _money(record: dict, look: str = LOOK_NOT, why: str | None = None,
@@ -2281,7 +2439,8 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
             looked: list = []
             answer, why = earlier_answer(record, time.time(), _lists_now_into(record, looked))
             # A stop prints a sentence about the money: from a look made now.
-            look = looked[0] if looked else _look(record) if answer == STOP else LOOK_NOT
+            look = (looked[0] if looked else _look(record) if answer == STOP and not pay_again
+                    else LOOK_NOT)
             if why == "no-payment":
                 _close_record(record, path, NO_PAYMENT_STATE)
                 continue
