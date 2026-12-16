@@ -33,7 +33,10 @@ from lib.auth_request import authenticated_request, AuthRequestError
 from lib.session import load_session, clear_session, clear_all_sessions, Session
 from lib.metanet import get_identity_key, MetaNetClientError
 from lib import registry
-from lib.channels import data, fmt, install, one_line, own, say
+from lib.channels import checked, data, fmt, install, one_line, own, say
+
+# The verbs this helper sends; any other method named on the command line is quoted.
+HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 
 # payment.py may not exist yet (built in parallel); import conditionally.
 try:
@@ -117,7 +120,7 @@ def print_response(resp, label: str = "Response"):
     if body:
         say("Body")
         try:
-            data(json.loads(body))
+            data(json.dumps(json.loads(body), indent=2))   # as 1.1.7 printed it
         except (json.JSONDecodeError, ValueError):
             data(body)
     else:
@@ -260,7 +263,7 @@ def cmd_auth(args):
         print_err("{}", e)
         return 1
 
-    say("BRC-31 auth request: {} {}", own(method), url)
+    say("BRC-31 auth request: {} {}", checked(method, HTTP_METHODS), url)
 
     try:
         resp = authenticated_request(
@@ -354,7 +357,7 @@ def cmd_pay(args):
         print_err("{}", e)
         return 1
 
-    say("BRC-31 auth + BRC-29 payment request: {} {}", own(method), url)
+    say("BRC-31 auth + BRC-29 payment request: {} {}", checked(method, HTTP_METHODS), url)
 
     print_open_records(method, url, body)
     try:

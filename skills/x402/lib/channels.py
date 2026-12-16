@@ -79,6 +79,15 @@ def fmt(template: str, *args) -> own:
     return own("".join(out))
 
 
+def checked(value, form):
+    """``value`` read from a command line or a record file: the helper's (``own``) only
+    when it has the helper's form (one of a tuple, or a pattern it matches whole), else
+    as read, so ``fmt`` quotes it."""
+    ok = value in form if isinstance(form, tuple) else (
+        isinstance(value, str) and form.fullmatch(value) is not None)
+    return own(value) if ok else value
+
+
 def capital(text) -> own:
     """``text`` (the helper's) with its first letter a capital."""
     text = str(text)
@@ -118,8 +127,17 @@ def data(value) -> None:
         isatty = getattr(sys.stdout, "isatty", None)
         if isatty and isatty():
             text = _NOT_ON_A_TERMINAL.sub("", text)
-    sys.stdout.write(text + "\n")
-    sys.stdout.flush()
+    _write(sys.stdout, text + "\n")
+
+
+def _write(stream, text: str) -> None:
+    """Write and flush; a character the stream cannot encode goes in its backslash form."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
+    stream.flush()
 
 
 def say(template: str, *args, lead: str = "") -> None:
@@ -127,8 +145,7 @@ def say(template: str, *args, lead: str = "") -> None:
     ``fmt(template, *args)``; every line break and control character in it then
     becomes a space, so nothing in it can begin a line or move the cursor.
     ``lead`` is the helper's own constant prefix (a color and a label)."""
-    sys.stderr.write(lead + one_line(fmt(template, *args)) + "\n")
-    sys.stderr.flush()
+    _write(sys.stderr, lead + one_line(fmt(template, *args)) + "\n")
 
 
 class _Voice(logging.Handler):
@@ -140,7 +157,11 @@ class _Voice(logging.Handler):
             record = copy.copy(record)     # another handler sees the record as it came
             if record.args:
                 args = record.args if isinstance(record.args, tuple) else (record.args,)
-                record.msg, record.args = str(record.msg) % tuple(_rendered(a) for a in args), ()
+                try:
+                    record.msg = str(record.msg) % tuple(_rendered(a) for a in args)
+                except (TypeError, ValueError, KeyError):   # a mapping, or a bad format
+                    record.msg = fmt("{} {}", record.msg, args)
+                record.args = ()
             trace = (self.formatter or logging.Formatter()).formatException(record.exc_info) \
                 if record.exc_info else None
             record.exc_info = record.exc_text = None

@@ -271,9 +271,8 @@ def _parse_initial_response(
         )
     if not server_nonce_b64:
         raise HandshakeError(
-            "Server initialResponse is missing the server nonce "
-            "(initialNonce). "
-            f"Body: {_quoted_body(resp)}"
+            fmt("Server initialResponse is missing the server nonce (initialNonce). Body: {}",
+                _quoted_body(resp))
         )
 
     # Verify the server echoed back our nonce (yourNonce should match our

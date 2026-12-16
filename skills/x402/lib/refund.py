@@ -149,7 +149,8 @@ def save_served_refund(response, refund, failure: str) -> dict:
         summary["error"] = str(fmt("{}; the record could not be written to {}; {}", failure,
                                    own(path), payment_words("HELPER", "refund_printed")))
         return summary
-    summary.update(path=str(path), command=payment._recovery_command(path, "import-refund"))
+    command = payment._recovery_command(path, "import-refund")
+    summary.update(path=str(path), command=str(command))
     log.error("Refund %s: %s. Saved: %s. Import by hand: %s",
-              own(refund.txid), failure, own(path), summary["command"])   # a checked txid
+              own(refund.txid), failure, own(path), command)   # a checked txid
     return summary

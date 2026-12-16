@@ -40,7 +40,7 @@ import re
 from lib.metanet import get_public_key, create_action, find_actions_paying, scan_actions_paying  # noqa: F401
 from lib.auth_request import authenticated_request, QuoteWindowClosed
 from lib.handshake import get_or_create_session
-from lib.channels import QUOTE_LIMIT, _quoted, capital, fmt, joined, own, say  # noqa: F401
+from lib.channels import QUOTE_LIMIT, _quoted, capital, checked, fmt, joined, own, say  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -682,7 +682,7 @@ def _save_or_name(record: dict, path: Path) -> str:
         say("{}.", words(HELPER, "unsaved", (own(path), exc,
                                               _txid(record.get("txid")) or fmt("not yet made"),
                                               record.get("derivationPrefix"),
-                                              own(record.get("derivationSuffix")),
+                                              checked(record.get("derivationSuffix"), BASE64),
                                               _record_amount(record))))
         return fmt(" (the record could not be written to {}: {})", own(path), exc)
 
@@ -900,7 +900,8 @@ def open_records_notice(method: str | None = None, url: str | None = None, body=
                 continue
         except (ValueError, TypeError, KeyError):
             pass
-        lines.append(words(NEXT, "check_open", (own(entry), own(record.get("state", "presenting")),
+        state = checked(record.get("state", "presenting"), RECORD_STATES)
+        lines.append(words(NEXT, "check_open", (own(entry), state,
                                                 _record_amount(record),
                                                 _recovery_command(entry, "retry-payment"))))
     return "\n".join(lines)
@@ -966,7 +967,8 @@ def _door_routes_line(record: dict) -> str:
     if not routes:
         return own("")
     return fmt("The door named this request: {}.",
-               joined(", ", (fmt("{} {}", own(key), value) for key, value in routes.items())))
+               joined(", ", (fmt("{} {}", checked(key, DOOR_ROUTE_KEYS), value)
+                             for key, value in routes.items())))
 
 
 def _door_stop(record: dict, path: Path, state: str, lead: str = own(""), **facts) -> PaymentError:
@@ -1321,10 +1323,14 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                     command = None
                 response.refund_result = {
                     "processed": False, "accepted": False, "error": str(error),
-                    "path": str(path), "command": command,
+                    "path": str(path), "command": str(command) if command else None,
                 }
-                log.error("Payment %s: %s. Saved response: %s. Import by hand: %s",
-                          _txid(record["txid"]), error, own(path), own(str(command)))
+                if command is None:     # the file at path is the record from before the send
+                    log.error("Payment %s: %s; %s", _txid(record["txid"]), error,
+                              words(HELPER, "refund_keep", cap=False))
+                else:
+                    log.error("Payment %s: %s. Saved response: %s. Import by hand: %s",
+                              _txid(record["txid"]), error, own(path), command)
                 _state(response, record, path, error)
                 return response
         if status == 200 or refund:
@@ -1670,7 +1676,7 @@ def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
     if look is None:
         look = _ask_wallet(record)
     _save_or_name(record, path)
-    request = fmt("Request {}", own(record["request_id"]))
+    request = fmt("Request {}", checked(record["request_id"], HEX))
 
     def settled() -> bool:
         return _found(record) in (LISTS_SENT, LISTS_NOTHING)
@@ -1910,6 +1916,12 @@ SHEET_GRACE = 900
 LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LISTS_UNKNOWN = "sent", "unsent", "nothing", "cannot-ask"
 # States a record is closed in; a record in pending/ holding one is a leftover.
 SERVED_STATES = ("delivered", "refunded", "wallet-refused", NO_PAYMENT_STATE)
+# Every state this helper writes in a record; a record file handed to retry-payment may
+# say anything, and a state outside these is quoted.
+RECORD_STATES = (*OPEN_STATES, *STOPPED_STATES, *SERVED_STATES, "refund-not-imported")
+# The forms of a request id (os.urandom hex) and a derivation suffix (base64) it draws.
+HEX = re.compile("[0-9a-f]+")
+BASE64 = re.compile("[A-Za-z0-9+/]+={0,2}")
 
 
 def _status_word(status):
@@ -2317,6 +2329,8 @@ MONEY_CLAUSES = {
                                        " does not take one in the header; this run made no payment"
                                        " request", x)),
         "refund_printed": lambda h, x: "the refund was printed to stderr",
+        "refund_keep": lambda h, x: ("the response was not saved; the refund is the JSON printed "
+                                     "above: keep it"),
         "wallet_holds": lambda h, x: "your wallet answered with its transaction",
         "both_forms": lambda h, x: ("this payment was already presented in both multipart signing "
                                     "forms (media type only, and whole, boundary included), so "
@@ -2617,7 +2631,7 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
         path, record = _current_record(path, {"request_id": path.stem})
     if record.get("closed_at") is not None:
         raise PaymentError(fmt("Record {} is closed ({}): nothing to present. {}", own(path),
-                               own(record.get("state")), _money(record)))
+                               checked(record.get("state"), RECORD_STATES), _money(record)))
     if record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
     with _RecordLock(record.get("request_id") or path.stem) as held:
@@ -2645,9 +2659,9 @@ def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
                     return entry, found
                 raise PaymentError(fmt("Record {} has been closed ({}) at {}: nothing to present. "
                                        "{}",
-                                       own(path), own(found.get("state")), own(entry),
+                                       path, checked(found.get("state"), RECORD_STATES), own(entry),
                                        _money(found)))
-    raise PaymentError(fmt("Record {} is gone: {}, and {}.", own(path),
+    raise PaymentError(fmt("Record {} is gone: {}, and {}.", path,    # named, not found
                            words(HELPER, 'presented_none', cap=False),
                            words(HELPER, 'no_request', cap=False)))
 

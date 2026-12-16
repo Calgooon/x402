@@ -176,6 +176,10 @@
   "Payment %s: %s. Saved response: %s. Import by hand: %s"
  ],
  [
+  "log",
+  "Payment %s: %s; %s"
+ ],
+ [
   "key",
   "delivered"
  ],

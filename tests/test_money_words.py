@@ -231,7 +231,8 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "retry_by_hand", "import_cmd", "read_record", "undelivered", "boundary", "unsaved",
               "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "multipart_both",
               "multipart_form", "both_forms", "refund_refused", "import_saved_cmd", "check_open",
-              "one_form", "other_form", "not_askable", "timed_out", "refund_not_saved", "import_waiting"}
+              "one_form", "other_form", "not_askable", "timed_out", "refund_not_saved", "import_waiting",
+              "refund_keep"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)

@@ -559,8 +559,38 @@ def test_a_refund_whose_save_failed_never_says_import_it_with_none(buyer, mode):
     b.outcomes.append((500, {"code": "ERR_UPSTREAM", "refund": REFUND}, True))
     b.wallet(made, listing([None], mode))
     code, out = b.step(b.pay_argv, P("helper.paying helper.refund_failed helper.refund_unsaved "
-                                      "helper.refund_printed helper.refund_not_saved"))
+                                      "helper.refund_printed helper.refund_not_saved "
+                                      "helper.refund_keep"))
     assert "with None" not in out and "saved, not imported" not in out
+    assert "Import by hand: None" not in out
+
+
+def test_a_paid_answer_whose_refund_and_record_both_fail_never_says_saved(buyer, mode):
+    """review 9 Fix 1: a 200 with a refund the wallet would not import, and the record
+    that would hold the answer could not be written: the only copy of the refund is the
+    JSON printed, so the helper says that, and never "Saved response" or None."""
+    b = buyer
+    from lib import refund as refund_mod
+
+    def refused(info):
+        return {"accepted": False}
+    b.mp.setattr(refund_mod, "process_refund", refused)
+    real = payment._save_pending
+
+    def save(record, path=None):
+        if "response" in record:
+            raise OSError("disk full")
+        return real(record, path)
+    b.mp.setattr(payment, "_save_pending", save)
+    b.outcomes.append((200, {"ok": True, "refund": REFUND}, True))
+    b.wallet(made, listing([None], mode))
+    code, out = b.step(b.pay_argv, P("helper.paying helper.refund_failed helper.refund_unsaved "
+                                      "helper.refund_printed helper.refund_keep "
+                                      "helper.refund_not_saved"))
+    assert "Saved response" not in out and "None" not in out
+    printed = out.index('"txid": "%s"' % REFUND["txid"])
+    assert printed < out.index("the response was not saved; the refund is the JSON printed "
+                               "above: keep it")
 
 
 # --- a door's redirect --------------------------------------------------------------------
