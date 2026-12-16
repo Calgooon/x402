@@ -60,7 +60,7 @@ class MetaNetClientError(Exception):
         self.answered = answered
 
 
-def _call(method_name: str, params: dict, timeout: int = 30) -> dict:
+def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
     """Make a POST request to MetaNet Client.
 
     Args:
@@ -246,6 +246,7 @@ def create_action(
     accept_delayed_broadcast: bool = False,
     randomize_outputs: bool = True,
     labels: list[str] | None = None,
+    timeout: float = 120,
 ) -> dict:
     """Create a transaction via MetaNet Client.
 
@@ -261,6 +262,9 @@ def create_action(
             If True, the wallet may delay broadcasting.
         randomize_outputs: If True (default), wallet may reorder outputs.
             Set to False for BRC-29 payments to ensure payment is at index 0.
+        timeout: Seconds to wait for the wallet's answer (it may be showing
+            its owner an approval sheet). ``paid_request`` passes the time
+            left in the quote.
 
     Returns:
         Dict with at minimum:
@@ -283,7 +287,7 @@ def create_action(
     }
     if labels:
         params["labels"] = labels
-    result = _call("createAction", params, timeout=120)
+    result = _call("createAction", params, timeout=timeout)
 
     if "txid" not in result:
         raise MetaNetClientError(

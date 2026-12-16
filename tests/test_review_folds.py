@@ -82,14 +82,14 @@ def test_m1_wallet_answering_after_the_helpers_timeout(server, monkeypatch):
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
+    # 1.1.8: the helper kept looking while the quote lived and found it at 130 s;
+    # no source here gives its transaction, so it says so in one sentence.
     assert "made no payment" not in words
-    assert "YET" in words and "may still be completing it" in words
-    assert "Do not pay again" in words and "approve or reject in the wallet" in words
-    assert "retry-payment" in words
+    assert words.startswith("Your wallet made payment " + "ab" * 32)
+    assert "not delivered" in words and "nothing to run again" in words
     path, record = _record()
-    assert record["wallet_answer"] == "not-found-yet" and record["state"] == "wallet-answer-lost"
-    now[0] = 1150
-    with pytest.raises(payment.PaymentError, match="the wallet made payment " + "ab" * 32):
+    assert record["wallet_answer"] == "found" and record["state"] == "wallet-answer-lost"
+    with pytest.raises(payment.PaymentError, match="Your wallet made payment " + "ab" * 32):
         payment.retry_payment(path)
     assert json.loads(path.read_text())["wallet_answer"] == "found"
     assert len(actions) == 1 and len(calls) == 1
@@ -162,7 +162,7 @@ def test_s1_lookup_reads_both_ends_and_compares_lowercased(server, monkeypatch):
         return 200, [ours] + [{"txid": "cd" * 32, "outputs": [{"lockingScript": OTHER_SCRIPT}]}] * 199
 
     lists = _wallet(monkeypatch, server, create, listing)
-    with pytest.raises(payment.PaymentError, match="the wallet made payment " + "ef" * 32):
+    with pytest.raises(payment.PaymentError, match="Your wallet made payment " + "ef" * 32):
         payment.paid_request("POST", URL)
     assert [(c.get("offset"), c.get("limit")) for c in lists] == [(None, 1), (150, 50), (0, 50)]
 
@@ -189,11 +189,11 @@ def test_s1_retry_pages_back_to_the_records_time_and_never_downgrades(server, mo
     # The wallet approved it later, then 250 more actions arrived: the payment is
     # now the 251st newest, outside any fixed 50, inside the record's own time.
     state.update(total=400, ours_at=149)
-    with pytest.raises(payment.PaymentError, match="the wallet made payment " + "ab" * 32):
+    with pytest.raises(payment.PaymentError, match="Your wallet made payment " + "ab" * 32):
         payment.retry_payment(path)
     # A later lookup that misses never overwrites "found".
     state.update(ours_at=None)
-    with pytest.raises(payment.PaymentError, match="the earlier finding stands"):
+    with pytest.raises(payment.PaymentError, match="Your wallet made payment " + "ab" * 32):
         payment.retry_payment(path)
     assert json.loads(path.read_text())["wallet_answer"] == "found"
     assert len(actions) == 1

@@ -99,7 +99,7 @@ PAID_ANSWERS = (
     ('A redirect (any 3xx, signed or not)',
      'Stops. A paid send never follows a redirect; names the target',
      'kept; `retry-payment` presents the same payment while the window is open'),
-    ('408 or 429 (signed or not), or any signed answer with `retryable: true`, or signed 503 `ERR_PAYMENT_UNAVAILABLE` or `ERR_HEADER_SERVICE_UNAVAILABLE`',
+    ('408 or 429 (signed or not), or a signed 503 with `retryable: true`, `ERR_PAYMENT_UNAVAILABLE` or `ERR_HEADER_SERVICE_UNAVAILABLE` (`retryable` is read on a 503 only)',
      'Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open',
      'kept'),
     ('401',
@@ -482,6 +482,7 @@ def create_payment(
     derivation_suffix: str | None = None,
     locking_script: str | None = None,
     labels: list[str] | None = None,
+    wallet_timeout: float = 120,
 ) -> dict:
     """Create a BRC-29 payment: ONE call to the wallet's ``createAction``.
 
@@ -523,6 +524,7 @@ def create_payment(
             accept_delayed_broadcast=False,
             randomize_outputs=False,
             labels=labels,
+            timeout=wallet_timeout,
         )
     except Exception as e:
         raise PaymentError(f"Failed to create payment transaction: {e}") from e
@@ -694,6 +696,8 @@ CLOSED_KEEPS = (
     # How the payment travelled (1.1.6): identifiers and numbers only.
     *("transport", "payment_json_bytes", "transaction_bytes", "request_body_bytes",
       "multipart_body_bytes", "signing_form", "signing_fallback_used"),
+    # Where a found payment's transaction came from (1.1.8): a host name.
+    "transaction_source",
 )
 
 # The members of a record (and of the ``pay`` command's ``payment`` output)
@@ -794,7 +798,8 @@ def prune_closed(now: float | None = None) -> int:
 
 
 OPEN_STATES = ("creating", "wallet-answer-lost", "presenting")
-# States that hold no transaction: retry-payment asks the wallet again, at any age.
+# States that hold no transaction: retry-payment asks the wallet again, at any age,
+# until the wallet shows the payment; then only while its quote is open.
 NO_TRANSACTION_STATES = ("creating", "wallet-answer-lost")
 
 
@@ -805,7 +810,10 @@ def _actionable(record: dict) -> bool:
     if state not in OPEN_STATES:
         return False
     if state in NO_TRANSACTION_STATES and "payment" not in record:
-        return True
+        # A payment the wallet showed is presented only inside its quote; after
+        # it, the record is the operator's, with nothing to run again.
+        return not (record.get("wallet_answer") == "found" and not (
+            isinstance(record.get("expires_at"), (int, float)) and time.time() < record["expires_at"]))
     expires_at = record.get("expires_at")
     return isinstance(expires_at, (int, float)) and time.time() < expires_at
 
@@ -1253,9 +1261,10 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             free_retry = True
             retry_after = max(1, _retry_after(response))
             continue
+        # ``retryable`` is the doors' word on a 503 only; on any other status it is not read.
         retry_same = isinstance(parsed, dict) and (
-            status in RETRY_SAME_STATUSES or parsed.get("retryable") is True
-            or (status == 503 and code in RETRY_SAME_CODES))
+            status in RETRY_SAME_STATUSES
+            or (status == 503 and (parsed.get("retryable") is True or code in RETRY_SAME_CODES)))
         if retry_same:
             last_error = f"payment unavailable (HTTP {status})"
             unavailable_attempts += 1
@@ -1378,43 +1387,190 @@ def _ask_wallet(record: dict, answered: bool = False) -> str:
             "before the transaction reached the helper, so it was never presented to the door")
 
 
-def _wallet_failed(record: dict, path: Path, exc: Exception) -> PaymentError:
-    """createAction raised. Never call it again for this request: ask, record, stop."""
-    cause = exc.__cause__ if exc.__cause__ is not None else exc
-    answered = bool(getattr(cause, "answered", False))
-    finding = _ask_wallet(record, answered)
-    if answered and record.get("wallet_answer") == "none":
-        # The wallet refused and confirms it made nothing: nothing to recover.
-        record["wallet_error"] = str(cause)[:300]
-        _close_record(record, path, "wallet-refused")
-        return PaymentError(f"Failed to create payment transaction: {cause}. "
-                            "The wallet refused and made no payment.")
-    record.update(state="wallet-answer-lost", wallet_error=str(cause)[:300],
-                  terminal_at=time.time())
-    known = (f"{record['satoshis']} sats to {record['server']} under derivation prefix "
-             f"{record['derivationPrefix']} and suffix {record['derivationSuffix']} "
-             f"(payee key derived from the server key {record['server_identity_key']}; "
-             f"payee script {record['locking_script']})")
-    message = (f"Failed to create payment transaction: the wallet's answer was lost ({cause}); "
-               f"{finding}. No second payment will be made for this request. The record of what "
-               f"was asked holds {known}. Record: {path}. Ask the wallet again, without paying: "
-               f"{_recovery_command(path, 'retry-payment')}")
+# While a wallet may be showing its owner an approval sheet, the helper waits
+# for it as long as the quote lives, never less.  The createAction call itself
+# waits for the time left in the quote (at this fleet's five-minute quote,
+# about 295 seconds; 1.1.7 gave up at a fixed 120, which lost a payment its
+# owner approved at about 150).  If that answer is lost sooner (a dropped
+# connection, a wallet that cut the call), the wallet's newest actions are
+# read every FIND_INTERVAL seconds until the quote ends: a payment approved
+# late is presented within about this many seconds of appearing.
+FIND_INTERVAL = 3
+# The one line saying the helper is waiting appears once per request, after
+# the wallet has been silent this many seconds (a wallet that pays without
+# asking its owner answers well inside it).
+APPROVAL_NOTICE_AFTER = 5
+_TOLD: set = set()
+
+
+def _say_waiting(record: dict) -> None:
+    """Once per request: the helper is waiting on the wallet's owner."""
+    if record.get("request_id") in _TOLD:
+        return
+    _TOLD.add(record.get("request_id"))
+    print(f"Waiting for approval in your wallet: if it shows a payment of {record.get('satoshis')} "
+          f"sats, approve or reject it there. This helper keeps looking until the quote ends at "
+          f"{_when(record['expires_at'])} and will not pay twice.", file=sys.stderr)
+
+
+def _approval_notice(record: dict):
+    """A timer that says, once, that the helper is waiting on the wallet."""
+    import threading
+    timer = threading.Timer(APPROVAL_NOTICE_AFTER, _say_waiting, args=(record,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _host(record: dict) -> str:
+    from urllib.parse import urlparse
+    return urlparse(record.get("server") or record.get("url") or "").netloc or "the agent"
+
+
+def _undelivered(record: dict, path: Path, why: str) -> PaymentError:
+    """A payment the wallet made that this helper did not deliver: one plain sentence."""
+    host = _host(record)
+    sentence = (f"Your wallet made payment {record.get('txid')} of {record.get('satoshis')} sats "
+                f"to {host}, and it was not delivered because {why}; the money is not lost: "
+                f"{host}'s operator can take it in from this payment's record, and there is "
+                f"nothing to run again.")
+    record["recovery_message"] = sentence
+    unsaved = _save_or_name(record, path)
+    log.error("%s", sentence)
+    return PaymentError(f"{sentence} Record: {path}.{unsaved}")
+
+
+def _present_payment(record: dict, intent_path: Path, payment: Payment,
+                     max_attempts: int) -> requests.Response:
+    """The transaction joins the record, renamed by its txid, and is presented."""
+    headers = record["headers"]
+    body = base64.b64decode(record["body"]) if record["body"] is not None else None
+    original_body = body
+    payment_json = json.dumps(payment, separators=(",", ":"))
+    bodyless = record["method"].upper() in ("GET", "HEAD")
+    if (len(payment_json) > MULTIPART_THRESHOLD and "multipart" in (record.get("transports") or [])
+            and not bodyless):
+        body, headers["content-type"] = build_multipart_body(
+            payment_json, body, headers.get("content-type"))
+    else:
+        headers["x-bsv-payment"] = payment_json
+    record.update({
+        "txid": payment.txid, "payment": payment, "state": "presenting",
+        "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
+        "body_sha256": hashlib.sha256(original_body or b"").hexdigest(),
+    })
+    # How it travels, from the moment the transport is chosen.
+    record.update(_transport_facts(record, payment_json, original_body))
+    path = PENDING_DIR / f"{payment.txid}.json" if valid_txid(payment.txid) else intent_path
+    try:
+        _save_pending(record, path)
+    except OSError as exc:
+        print(f"Could not write the payment record {path} ({exc}). Payment {payment.txid}: "
+              f"derivation prefix {payment['derivationPrefix']}, suffix "
+              f"{payment['derivationSuffix']}, {record['satoshis']} sats to {record['server']}. "
+              "The wallet holds its transaction.", file=sys.stderr)
+        raise PaymentError(f"Payment {payment.txid}: could not save recovery file {path}: {exc}. "
+                           f"The record of what was asked stays at {intent_path}.") from exc
+    if path != intent_path:
+        intent_path.unlink(missing_ok=True)
+    return _send_pending(record, path, max_attempts)
+
+
+def _present_found(record: dict, path: Path, max_attempts: int) -> requests.Response:
+    """Present the payment the wallet made and listed, whose answer never arrived.
+
+    No BRC-100 call gives a listed action's bytes (see lib/beef.py), so they
+    come from a public source and are kept only if they are this payment:
+    the transaction hashes to the txid the wallet named, its output 0 pays the
+    record's payee script the quoted amount, and its ancestry is complete.
+    The same payment, presented once; never a new one.
+    """
+    from lib.beef import BeefError, TX_SOURCE_HOST, atomic_payment, fetch_beef
+    txid = record["txid"]
+    if not _window_open(record):
+        raise _undelivered(record, path, f"the quote ran out at {_when(record['expires_at'])} "
+                           "before the wallet's answer reached this helper")
+    raw = fetch_beef(txid, record["expires_at"], FIND_INTERVAL)
+    if raw is None:
+        raise _undelivered(record, path, f"its transaction could not be had from {TX_SOURCE_HOST} "
+                           f"before the quote ran out at {_when(record['expires_at'])}")
+    try:
+        atomic = atomic_payment(raw, txid, 0, record["locking_script"], record["satoshis"])
+    except BeefError as exc:
+        record["transaction_refused"] = f"{TX_SOURCE_HOST}: {exc}"[:300]
+        raise _undelivered(record, path, f"the transaction {TX_SOURCE_HOST} gave was refused "
+                           f"({exc})") from None
+    if not _window_open(record):
+        raise _undelivered(record, path, f"the quote ran out at {_when(record['expires_at'])} "
+                           "while its transaction was being fetched")
+    payment = Payment({
+        "derivationPrefix": record["derivationPrefix"],
+        "derivationSuffix": record["derivationSuffix"],
+        "transaction": base64.b64encode(atomic).decode("ascii"),
+    })
+    payment.txid = txid
+    record["transaction_source"] = TX_SOURCE_HOST
+    log.info("Payment %s found in the wallet; presenting it (transaction from %s)",
+             txid, TX_SOURCE_HOST)
+    return _present_payment(record, path, payment, max_attempts)
+
+
+def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
+                      finding: str | None = None, wait: bool = True) -> requests.Response:
+    """A record holding no transaction: find the payment in the wallet and present it.
+
+    Looks every FIND_INTERVAL seconds while the quote lives (``wait``),
+    saying once that it is waiting.  A payment found inside the quote is
+    presented, once; nothing here asks the wallet to pay.  ``cause`` is the
+    lost createAction answer when called from ``paid_request``.
+    """
+    if finding is None:
+        finding = _ask_wallet(record)
+    while (wait and record.get("wallet_answer") != "found"
+           and time.time() + FIND_INTERVAL < record["expires_at"]):
+        if record.get("request_id") not in _TOLD:
+            _say_waiting(record)
+            _save_or_name(record, path)
+        time.sleep(FIND_INTERVAL)
+        finding = _ask_wallet(record)
+    if (record.get("wallet_answer") == "found" and valid_txid(record.get("txid"))
+            and record.get("wallet_status") in _SPENT_STATUSES):
+        return _present_found(record, path, max_attempts)
+    if cause is not None:
+        message = (f"Failed to create payment transaction: the wallet's answer was lost ({cause}); "
+                   f"{finding}. No second payment will be made for this request. The record of "
+                   f"what was asked ({_record_amount(record)}) is {path}. Ask the wallet again, "
+                   f"without paying: {_recovery_command(path, 'retry-payment')}")
+    else:
+        message = (f"Request {record['request_id']}: {finding}. This record holds no "
+                   "transaction the wallet has shown, so there is nothing to present; nothing "
+                   "was or will be paid again for this request. If the wallet made the payment, "
+                   "the door's operator can take it in from this record.")
     record["recovery_message"] = message
     unsaved = _save_or_name(record, path)
-    log.error(message + unsaved)
-    return PaymentError(message + unsaved)
+    log.error("%s", message + unsaved)
+    raise PaymentError(message + (f" Record: {path}." if cause is None else "") + unsaved)
 
 
-def _recheck_intent(record: dict, path: Path) -> PaymentError:
-    """retry-payment on a record whose wallet answer was lost: ask again, never pay."""
-    finding = _ask_wallet(record)
-    record["recovery_message"] = (
-        f"{finding}. This record never carried a transaction, so it cannot be presented; "
-        "nothing was or will be paid again for this request. If the wallet made the payment, "
-        "the door's operator can take it with the txid, derivation prefix and suffix in this file.")
-    unsaved = _save_or_name(record, path)
-    return PaymentError(f"Request {record['request_id']}: {record['recovery_message']} "
-                        f"Record: {path}.{unsaved}")
+def _after_wallet_error(record: dict, path: Path, exc: Exception,
+                        max_attempts: int) -> requests.Response:
+    """createAction raised. Never call it again for this request: find, present or stop."""
+    cause = exc.__cause__ if exc.__cause__ is not None else exc
+    answered = bool(getattr(cause, "answered", False))
+    finding = None
+    if answered:
+        finding = _ask_wallet(record, answered)
+        if record.get("wallet_answer") == "none":
+            # The wallet refused and confirms it made nothing: nothing to recover.
+            record["wallet_error"] = str(cause)[:300]
+            _close_record(record, path, "wallet-refused")
+            raise PaymentError(f"Failed to create payment transaction: {cause}. "
+                               "The wallet refused and made no payment.")
+    record.update(state="wallet-answer-lost", wallet_error=str(cause)[:300],
+                  terminal_at=time.time())
+    _save_or_name(record, path)
+    # A wallet that answered with a refusal is not waited on; a lost answer is.
+    return _find_and_present(record, path, max_attempts, cause, finding, wait=not answered)
 
 
 def retry_payment(path: str | Path, sign_whole: bool | None = None,
@@ -1450,7 +1606,8 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
     if record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
     if "payment" not in record:
-        raise _recheck_intent(record, path)
+        # The wallet's answer was lost: find the payment and, inside the quote, present it.
+        return _find_and_present(record, path, MAX_PAYMENT_ATTEMPTS)
     if "response" in record:
         raise PaymentError(
             f"Payment {record['txid']}: response already saved at {path}; "
@@ -1586,6 +1743,7 @@ def paid_request(
         "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
         "body_sha256": hashlib.sha256(body or b"").hexdigest(),
         "sign_whole_multipart_content_type": sign_whole, "multipart_signing": signing,
+        "transports": payment_req.transports,
     }
     intent_path = PENDING_DIR / f"{request_id}.json"
     try:
@@ -1594,42 +1752,22 @@ def paid_request(
         raise PaymentError(f"Could not write the payment record {intent_path} before paying; "
                            f"no payment created: {exc}") from exc
 
-    # 2. The one wallet call that pays.  Never repeated for this request.
+    # 2. The one wallet call that pays.  Never repeated for this request.  It
+    # waits as long as the quote lives: the wallet may be showing its owner a sheet.
+    notice = _approval_notice(record)
     try:
         payment = create_payment(payment_req.derivation_prefix, session.server_identity_key,
                                  payment_req.satoshis, server_base, derivation_suffix=suffix,
-                                 locking_script=locking_script)
+                                 locking_script=locking_script,
+                                 wallet_timeout=max(1.0, expires_at - time.time()))
     except PaymentError as exc:
-        raise _wallet_failed(record, intent_path, exc) from exc
+        notice.cancel()
+        return _after_wallet_error(record, intent_path, exc, max_payment_attempts)
+    finally:
+        notice.cancel()
 
     # 3. The transaction joins the record, renamed by txid (a 64-hex txid only).
-    payment_json = json.dumps(payment, separators=(",", ":"))
-    original_body = body
-    if len(payment_json) > MULTIPART_THRESHOLD and payment_req.supports_multipart() and not bodyless:
-        body, headers["content-type"] = build_multipart_body(
-            payment_json, body, headers.get("content-type"))
-    else:
-        headers["x-bsv-payment"] = payment_json
-    record.update({
-        "txid": payment.txid, "payment": payment, "state": "presenting",
-        "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
-        "body_sha256": hashlib.sha256(original_body or b"").hexdigest(),
-    })
-    # How it travels, from the moment the transport is chosen.
-    record.update(_transport_facts(record, payment_json, original_body))
-    path = PENDING_DIR / f"{payment.txid}.json" if valid_txid(payment.txid) else intent_path
-    try:
-        _save_pending(record, path)
-    except OSError as exc:
-        print(f"Could not write the payment record {path} ({exc}). Payment {payment.txid}: "
-              f"derivation prefix {payment['derivationPrefix']}, suffix "
-              f"{payment['derivationSuffix']}, {payment_req.satoshis} sats to {server_base}. "
-              "The wallet holds its transaction.", file=sys.stderr)
-        raise PaymentError(f"Payment {payment.txid}: could not save recovery file {path}: {exc}. "
-                           f"The record of what was asked stays at {intent_path}.") from exc
-    if path != intent_path:
-        intent_path.unlink(missing_ok=True)
-    return _send_pending(record, path, max_payment_attempts)
+    return _present_payment(record, intent_path, payment, max_payment_attempts)
 
 
 # ---------------------------------------------------------------------------

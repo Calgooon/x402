@@ -105,6 +105,9 @@ STOPS = {  # outcome -> the state its record is kept in
     "unsigned 302 redirect": "presenting",
     "signed 400 at 400 s": "terminal-unresolved",
     "signed 409 at 400 s": "replayed-unconfirmed",
+    # 1.1.8: `retryable` is read on a 503 only; on a 400 or a 500 the answer stops.
+    "signed 400 retryable": "terminal-unresolved",
+    "signed 500 retryable": "terminal-unresolved",
 }
 DELIVERED_FIRST = {"signed 200 at 600 s"}
 
@@ -211,14 +214,18 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
     # What was asked was written before the wallet was called, and survives.
     for key in ("derivationPrefix", "derivationSuffix", "satoshis", "server", "request_id", "locking_script"):
         assert record[key]
-    assert str(path) in str(error) and "No second payment" in str(error)
+    assert str(path) in str(error)
+    assert ("nothing to run again" if listed else "No second payment") in str(error)
     if listed:
         assert record["txid"] == "ab" * 32 and record["wallet_status"] == "completed"
         assert ("ab" * 32) in str(error)
     elif listed is None:
         assert "UNKNOWN" in str(error)
-    # The hand command only asks the wallet again; it never pays.
-    with pytest.raises(payment.PaymentError, match="cannot be presented"):
+    # The hand command only asks the wallet again; it never pays.  A payment the
+    # wallet showed is presented only inside its quote (no source here gave its
+    # transaction, so it was not delivered: one plain sentence).
+    with pytest.raises(payment.PaymentError,
+                       match="not delivered" if listed else "nothing to present"):
         payment.retry_payment(path)
     assert len(actions) == 1 and len(calls) == 1
 

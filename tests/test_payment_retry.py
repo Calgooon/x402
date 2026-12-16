@@ -362,7 +362,8 @@ def test_wallet_action_failure_does_not_send_payment(server, monkeypatch):
     monkeypatch.setattr(payment, "create_action", fail)
     with pytest.raises(payment.PaymentError, match="Failed to create payment transaction"):
         payment.paid_request("POST", URL)
-    assert len(calls) == 1 and actions == [] and sleeps == []
+    # 1.1.8: a lost answer is looked for in the wallet's list while the quote lives.
+    assert len(calls) == 1 and actions == [] and set(sleeps) == {payment.FIND_INTERVAL}
     # A failure that is not a wallet answer may hide a payment: the record stays.
     [intent] = list(payment.PENDING_DIR.iterdir())
     saved = json.loads(intent.read_text())
