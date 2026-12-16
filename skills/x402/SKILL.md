@@ -38,7 +38,7 @@ The registry is cached locally for 5 minutes at `~/.local/share/brc31-sessions/r
 
 ## Commands
 
-All operations use the helper script bundled with this skill. All commands output JSON to stdout.
+All operations use the helper script bundled with this skill. All commands output JSON to stdout, an error too, as `{"error", "message"}`. What the helper says while it works is on stderr, one message a line; when a command stops with an error, its sentence, what to do next included, is the JSON `message` on stdout and may not also be on stderr. Read both.
 
 | Command | Purpose |
 |---------|---------|
