@@ -121,8 +121,9 @@ def test_clear_all_dry_then_delete(monkeypatch, tmp_path, capsys):
     assert [p.name for p in tmp_path.iterdir()] == ["registry.json"]
 
 
-def test_unverified_challenge_never_pays(monkeypatch):
+def test_unverified_challenge_never_pays(monkeypatch, net, tmp_path):
     from lib import payment
+    monkeypatch.setattr(payment, "PENDING_DIR", tmp_path / "pending")   # the fake wallet, no home
     r = response(402)
     r.signature_verdict = "BAD SIGNATURE"
     monkeypatch.setattr(payment, "authenticated_request", lambda **kw: r)
