@@ -33,6 +33,12 @@ class FakeResponse:
         self.text = json.dumps(body) if body is not None else ""
         self.headers = headers or {}
 
+    def iter_content(self, chunk_size=1):
+        yield self.text.encode("utf-8")
+
+    def close(self):
+        pass
+
     def json(self):
         if self._body is None:
             raise ValueError("no body")

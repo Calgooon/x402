@@ -93,6 +93,7 @@ def do_upload(
     retention_minutes: int = DEFAULT_RETENTION_MINUTES,
     public_base: str | None = None,
     verify: bool = True,
+    pay_again: bool = False,
 ) -> dict:
     """Upload ``file_path`` to a UHRP storage ``server`` and return its URL.
 
@@ -114,7 +115,7 @@ def do_upload(
         separators=(",", ":"),
     )
     try:
-        resp = paid_request("POST", f"{base}/upload", body=body)
+        resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again)
     except PaymentError as exc:
         raise UploadError(f"/upload payment stopped: {exc}") from exc
 

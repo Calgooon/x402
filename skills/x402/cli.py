@@ -360,11 +360,11 @@ def print_payment_outcome(resp) -> int:
     return 0
 
 
-def print_open_records() -> None:
-    """Records a crash or a lost answer left open, each with its retry-payment command."""
+def print_open_records(method=None, url=None, body=None) -> None:
+    """Other requests' records a crash or a lost answer left open, each with its command."""
     from lib.payment import open_records_notice
     try:
-        notice = open_records_notice()
+        notice = open_records_notice(method, url, body)
     except Exception:
         return
     if notice:
@@ -399,12 +399,13 @@ def cmd_pay(args):
         f"{C.BOLD}{method}{C.RESET} {C.CYAN}{url}{C.RESET}"
     )
 
-    print_open_records()
+    print_open_records(method, url, body)
     try:
         resp = paid_request(
             method=method,
             url=url,
             body=body,
+            pay_again=args.pay_again,
         )
     except PaymentError as e:
         print_err(f"Payment error: {e}")
@@ -453,6 +454,7 @@ def cmd_upload(args):
             args.server,
             retention_minutes=args.retention,
             public_base=args.public_base,
+            pay_again=args.pay_again,
         )
     except UploadError as e:
         print_err(str(e))
@@ -586,6 +588,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Request body (JSON string). Optional.",
     )
+    p_pay.add_argument(
+        "--pay-again", action="store_true",
+        help="Buy this request again although an earlier payment for it was not delivered "
+             "and cannot be by this command (that payment is not coming back by it).")
 
     p_retry = subparsers.add_parser("retry-payment", help="Replay a saved payment.")
     p_retry.add_argument("file", help="Saved payment JSON file.")
@@ -620,6 +626,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Public URL base for the served file (needed for R2-backed "
              "servers whose S3 endpoint differs from their public domain).",
     )
+    p_up.add_argument(
+        "--pay-again", action="store_true",
+        help="Pay for this upload again although an earlier payment for it was not delivered.")
 
     return parser
 

@@ -798,6 +798,12 @@ def prune_closed(now: float | None = None) -> int:
 
 
 OPEN_STATES = ("creating", "wallet-answer-lost", "presenting")
+# A record holding no transaction whose quote has ended and whose wallet lists
+# nothing paying its script is closed in this state: nothing was paid.
+NO_PAYMENT_STATE = "no-payment-found"
+# States a record holding a transaction ends in when the door did not serve it.
+STOPPED_STATES = ("terminal-unresolved", "replayed-unconfirmed", "expired-unclaimed",
+                  "expired-after-send", "window-closed")
 # States that hold no transaction: retry-payment asks the wallet again, at any age,
 # until the wallet shows the payment; then only while its quote is open.
 NO_TRANSACTION_STATES = ("creating", "wallet-answer-lost")
@@ -849,10 +855,32 @@ def _record_amount(record: dict) -> str:
     return " ".join(parts)
 
 
-def open_records_notice() -> str:
-    """One line per actionable record, with its retry-payment command. Empty if none."""
+def _normal_body(body) -> bytes | None:
+    """The body bytes as ``paid_request`` sends them (JSON compacted once)."""
+    if isinstance(body, str):
+        try:
+            body = json.dumps(json.loads(body), separators=(",", ":"))
+        except ValueError:
+            pass
+        body = body.encode("utf-8")
+    return body
+
+
+def open_records_notice(method: str | None = None, url: str | None = None, body=None) -> str:
+    """One line per actionable record, with its retry-payment command. Empty if none.
+
+    Given the request about to be paid, its own records are left out: ``pay``
+    resumes those itself."""
     lines = []
+    key = None
+    if method and url:
+        key = request_key(method, url, hashlib.sha256(_normal_body(body) or b"").hexdigest())
     for entry, record in open_records():
+        try:
+            if key is not None and _record_key(record) == key:
+                continue
+        except (ValueError, TypeError, KeyError):
+            pass
         lines.append(
             f"An earlier payment record is still open: {entry} (state "
             f"{record.get('state', 'presenting')}, {_record_amount(record)}). Do not pay for "
@@ -1261,7 +1289,10 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             free_retry = True
             retry_after = max(1, _retry_after(response))
             continue
-        # ``retryable`` is the doors' word on a 503 only; on any other status it is not read.
+        # ``retryable`` is read on a 503 only.  Some doors also set it on a signed
+        # 500 that carries an owed claim, where it means the owed refund can be
+        # asked for again at its owed route; presenting the payment again cannot
+        # help there, so on any status but 503 it is not read.
         retry_same = isinstance(parsed, dict) and (
             status in RETRY_SAME_STATUSES
             or (status == 503 and (parsed.get("retryable") is True or code in RETRY_SAME_CODES)))
@@ -1341,10 +1372,21 @@ def _send_pending(record: dict, path: Path, max_retries: int,
 # The record written BEFORE the wallet is asked to pay
 # ---------------------------------------------------------------------------
 
-_SPENT_STATUSES = {"completed", "unproven", "sending", "unprocessed"}
+# A listed action in one of these the wallet has sent: its coins are spent.
+_SPENT_STATUSES = {"completed", "unproven", "sending"}
+# One in these the wallet holds and has NOT sent (BRC-100 action statuses):
+# nothing is paid yet, and the coins it would spend are held by the wallet.
+_UNSENT_STATUSES = {"unprocessed", "unsigned", "nosend"}
 
 
-def _ask_wallet(record: dict, answered: bool = False) -> str:
+def _unsent_line(record: dict) -> str:
+    return (f"your wallet holds payment {record.get('txid')} for this request but has not sent "
+            f"it (status {record.get('wallet_status')}): nothing is paid yet, and the coins it "
+            "would spend stay yours but are held by the wallet until it sends or aborts it; "
+            "the helper never presents a payment the wallet has not sent")
+
+
+def _ask_wallet(record: dict, answered: bool = False, window: int = WALLET_LOOKBACK) -> str:
     """Ask the wallet (listActions, matched by the payee script) what it did. Read-only.
 
     Updates ``record`` and returns one line saying what is known.  A record
@@ -1352,7 +1394,7 @@ def _ask_wallet(record: dict, answered: bool = False) -> str:
     """
     try:
         actions, total, depth = scan_actions_paying(
-            record["locking_script"], WALLET_LOOKBACK, record.get("wallet_total"))
+            record["locking_script"], window, record.get("wallet_total"))
     except Exception as exc:
         record.update(wallet_asked_at=time.time())
         if record.get("wallet_answer") == "found":
@@ -1381,6 +1423,8 @@ def _ask_wallet(record: dict, answered: bool = False) -> str:
     status = action.get("status", "unknown")
     record.update(wallet_answer="found", txid=txid, wallet_status=status,
                   wallet_actions=len(actions))
+    if status in _UNSENT_STATUSES:
+        return _unsent_line(record)
     spent = ("its inputs are spent and the payment output pays the door's derived key"
              if status in _SPENT_STATUSES else "it was not broadcast")
     return (f"the wallet made payment {txid} (status {status}; {spent}), but its answer was lost "
@@ -1403,14 +1447,28 @@ APPROVAL_NOTICE_AFTER = 5
 _TOLD: set = set()
 
 
-def _say_waiting(record: dict) -> None:
-    """Once per request: the helper is waiting on the wallet's owner."""
-    if record.get("request_id") in _TOLD:
+def _say(record: dict, kind: str, line: str) -> None:
+    """Each kind of line once per request, on stderr at once (a kill never reaches a later one)."""
+    if (record.get("request_id"), kind) in _TOLD:
         return
-    _TOLD.add(record.get("request_id"))
-    print(f"Waiting for approval in your wallet: if it shows a payment of {record.get('satoshis')} "
-          f"sats, approve or reject it there. This helper keeps looking until the quote ends at "
-          f"{_when(record['expires_at'])} and will not pay twice.", file=sys.stderr)
+    _TOLD.add((record.get("request_id"), kind))
+    print(line, file=sys.stderr, flush=True)
+
+
+def _say_waiting(record: dict) -> None:
+    """What the helper is waiting on, in words true of what it knows."""
+    until = (f"this helper keeps looking until the quote ends at {_when(record['expires_at'])} "
+             "and will not pay twice")
+    if record.get("wallet_answer") == "unavailable":
+        from lib.metanet import wallet_url
+        _say(record, "unreachable", f"Your wallet at {wallet_url()} is unreachable (it dropped "
+             f"or refused the connection); {until}.")
+    elif record.get("wallet_answer") == "found" and record.get("wallet_status") in _UNSENT_STATUSES:
+        _say(record, "unsent", f"Your wallet holds payment {record.get('txid')} but has not sent "
+             f"it (status {record.get('wallet_status')}); {until}.")
+    else:
+        _say(record, "waiting", f"Waiting for your wallet (approve the payment if it asks): "
+             f"{record.get('satoshis')} sats to {_host(record)}; {until}.")
 
 
 def _approval_notice(record: dict):
@@ -1435,6 +1493,10 @@ def _undelivered(record: dict, path: Path, why: str) -> PaymentError:
                 f"{host}'s operator can take it in from this payment's record, and there is "
                 f"nothing to run again.")
     record["recovery_message"] = sentence
+    # First in the file, so a reader cannot miss it; no state changes meaning.
+    rest = {key: value for key, value in record.items() if key != "UNDELIVERED"}
+    record.clear()
+    record.update(UNDELIVERED=sentence, **rest)
     unsaved = _save_or_name(record, path)
     log.error("%s", sentence)
     return PaymentError(f"{sentence} Record: {path}.{unsaved}")
@@ -1490,7 +1552,12 @@ def _present_found(record: dict, path: Path, max_attempts: int) -> requests.Resp
     if not _window_open(record):
         raise _undelivered(record, path, f"the quote ran out at {_when(record['expires_at'])} "
                            "before the wallet's answer reached this helper")
-    raw = fetch_beef(txid, record["expires_at"], FIND_INTERVAL)
+    try:
+        raw = fetch_beef(txid, record["expires_at"], FIND_INTERVAL)
+    except BeefError as exc:
+        record["transaction_refused"] = f"{TX_SOURCE_HOST}: {exc}"[:300]
+        raise _undelivered(record, path, f"the answer {TX_SOURCE_HOST} gave was refused "
+                           f"({exc})") from None
     if raw is None:
         raise _undelivered(record, path, f"its transaction could not be had from {TX_SOURCE_HOST} "
                            f"before the quote ran out at {_when(record['expires_at'])}")
@@ -1526,16 +1593,47 @@ def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
     """
     if finding is None:
         finding = _ask_wallet(record)
-    while (wait and record.get("wallet_answer") != "found"
-           and time.time() + FIND_INTERVAL < record["expires_at"]):
-        if record.get("request_id") not in _TOLD:
-            _say_waiting(record)
-            _save_or_name(record, path)
+    _save_or_name(record, path)
+
+    def sent() -> bool:
+        return (record.get("wallet_answer") == "found"
+                and record.get("wallet_status") not in _UNSENT_STATUSES)
+
+    while wait and not sent() and time.time() + FIND_INTERVAL < record["expires_at"]:
+        _say_waiting(record)
         time.sleep(FIND_INTERVAL)
+        before = (record.get("wallet_answer"), record.get("wallet_status"))
         finding = _ask_wallet(record)
+        if (record.get("wallet_answer"), record.get("wallet_status")) != before:
+            _save_or_name(record, path)
+    if (cause is None and not _window_open(record)
+            and record.get("wallet_answer") in ("none", "not-found-yet")):
+        # The quote is over and nothing was seen: read as deep as the wallet
+        # allows before the record is closed (closing it lets a new payment go).
+        from lib.metanet import SCAN_CAP
+        finding = _ask_wallet(record, answered=True, window=SCAN_CAP)
+        if record.get("wallet_answer") == "none":
+            _close_record(record, path, NO_PAYMENT_STATE)
+            raise PaymentError(f"Request {record['request_id']}: the wallet lists no payment "
+                               f"for it and its quote ended at {_when(record['expires_at'])}, "
+                               f"so the record is closed ({NO_PAYMENT_STATE}). Nothing was paid "
+                               "for it.")
+        _save_or_name(record, path)
     if (record.get("wallet_answer") == "found" and valid_txid(record.get("txid"))
             and record.get("wallet_status") in _SPENT_STATUSES):
+        # The txid is on disk before anything is fetched.
+        _save_or_name(record, path)
+        _say(record, "found", f"The wallet's answer was lost; found payment {record['txid']}; "
+             "presenting it.")
         return _present_found(record, path, max_attempts)
+    if (record.get("wallet_answer") == "found"
+            and record.get("wallet_status") in _UNSENT_STATUSES):
+        message = (f"Request {record['request_id']}: {_unsent_line(record)}. Nothing was "
+                   "presented, and the wallet will not be asked to pay again for this request.")
+        record["recovery_message"] = message
+        unsaved = _save_or_name(record, path)
+        log.error("%s", message + unsaved)
+        raise PaymentError(f"{message} Record: {path}.{unsaved}")
     if cause is not None:
         message = (f"Failed to create payment transaction: the wallet's answer was lost ({cause}); "
                    f"{finding}. No second payment will be made for this request. The record of "
@@ -1573,6 +1671,191 @@ def _after_wallet_error(record: dict, path: Path, exc: Exception,
     return _find_and_present(record, path, max_attempts, cause, finding, wait=not answered)
 
 
+class _RecordLock:
+    """One lock per request (its request id), so no two runs present one payment.
+
+    ``flock`` on ``~/.x402/locks/<request id>``: released by the system when
+    the process ends, however it ends.  Never waits: a held lock is a ``False``.
+    """
+
+    def __init__(self, name: str):
+        self.path = PENDING_DIR.parent / "locks" / f"{re.sub(r'[^0-9A-Za-z_-]', '_', str(name))}"
+        self.fd = None
+
+    def __enter__(self) -> bool:
+        try:
+            import fcntl
+        except ImportError:                     # no flock on this system: no lock
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        while True:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                return False
+            try:
+                same = os.fstat(fd).st_ino == os.stat(self.path).st_ino
+            except OSError:
+                same = False
+            if same:
+                self.fd = fd
+                return True
+            os.close(fd)                        # unlinked by its last holder: take the new one
+
+    def __exit__(self, *exc) -> None:
+        if self.fd is not None:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+
+
+def request_key(method: str, url: str, body_sha256: str) -> tuple:
+    """What makes two paid requests the same request: the door (scheme, host,
+    port), the method, the path and query, and the sha256 of the body bytes
+    (after the one JSON normalization; no body and an empty body are alike)."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    port = port or {"https": 443, "http": 80}.get(scheme)
+    return (scheme, (parts.hostname or "").lower(), port, method.upper(),
+            parts.path or "/", parts.query, body_sha256)
+
+
+def _record_key(record: dict) -> tuple | None:
+    if not isinstance(record.get("url"), str) or not isinstance(record.get("method"), str):
+        return None
+    digest = record.get("body_sha256")
+    if not isinstance(digest, str):
+        if record.get("body") is None:
+            digest = hashlib.sha256(b"").hexdigest()
+        elif "payment" not in record:
+            digest = hashlib.sha256(base64.b64decode(record["body"])).hexdigest()
+        else:
+            facts_body = _caller_body_from_envelope(
+                base64.b64decode(record["body"]), (record.get("headers") or {}).get("content-type", "")
+            ) if "x-bsv-payment" not in (record.get("headers") or {}) else base64.b64decode(record["body"])
+            digest = hashlib.sha256(facts_body or b"").hexdigest()
+    return request_key(record["method"], record["url"], digest)
+
+
+def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
+    """Open records in pending/ of this request, paid from this wallet identity, newest first."""
+    found = []
+    if not PENDING_DIR.is_dir():
+        return found
+    for entry in PENDING_DIR.glob("*.json"):
+        try:
+            record = json.loads(entry.read_text())
+        except (OSError, ValueError):
+            continue
+        if (not isinstance(record, dict) or record.get("closed_at") is not None
+                or record.get("bought_again_at") is not None
+                or record.get("identity_key") != identity):
+            continue
+        try:
+            same = _record_key(record) == key
+        except (ValueError, TypeError, KeyError):
+            same = False
+        if same:
+            found.append((entry, record))
+    found.sort(key=lambda item: item[1].get("created_at") or 0, reverse=True)
+    return found
+
+
+def _earlier_outcome(record: dict) -> str:
+    """What ``pay`` does with an earlier record of the same request (README's table).
+
+    ``ignore``: it was served; ``resume``: present or find its payment, never a
+    new one; ``stop``: a payment exists (or is unknown) and can no longer be
+    delivered; ``ask``: no payment and a dead quote, so the wallet decides.
+    """
+    if "response" in record or record.get("state") in ("delivered", "refunded", "wallet-refused",
+                                                         NO_PAYMENT_STATE):
+        return "ignore"
+    quote_open = isinstance(record.get("expires_at"), (int, float)) and _window_open(record)
+    if "payment" in record:
+        if record.get("state") in STOPPED_STATES or not quote_open:
+            return "stop"
+        return "resume"
+    return "resume" if quote_open else "ask"
+
+
+def _stop_sentence(record: dict) -> str:
+    if record.get("recovery_message"):
+        return record["recovery_message"]
+    if "payment" in record:
+        return (f"Your wallet made payment {record.get('txid')} of {record.get('satoshis')} sats "
+                f"to {_host(record)}, and it was not delivered; the money is not lost: "
+                f"{_host(record)}'s operator can take it in from this payment's record.")
+    return (f"Whether your wallet made the payment for this request is unknown: the wallet "
+            "could not be asked.")
+
+
+def _guard(method: str, url: str, body: bytes | None, pay_again: bool,
+           max_attempts: int) -> requests.Response | None:
+    """Before a 402 is asked for: an earlier record of the same request is
+    resumed (never a new createAction), or stops this call, or lets it go on.
+    Returns the resumed response, or None to go on."""
+    from lib.metanet import get_identity_key
+    if not PENDING_DIR.is_dir():
+        return None
+    key = request_key(method, url, hashlib.sha256(body or b"").hexdigest())
+    earlier = _same_request(key, get_identity_key())
+    if not earlier:
+        return None
+    blocking = []
+    for path, record in earlier:
+        outcome = _earlier_outcome(record)
+        if outcome == "resume":
+            print(f"Resuming payment {path}: this request already has an open payment record, "
+                  "so no new payment is made.", file=sys.stderr, flush=True)
+            return retry_payment(path)
+        if outcome == "ask":
+            with _RecordLock(record.get("request_id") or path.stem) as held:
+                if not held:
+                    raise PaymentError(f"Another run of this helper is working on this request "
+                                       f"now (record {path}); this one made no payment. Let that "
+                                       "run finish.")
+                if not path.is_file():
+                    continue
+                record = json.loads(path.read_text())
+                # Closing it lets a new payment go: read as deep as the wallet allows.
+                from lib.metanet import SCAN_CAP
+                _ask_wallet(record, answered=True, window=SCAN_CAP)
+                if record.get("wallet_answer") == "none":
+                    _close_record(record, path, NO_PAYMENT_STATE)
+                    continue
+                if (record.get("wallet_answer") == "found"
+                        and record.get("wallet_status") in _UNSENT_STATUSES):
+                    record["recovery_message"] = _unsent_line(record) + "."
+                elif record.get("wallet_answer") == "found" and valid_txid(record.get("txid")) \
+                        and not record.get("UNDELIVERED"):
+                    _undelivered(record, path, f"its quote ended at {_when(record['expires_at'])}")
+                _save_or_name(record, path)
+        blocking.append((path, record))
+    if not blocking:
+        return None
+    if pay_again:
+        for path, record in blocking:
+            record["bought_again_at"] = time.time()
+            _save_or_name(record, path)
+        return None
+    path, record = blocking[0]
+    raise PaymentError(
+        f"{_stop_sentence(record)} This request was not paid again: the earlier payment's "
+        f"record is {path}. To buy it again on purpose, knowing the earlier payment is not "
+        "coming back by this command, add --pay-again.")
+
+
 def retry_payment(path: str | Path, sign_whole: bool | None = None,
                   signing: str | None = None) -> requests.Response:
     """Present a saved payment again, without making a payment.
@@ -1591,20 +1874,54 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
     presented.
     """
     from lib.metanet import get_identity_key
-    from lib.headers import (FORM_WHOLE, SIGNING_AUTO, SIGNING_OFF, SIGNING_ON,
-                             SIGNING_STATES, multipart_signing_state, parse_signing_state)
+    from lib.headers import SIGNING_STATES, parse_signing_state
     if signing is not None:
         state = parse_signing_state(signing, default="")
         if state not in SIGNING_STATES:
             raise PaymentError(f"Unknown multipart signing form {signing!r}: use off, on or auto.")
         signing = state
     path = Path(path).expanduser()
-    record = json.loads(path.read_text())
+    if path.is_file():
+        record = json.loads(path.read_text())
+    else:                                   # renamed by its txid, or closed, since printed
+        path, record = _current_record(path, {"request_id": path.stem})
     if record.get("closed_at") is not None:
         raise PaymentError(f"Record {path} is closed ({record.get('state')}): nothing to present "
                            "and nothing to pay.")
     if record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
+    with _RecordLock(record.get("request_id") or path.stem) as held:
+        if not held:
+            raise PaymentError(f"Another run of this helper is working on this payment now "
+                               f"(record {path}); nothing was presented by this one, and nothing "
+                               "was paid. Let that run finish.")
+        # Read again under the lock: the other run may have moved or closed it.
+        path, record = _current_record(path, record)
+        return _retry_locked(path, record, signing, sign_whole)
+
+
+def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
+    """The record as it is on disk now: renamed by its txid, or closed, since it was read."""
+    if path.is_file():
+        return path, json.loads(path.read_text())
+    request_id = record.get("request_id")
+    for folder in (PENDING_DIR, _closed_dir()):
+        for entry in sorted(folder.glob("*.json")) if folder.is_dir() else ():
+            try:
+                found = json.loads(entry.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(found, dict) and request_id and found.get("request_id") == request_id:
+                if folder == PENDING_DIR:
+                    return entry, found
+                raise PaymentError(f"Record {path} has been closed ({found.get('state')}) at "
+                                   f"{entry}: nothing to present and nothing to pay.")
+    raise PaymentError(f"Record {path} is gone: nothing was presented and nothing was paid.")
+
+
+def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Response:
+    from lib.headers import (FORM_WHOLE, SIGNING_AUTO, SIGNING_OFF, SIGNING_ON,
+                             multipart_signing_state)
     if "payment" not in record:
         # The wallet's answer was lost: find the payment and, inside the quote, present it.
         return _find_and_present(record, path, MAX_PAYMENT_ATTEMPTS)
@@ -1663,6 +1980,7 @@ def paid_request(
     headers: dict[str, str] | None = None,
     body: bytes | str | None = None,
     max_payment_attempts: int = MAX_PAYMENT_ATTEMPTS,
+    pay_again: bool = False,
 ) -> requests.Response:
     """Pay a verified quote at most once; re-present that same payment within bounded budgets.
 
@@ -1681,20 +1999,24 @@ def paid_request(
     quote; each waits up to ``X402_PAID_TIMEOUT`` seconds (default 900) for
     its answer, and a send that started inside the window and got no answer is
     presented once more after it.
+
+    Once per request: before a 402 is asked for, an open record of the SAME
+    request (``request_key``) in ``~/.x402/pending/`` is resumed instead
+    (``retry_payment``: never a new createAction), or stops this call when its
+    payment exists and can no longer be delivered, unless ``pay_again`` says
+    the caller buys again on purpose (README, "One request, one payment").
     """
     from urllib.parse import urlparse
     from lib.headers import SIGNING_ON, multipart_signing_state
 
     headers = {k.lower(): v for k, v in (headers or {}).items()}
     # Normalize once, then preserve exactly these bytes for every send and replay.
-    if isinstance(body, str):
-        try:
-            body = json.dumps(json.loads(body), separators=(",", ":"))
-        except ValueError:
-            pass
-        body = body.encode("utf-8")
+    body = _normal_body(body)
     if body is not None:
         headers.setdefault("content-type", "application/json")
+    resumed = _guard(method, url, body, pay_again, max_payment_attempts)
+    if resumed is not None:
+        return resumed
     response = authenticated_request(method=method, url=url, headers=dict(headers), body=body)
     quote_time = time.time()
     if response.status_code != 402 or response.signature_verdict != "signed":
@@ -1728,6 +2050,16 @@ def paid_request(
 
     # 1. Decide everything the payment will be, and write it down, BEFORE the wallet pays.
     request_id = os.urandom(16).hex()
+    with _RecordLock(request_id):
+        return _pay_once(method, url, headers, body, payment_req, session, server_base,
+                         expires_at, request_id, max_payment_attempts)
+
+
+def _pay_once(method, url, headers, body, payment_req, session, server_base, expires_at,
+              request_id, max_payment_attempts) -> requests.Response:
+    """Write the record, call createAction once, present what it made."""
+    from urllib.parse import urlparse
+    from lib.headers import SIGNING_ON, multipart_signing_state
     suffix = new_derivation_suffix()
     locking_script = payment_locking_script(
         payment_req.derivation_prefix, suffix, session.server_identity_key)
@@ -1754,6 +2086,11 @@ def paid_request(
 
     # 2. The one wallet call that pays.  Never repeated for this request.  It
     # waits as long as the quote lives: the wallet may be showing its owner a sheet.
+    # First, on one line, where the record is and how to finish if this run is
+    # stopped (a kill never reaches a later line).
+    print(f"Paying {payment_req.satoshis} sats to {urlparse(server_base).netloc}: the record is "
+          f"{intent_path}; if this command is stopped, finish it with: "
+          f"{_recovery_command(intent_path, 'retry-payment')}", file=sys.stderr, flush=True)
     notice = _approval_notice(record)
     try:
         payment = create_payment(payment_req.derivation_prefix, session.server_identity_key,

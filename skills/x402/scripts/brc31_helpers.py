@@ -10,11 +10,13 @@ Usage:
   brc31_helpers.py session --clear-all --dry-run    List session files without deletion
   brc31_helpers.py session --clear-all              List and clear all stored sessions
   brc31_helpers.py auth <METHOD> <url> [body]      Authenticated request
-  brc31_helpers.py pay <METHOD> <url> [body]       Auth + payment request
+  brc31_helpers.py pay <METHOD> <url> [body] [--pay-again]
+                                                   Auth + payment request; resumes an open
+                                                   record of the same request instead of paying
   brc31_helpers.py retry-payment <saved-file> [--sign-multipart off|on|auto | --sign-multipart-whole]
                                                    Present the identical saved payment again
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
-  brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL]
+  brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL] [--pay-again]
                                                    UHRP file upload (pay /upload + PUT + public URL)
   brc31_helpers.py execute-action <json>           Execute a pending action template (broadcasts tx)
 """
@@ -75,11 +77,20 @@ def discover(manifest_url):
         return {"error": str(e)}
 
 
+def _pay_args():
+    """(method, url, body, pay_again) from pay's arguments."""
+    rest = sys.argv[2:]
+    pay_again = "--pay-again" in rest
+    rest = [a for a in rest if a != "--pay-again"]
+    method = rest[0].upper()
+    url = registry.resolve(rest[1])
+    body = rest[2] if len(rest) > 2 else None
+    return method, url, body, pay_again
+
+
 def _pay_from_args():
-    method = sys.argv[2].upper()
-    url = registry.resolve(sys.argv[3])
-    body = sys.argv[4] if len(sys.argv) > 4 else None
-    return paid_request(method, url, body=body)
+    method, url, body, pay_again = _pay_args()
+    return paid_request(method, url, body=body, pay_again=pay_again)
 
 
 def main():
@@ -162,7 +173,8 @@ def main():
                 resp = retry_payment(args[0], sign_whole=whole)
         else:
             from lib.payment import open_records_notice
-            notice = open_records_notice()
+            method, url, body, _ = _pay_args()
+            notice = open_records_notice(method, url, body)
             if notice:
                 print(notice, file=sys.stderr)
             resp = _pay_from_args()
@@ -213,6 +225,8 @@ def main():
     elif cmd == "upload":
         # upload <file> [server] [retention_min] [--public-base URL]
         rest = sys.argv[2:]
+        pay_again = "--pay-again" in rest
+        rest = [a for a in rest if a != "--pay-again"]
         public_base = None
         if "--public-base" in rest:
             i = rest.index("--public-base")
@@ -225,7 +239,8 @@ def main():
         file_path = rest[0]
         server = rest[1] if len(rest) > 1 else DEFAULT_STORAGE_SERVER
         retention = int(rest[2]) if len(rest) > 2 else DEFAULT_RETENTION_MINUTES
-        result = do_upload(file_path, server, retention_minutes=retention, public_base=public_base)
+        result = do_upload(file_path, server, retention_minutes=retention, public_base=public_base,
+                           pay_again=pay_again)
         print(json.dumps(result, indent=2))
 
     elif cmd == "execute-action":

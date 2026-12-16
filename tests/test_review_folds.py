@@ -280,9 +280,9 @@ def test_s4_closed_record_keeps_identifiers_only(server):
     assert stat.S_IMODE(closed.stat().st_mode) == 0o600
 
 
-# --- S6: a crash during the wallet call leaves a record the next run reports ---
+# --- S6: a crash during the wallet call leaves a record the next pay resumes ---
 
-def test_s6_next_pay_reports_an_open_record(server, monkeypatch, capsys):
+def test_s6_next_pay_resumes_an_open_record(server, monkeypatch, capsys):
     outcomes, _, calls, _, _, _ = server
 
     def interrupted(**kwargs):
@@ -295,12 +295,14 @@ def test_s6_next_pay_reports_an_open_record(server, monkeypatch, capsys):
     path, record = _record()
     assert record["state"] == "creating"
     monkeypatch.setattr(payment, "create_action", real)
-    calls.clear()                                   # the next request is a fresh quote
+    calls.clear()
     outcomes.append(OK)
     monkeypatch.setattr(sys, "argv", ["helper", "pay", "POST", URL])
-    helper().main()
+    with pytest.raises(payment.PaymentError):
+        helper().main()       # the fake wallet cannot list: whether it paid is unknown
     err = capsys.readouterr().err
-    assert "still open" in err and str(path) in err and "retry-payment" in err
+    # 1.1.8: the next pay of the same request resumes that record; no quote, no payment.
+    assert f"Resuming payment {path}" in err and calls == []
 
 
 # --- S5: the 409 after a lost answer says the plain thing (also test_payment_retry) ---
@@ -651,7 +653,7 @@ def test_s10_window_closed_before_any_send_says_never_presented(server, monkeypa
     assert len(actions) == 1 and _paid_sends(calls) == 0
 
 
-def test_s11_cli_pay_reports_an_open_record(server, monkeypatch, capsys):
+def test_s11_cli_pay_resumes_an_open_record(server, monkeypatch, capsys):
     """cli.py pay itself prints the notice before it pays (S6 had brc31_helpers only)."""
     import cli
     outcomes, _, calls, _, _, _ = server
@@ -669,6 +671,8 @@ def test_s11_cli_pay_reports_an_open_record(server, monkeypatch, capsys):
     calls.clear()
     outcomes.append(OK)
     monkeypatch.setattr(cli, "print_response", lambda resp: None)
-    assert cli.cmd_pay(cli.build_parser().parse_args(["pay", "POST", URL])) == 0
+    assert cli.cmd_pay(cli.build_parser().parse_args(["pay", "POST", URL])) == 1
     err = capsys.readouterr().err
-    assert "still open" in err and str(path) in err and "retry-payment" in err
+    # 1.1.8: the same request resumes its record (no quote, no payment); the
+    # list of open records names only other requests.
+    assert f"Resuming payment {path}" in err and calls == [] and "still open" not in err

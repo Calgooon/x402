@@ -97,22 +97,63 @@ def _read_tx(r: _Reader) -> dict:
     return {"txid": txid_of(raw), "raw": raw, "inputs": inputs, "outputs": outputs, "bump": None}
 
 
+def _hash2(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(hashlib.sha256(left + right).digest()).digest()
+
+
 def _read_bump(r: _Reader) -> tuple[bytes, set]:
-    """A BUMP's bytes and the transaction hashes at its lowest level."""
+    """A BUMP's bytes and the transaction hashes at its lowest level.
+
+    Every hash at the lowest level must compute, through the path, to ONE
+    root (as ts-sdk's ``MerklePath`` requires); the door checks that root
+    against the chain.
+    """
     start = r.pos
     r.varint()                                          # block height
     height = r.u8()
     if not 0 < height <= 64:
         raise BeefError("a merkle proof has an impossible tree height")
-    leaves = set()
-    for level in range(height):
+    levels = []                                         # offset -> hash (None: duplicate)
+    for _ in range(height):
+        level = {}
         for _ in range(r.varint()):
-            r.varint()                                  # offset
+            offset = r.varint()
             flags = r.u8()
-            if not flags & 1:
-                digest = r.take(32)[::-1].hex()
-                if level == 0:
-                    leaves.add(digest)
+            level[offset] = None if flags & 1 else r.take(32)
+        levels.append(level)
+
+    def node(at: int, offset: int):
+        """(found, hash) at this level: given, or computed from the level below."""
+        if offset in levels[at]:
+            return True, levels[at][offset]
+        if at == 0:
+            return False, None
+        found, left = node(at - 1, offset * 2)
+        if not found or left is None:
+            return False, None
+        found, right = node(at - 1, offset * 2 + 1)
+        if not found:
+            return False, None
+        return True, _hash2(left, left if right is None else right)
+
+    roots = set()
+    for offset, leaf in levels[0].items():
+        if leaf is None:
+            continue
+        work = leaf
+        for at in range(height):
+            sibling = (offset >> at) ^ 1
+            found, other = node(at, sibling)
+            if not found:
+                if height == 1 and len(levels[0]) == 1:
+                    break                               # a block of one transaction
+                raise BeefError("a merkle proof lacks a hash its path needs")
+            other = work if other is None else other
+            work = _hash2(work, other) if sibling & 1 else _hash2(other, work)
+        roots.add(work)
+    if len(roots) > 1:
+        raise BeefError("a merkle proof's paths do not compute to one root")
+    leaves = {leaf[::-1].hex() for leaf in levels[0].values() if leaf is not None}
     return r.data[start:r.pos], leaves
 
 
@@ -217,25 +258,68 @@ def atomic_payment(data: bytes, txid: str, vout: int, locking_script: str,
     return b"".join(out)
 
 
+# The most the source may send for one transaction's bundle, as hex text.
+# A payment spending fresh change can carry a few unconfirmed ancestors; this
+# is far above any payment this helper makes, and keeps a source from filling
+# memory.
+MAX_BEEF_TEXT = 8 * 1024 * 1024
+
+
+def _ask_source(url: str, timeout: float, out: dict) -> None:
+    """One GET: no redirect followed, the body read up to MAX_BEEF_TEXT."""
+    try:
+        answer = requests.get(url, timeout=timeout, allow_redirects=False, stream=True)
+        try:
+            if answer.status_code != 200:
+                out["status"] = answer.status_code
+                return
+            text = bytearray()
+            for chunk in answer.iter_content(65536):
+                text += chunk
+                if len(text) > MAX_BEEF_TEXT:
+                    out["too_big"] = True
+                    return
+            out["text"] = bytes(text)
+        finally:
+            close = getattr(answer, "close", None)
+            if close:
+                close()
+    except requests.RequestException:
+        out["status"] = None
+
+
 def fetch_beef(txid: str, deadline: float, interval: float = 3.0) -> bytes | None:
     """The transaction's BEEF from the public source, asked every ``interval``
     seconds until ``deadline`` (a transaction just broadcast may not be
     indexed yet; the source may answer 429). None if it never answered.
+
+    ``deadline`` bounds the whole call, not each read: a source that trickles
+    bytes is left behind when it passes.  A redirect is never followed (it
+    ends the asking); an answer over MAX_BEEF_TEXT raises BeefError.
     """
+    import threading
     url = TX_SOURCE.format(txid=txid)
     while True:
         left = deadline - time.time()
         if left <= 0:
             return None
-        try:
-            answer = requests.get(url, timeout=max(1.0, min(10.0, left)))
-            if answer.status_code == 200:
-                try:
-                    return bytes.fromhex(answer.text.strip())
-                except ValueError:
-                    return b""                          # refused by the check, and said
-        except requests.RequestException:
-            pass
+        out: dict = {}
+        worker = threading.Thread(target=_ask_source, args=(url, max(0.5, min(10.0, left)), out),
+                                  daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.time()))
+        if worker.is_alive():
+            return None                                 # the quote ended mid-answer
+        if out.get("too_big"):
+            raise BeefError(f"the source's answer is larger than {MAX_BEEF_TEXT} bytes")
+        if "text" in out:
+            try:
+                return bytes.fromhex(out["text"].decode("ascii", "replace").strip())
+            except ValueError:
+                return b""                              # refused by the check, and said
+        status = out.get("status")
+        if isinstance(status, int) and 300 <= status < 400:
+            return None                                 # never followed
         if time.time() + interval >= deadline:
             return None
         time.sleep(interval)

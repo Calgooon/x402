@@ -169,7 +169,7 @@ def test_lost_answer_found_30_seconds_later_is_presented_once(server, net, monke
     assert record["derivationSuffix"] == sent["derivationSuffix"]
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     # Said once, however many looks it took.
-    assert capsys.readouterr().err.count("Waiting for approval in your wallet") == 1
+    assert capsys.readouterr().err.count("Waiting for your wallet (approve the payment if it asks)") == 1
 
 
 def test_retry_payment_presents_a_payment_found_while_its_quote_is_open(server, net, monkeypatch):
@@ -301,8 +301,10 @@ def test_a_payment_the_wallet_did_not_broadcast_is_not_fetched(server, net, monk
     _, actions, calls, _, _, _ = server
     made = {"txid": "ab" * 32}
     _wallet(monkeypatch, server, _lost, _found_after(0, made, status="nosend"))
-    with pytest.raises(payment.PaymentError, match="it was not broadcast"):
+    with pytest.raises(payment.PaymentError, match="holds payment " + "ab" * 32 + " for this "
+                       "request but has not sent it") as exc:
         payment.paid_request("POST", URL)
+    assert "made payment" not in str(exc.value) and "nothing is paid yet" in str(exc.value)
     assert net.gets == [] and len(calls) == 1 and len(actions) == 1
 
 
@@ -324,7 +326,7 @@ def test_a_slow_wallet_is_waited_on_and_said_once(server, net, monkeypatch, caps
     _wallet(monkeypatch, server, create, _found_after(0, {}))
     outcomes.append(OK)
     assert payment.paid_request("POST", URL).status_code == 200
-    assert capsys.readouterr().err.count("Waiting for approval in your wallet") == 1
+    assert capsys.readouterr().err.count("Waiting for your wallet (approve the payment if it asks)") == 1
     assert len(actions) == 1 and len(calls) == 2 and net.gets == []
 
 
