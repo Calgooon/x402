@@ -43,7 +43,7 @@ def _tx(inputs, outputs) -> bytes:
 
 def _bump(txid: str) -> bytes:
     """A one-level proof holding ``txid`` at offset 0 (the door checks the root)."""
-    return (b"\xfe" + (979822).to_bytes(4, "little") + b"\x01" + b"\x02"
+    return (b"\xfe" + (900000).to_bytes(4, "little") + b"\x01" + b"\x02"
             + b"\x00\x02" + bytes.fromhex(txid)[::-1] + b"\x01\x00" + os.urandom(32))
 
 
