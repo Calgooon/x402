@@ -1,0 +1,430 @@
+[
+ [
+  "table",
+  "Presents the SAME payment again after 2, 5 and 10 s while the quote window is open; a send that started inside the window and got no answer is presented once more even if the window has since closed"
+ ],
+ [
+  "table",
+  "Stops. A paid send never follows a redirect; names the target"
+ ],
+ [
+  "table",
+  "kept; `retry-payment` presents the same payment while the window is open"
+ ],
+ [
+  "table",
+  "Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open"
+ ],
+ [
+  "table",
+  "One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below; for a multipart payment the stop names the `X402_SIGN_MULTIPART_BOUNDARY` switch and `retry-payment --sign-multipart`, and under `auto` an unsigned 401 first gets the SAME payment once more, signed in the other form"
+ ],
+ [
+  "table",
+  "Stops. Never pays again; names the txid and the record"
+ ],
+ [
+  "table",
+  "4xx `ERR_QUOTE_EXPIRED` to the first send of a payment"
+ ],
+ [
+  "table",
+  "Stops. Quotes the door's answer and its time; says to keep the record for the door's operator and to import a returned refund"
+ ],
+ [
+  "table",
+  "4xx `ERR_QUOTE_EXPIRED` to a payment presented again (after a lost answer, or by `retry-payment`)"
+ ],
+ [
+  "table",
+  "Stops. Quotes the door's answer and its time and says how many times this helper presented the payment; never pays again; names the door's status or owed route if an earlier answer gave one, else the operator"
+ ],
+ [
+  "table",
+  "Stops. Quotes the door's answer and its time, says how many times this helper presented the payment (and that an answer did not arrive, after a lost one); never pays again; says what to do"
+ ],
+ [
+  "table",
+  "kept as `replayed-unconfirmed`; `retry-payment` presents the same payment while the window is open"
+ ],
+ [
+  "table",
+  "Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows; keeps any `prediction_id`, `job_id`, `poll_url` or `owed_url` it names"
+ ],
+ [
+  "table",
+  "A signed body carrying `refund` or `excessRefund`"
+ ],
+ [
+  "table",
+  "Imports the refund into the wallet, then as 200 below"
+ ],
+ [
+  "table",
+  "closed; if the wallet does not accept the refund, kept open with an `import-refund` command and the command exits non-zero"
+ ],
+ [
+  "table",
+  "closed: moved to `~/.x402/closed/` without the request body, headers or payment transaction, kept 30 days"
+ ],
+ [
+  "table",
+  "Stops. Never pays again; returns the answer and names the txid, the door's status, code and description, and the record, whenever the answer arrives"
+ ],
+ [
+  "table",
+  "kept as `terminal-unresolved`; `retry-payment` presents the same payment while the window is open"
+ ],
+ [
+  "table",
+  "Stops. Names the door's last answer, or that none arrived, and how many times this helper presented the payment (none, if no send started); names any status or owed route the door gave; says what to do"
+ ],
+ [
+  "header",
+  "x-bsv-payment-version"
+ ],
+ [
+  "error",
+  "402 response is missing x-bsv-payment-version header. The server may not support BRC-29 payments."
+ ],
+ [
+  "header",
+  "x-bsv-payment-satoshis-required"
+ ],
+ [
+  "error",
+  "402 response is missing x-bsv-payment-satoshis-required header."
+ ],
+ [
+  "header",
+  "x-bsv-payment-derivation-prefix"
+ ],
+ [
+  "error",
+  "402 response is missing x-bsv-payment-derivation-prefix header."
+ ],
+ [
+  "header",
+  "x-bsv-payment-transports"
+ ],
+ [
+  "log",
+  "Derived payment pubkey: %s"
+ ],
+ [
+  "log",
+  "Creating payment: %d sats to %s... (prefix=%s..., suffix=%s)"
+ ],
+ [
+  "label",
+  " sats"
+ ],
+ [
+  "label",
+  "BRC-29 payment: "
+ ],
+ [
+  "label",
+  "BRC-29 payment output"
+ ],
+ [
+  "log",
+  "Payment tx created: txid=%s, size=%d bytes"
+ ],
+ [
+  "header",
+  "\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"\r\nContent-Type: application/json\r\n\r\n"
+ ],
+ [
+  "key",
+  ".payment-"
+ ],
+ [
+  "key",
+  "payment"
+ ],
+ [
+  "header",
+  "x-bsv-payment"
+ ],
+ [
+  "log",
+  "Could not close payment record %s: %s"
+ ],
+ [
+  "key",
+  "wallet-answer-lost"
+ ],
+ [
+  "key",
+  "no-payment-found"
+ ],
+ [
+  "command",
+  "retry-payment"
+ ],
+ [
+  "error",
+  "Use the wallet identity that created this payment to import its refund."
+ ],
+ [
+  "command",
+  "import-refund"
+ ],
+ [
+  "log",
+  "Payment %s: %s. Saved response: %s. Import by hand: %s"
+ ],
+ [
+  "log",
+  "Payment %s: %s; %s"
+ ],
+ [
+  "key",
+  "delivered"
+ ],
+ [
+  "key",
+  "refunded"
+ ],
+ [
+  "log",
+  "Payment %s found in the wallet; its transaction from %s goes to the door now"
+ ],
+ [
+  "key",
+  "no-payment"
+ ],
+ [
+  "key",
+  "sent"
+ ],
+ [
+  "key",
+  "saved-refund"
+ ],
+ [
+  "key",
+  "never-sent"
+ ],
+ [
+  "key",
+  "sent-unsettled"
+ ],
+ [
+  "key",
+  "found-sent"
+ ],
+ [
+  "key",
+  "replayed-lost"
+ ],
+ [
+  "key",
+  "refund-saved"
+ ],
+ [
+  "label",
+  "a payment"
+ ],
+ [
+  "key",
+  "lost"
+ ],
+ [
+  "error",
+  "Use the wallet identity that created this payment to retry it."
+ ],
+ [
+  "key",
+  "paying"
+ ],
+ [
+  "label",
+  "RefundInfo(sats="
+ ],
+ [
+  "key",
+  "refund"
+ ],
+ [
+  "log",
+  "Refund already issued: txid=%s"
+ ],
+ [
+  "log",
+  "Incomplete refund data, missing: %s"
+ ],
+ [
+  "log",
+  "Internalizing refund: %d sats, txid=%s"
+ ],
+ [
+  "label",
+  "wallet payment"
+ ],
+ [
+  "label",
+  " sats (txid: "
+ ],
+ [
+  "label",
+  "Refund: "
+ ],
+ [
+  "log",
+  "Refund result: accepted=%s"
+ ],
+ [
+  "log",
+  "Refund %s could not be imported: %s"
+ ],
+ [
+  "key",
+  "refund-not-imported"
+ ],
+ [
+  "key",
+  "refund-"
+ ],
+ [
+  "log",
+  "Refund %s: %s. Saved: %s. Import by hand: %s"
+ ],
+ [
+  "label",
+  "Payment headers"
+ ],
+ [
+  "help",
+  "Payment module not available. lib/payment.py has not been built yet."
+ ],
+ [
+  "help",
+  "Use 'auth' command for authenticated requests without payment, or wait for payment.py to be completed."
+ ],
+ [
+  "help",
+  "BRC-31 authentication + BRC-29 payment client CLI."
+ ],
+ [
+  "help",
+  "examples:\n  python3 cli.py list\n  python3 cli.py identity\n  python3 cli.py handshake http://localhost:8787\n  python3 cli.py session http://localhost:8787\n  python3 cli.py session --clear http://localhost:8787\n  python3 cli.py session --clear-all\n  python3 cli.py auth GET http://localhost:8787/\n  python3 cli.py auth POST http://localhost:8787/free\n  python3 cli.py auth POST banana/generate          (name-based)\n  python3 cli.py pay POST http://localhost:8787/paid\n  python3 cli.py pay POST banana/generate '{\"prompt\":\"a cat\"}' (name-based)\n"
+ ],
+ [
+  "help",
+  "BRC-31 authenticated request (no payment)."
+ ],
+ [
+  "command",
+  "pay"
+ ],
+ [
+  "help",
+  "BRC-31 auth + BRC-29 payment request (handles 402)."
+ ],
+ [
+  "flag",
+  "--pay-again"
+ ],
+ [
+  "help",
+  "Replay a saved payment."
+ ],
+ [
+  "help",
+  "Saved payment JSON file."
+ ],
+ [
+  "help",
+  "UHRP file upload (pay /upload + PUT bytes + derive public URL)."
+ ],
+ [
+  "key",
+  "refunds"
+ ],
+ [
+  "label",
+  "a payment for this request"
+ ],
+ [
+  "label",
+  "{} sats to {}"
+ ],
+ [
+  "label",
+  "Payment {}: {} Saved payment: {}.{}"
+ ],
+ [
+  "label",
+  "Payment {}: {}. Saved payment: {}. {}"
+ ],
+ [
+  "label",
+  "payment {}"
+ ],
+ [
+  "error",
+  "Unsupported payment version: server={}, client={}"
+ ],
+ [
+  "error",
+  "x-bsv-payment-satoshis-required must be > 0, got {}"
+ ],
+ [
+  "label",
+  "{} sats"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {} Saved payment: {}.{} Command: {}"
+ ],
+ [
+  "label",
+  "Payment {}: a send starts only once the record says so on disk{}. {}.{}"
+ ],
+ [
+  "label",
+  "Payment {}: the door's answer is saved at {}; {}"
+ ],
+ [
+  "label",
+  "Payment {}: the quote window closed at {}, so it is not presented again. {} Saved payment: {}."
+ ],
+ [
+  "error",
+  "Invalid x-bsv-payment-satoshis-required value: {}"
+ ],
+ [
+  "error",
+  "Failed to derive payment public key: {}"
+ ],
+ [
+  "error",
+  "Failed to create payment transaction: {}"
+ ],
+ [
+  "command",
+  "retry-payment --sign-multipart {}|{} on this record (the {} switch: {}, {} or auto)"
+ ],
+ [
+  "label",
+  "payment {}; record closed"
+ ],
+ [
+  "label",
+  "Payment {}: could not save the record {}: {}. The record of what was asked stays at {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. Saved payment: {}."
+ ],
+ [
+  "label",
+  "BRC-31 auth + BRC-29 payment request: {} {}"
+ ],
+ [
+  "label",
+  "Payment error: {}"
+ ]
+]

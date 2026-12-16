@@ -9,17 +9,21 @@ an explicit ``public_base`` override instead.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
+import time
 import urllib.parse
 
 import requests
 
 from lib import registry
+from lib.channels import fmt, own
 from pathlib import Path
 
-from lib.payment import paid_request, PaymentError, _recovery_command
+from lib import payment
+from lib.payment import paid_request, PaymentError
 
 # A year, in minutes (UHRP retention is expressed in minutes; 525600 = 365d).
 DEFAULT_RETENTION_MINUTES = 525_600
@@ -87,12 +91,30 @@ def _derive_public_url(
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
 
+def _after_upload(resp, record_path: Path, host: str) -> str:
+    """A non-200 /upload after a payment was presented: the door's words, then the
+    record's money sentence (payment._money, the same function every stop uses),
+    so the instruction follows the record's state (a refund, a stop, a resume)."""
+    lead = payment.words(payment.DOOR, "upload", (host, resp.status_code, resp.text, time.time()))
+    return _after_payment(lead, record_path)
+
+
+def _after_payment(lead: str, record_path: Path) -> str:
+    """``lead``, then the record's money sentence and the record's path."""
+    try:
+        record = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        return fmt("{}. {}.", lead, payment.words(payment.NEXT, 'read_record', own(record_path)))
+    return fmt("{}. {} Record: {}.", lead, payment._money(record), own(record_path))
+
+
 def do_upload(
     file_path: str,
     server: str = DEFAULT_STORAGE_SERVER,
     retention_minutes: int = DEFAULT_RETENTION_MINUTES,
     public_base: str | None = None,
     verify: bool = True,
+    pay_again: bool = False,
 ) -> dict:
     """Upload ``file_path`` to a UHRP storage ``server`` and return its URL.
 
@@ -101,7 +123,7 @@ def do_upload(
     be derived), the ``objectKey``, sats paid, and a verify result.
     """
     if not os.path.isfile(file_path):
-        raise UploadError(f"file not found: {file_path}")
+        raise UploadError(fmt("file not found: {}", file_path))
 
     data = open(file_path, "rb").read()
     file_size = len(data)
@@ -114,37 +136,36 @@ def do_upload(
         separators=(",", ":"),
     )
     try:
-        resp = paid_request("POST", f"{base}/upload", body=body)
+        # Another file of the same size is another request: the key carries its sha256.
+        resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
+                            request_tag="file-sha256:" + hashlib.sha256(data).hexdigest())
     except PaymentError as exc:
-        raise UploadError(f"/upload payment stopped: {exc}") from exc
+        raise UploadError(fmt("/upload stopped: {}", exc)) from exc
 
     state = getattr(resp, "payment_state", None) or {}
     record = state.get("record")
     if resp.status_code != 200 and record:
-        # A payment was made and presented: never advise another payment.
-        command = _recovery_command(Path(record), "retry-payment")
-        raise UploadError(
-            f"/upload answered HTTP {resp.status_code} after payment {state.get('txid')} was "
-            f"made: {resp.text[:300]}. Do not pay again. The payment is recorded at {record}; "
-            f"present the same payment again with: {command} (it never makes a new payment), "
-            "or give the server's operator the record's txid, derivation prefix and suffix."
-        )
+        # A payment was made and presented: what to do follows the record's state.
+        raise UploadError(_after_upload(resp, Path(record),
+                                        payment.named_host(urllib.parse.urlparse(base).netloc)))
     if resp.status_code == 413:
         raise UploadError(
-            "413 from /upload before any payment: the request exceeds this "
-            "server's request/header size limit."
+            "/upload answered HTTP 413 to the request before the 402: the request exceeds "
+            "this server's request/header size limit."
         )
     if resp.status_code != 200:
-        raise UploadError(f"/upload failed: HTTP {resp.status_code}: {resp.text[:400]}")
+        raise UploadError(fmt("/upload failed: HTTP {}: {}", resp.status_code,
+                              payment._quoted(resp.text)))
 
     try:
         j = resp.json()
     except Exception as exc:
-        raise UploadError(f"/upload returned non-JSON: {resp.text[:200]}") from exc
+        raise UploadError(fmt("/upload returned non-JSON: {}", payment._quoted(resp.text))) from exc
 
     upload_url = j.get("uploadURL")
     if not upload_url:
-        raise UploadError(f"/upload response missing uploadURL: {json.dumps(j)[:300]}")
+        raise UploadError(fmt("/upload response missing uploadURL: {}",
+                              payment._quoted(json.dumps(j))))
     required_headers = j.get("requiredHeaders") or {}
     amount = j.get("amount")
     object_key = _object_key(upload_url)
@@ -156,9 +177,10 @@ def do_upload(
     put_headers["Content-Type"] = content_type
     put = requests.put(upload_url, data=data, headers=put_headers, timeout=180)
     if put.status_code not in (200, 201):
-        raise UploadError(
-            f"PUT to storage failed: HTTP {put.status_code}: {put.text[:400]}"
-        )
+        failed = fmt("PUT to storage failed: HTTP {}: {}", put.status_code, put.text)
+        if record:              # the payment was presented and answered: what to do follows it
+            raise UploadError(_after_payment(failed, Path(record)))
+        raise UploadError(failed)
 
     # ── Step 3: derive (and optionally verify) the public URL ─────────────────
     manifest = _fetch_manifest(server)

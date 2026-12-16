@@ -10,11 +10,13 @@ Usage:
   brc31_helpers.py session --clear-all --dry-run    List session files without deletion
   brc31_helpers.py session --clear-all              List and clear all stored sessions
   brc31_helpers.py auth <METHOD> <url> [body]      Authenticated request
-  brc31_helpers.py pay <METHOD> <url> [body]       Auth + payment request
+  brc31_helpers.py pay <METHOD> <url> [body] [--pay-again]
+                                                   Auth + payment request; resumes an open
+                                                   record of the same request instead of paying
   brc31_helpers.py retry-payment <saved-file> [--sign-multipart off|on|auto | --sign-multipart-whole]
                                                    Present the identical saved payment again
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
-  brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL]
+  brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL] [--pay-again]
                                                    UHRP file upload (pay /upload + PUT + public URL)
   brc31_helpers.py execute-action <json>           Execute a pending action template (broadcasts tx)
 """
@@ -49,6 +51,7 @@ from lib.payment import paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
+from lib.channels import data, install, own, say
 
 
 def discover(manifest_url):
@@ -75,37 +78,52 @@ def discover(manifest_url):
         return {"error": str(e)}
 
 
+def _pay_args():
+    """(method, url, body, pay_again) from pay's arguments."""
+    rest = sys.argv[2:]
+    pay_again = "--pay-again" in rest
+    rest = [a for a in rest if a != "--pay-again"]
+    method = rest[0].upper()
+    url = registry.resolve(rest[1])
+    body = rest[2] if len(rest) > 2 else None
+    return method, url, body, pay_again
+
+
 def _pay_from_args():
-    method = sys.argv[2].upper()
-    url = registry.resolve(sys.argv[3])
-    body = sys.argv[4] if len(sys.argv) > 4 else None
-    return paid_request(method, url, body=body)
+    method, url, body, pay_again = _pay_args()
+    return paid_request(method, url, body=body, pay_again=pay_again)
+
+
+def _usage():
+    for line in __doc__.splitlines():
+        say("{}", own(line))
 
 
 def main():
+    install()                   # its log records: one line each, through the helper's voice
     if len(sys.argv) < 2:
-        print(__doc__)
+        _usage()
         sys.exit(1)
 
     cmd = sys.argv[1]
 
     if cmd == "list":
         agents = registry.list_agents()
-        print(json.dumps(agents, indent=2))
+        data(agents)
 
     elif cmd == "identity":
-        print(get_identity_key())
+        data(get_identity_key())
 
     elif cmd == "discover":
         identifier = sys.argv[2]
         x402_url = registry.resolve_x402_info(identifier)
         result = discover(x402_url)
-        print(json.dumps(result, indent=2))
+        data(result)
 
     elif cmd == "handshake":
         url = sys.argv[2]
         session = do_handshake(url)
-        print(json.dumps(session.to_dict(), indent=2))
+        data(session.to_dict())
 
     elif cmd == "session":
         from cli import build_parser, cmd_session
@@ -128,12 +146,12 @@ def main():
         refund = import_served_refund(resp)
         if refund is not None:
             result["refund"] = refund
-        print(json.dumps(result, indent=2))
+        data(result)
         if resp.signature_verdict != "signed" or (refund is not None and not refund.get("accepted")):
             sys.exit(1)
 
     elif cmd == "import-refund":
-        print(json.dumps(import_refund(sys.argv[2]), indent=2))
+        data(import_refund(sys.argv[2]))
 
     elif cmd in ("pay", "retry-payment"):
         if cmd == "retry-payment":
@@ -149,7 +167,7 @@ def main():
                     break
                 if a == "--sign-multipart":
                     if i + 1 >= len(rest):
-                        print("--sign-multipart needs a form: off, on or auto", file=sys.stderr)
+                        say("--sign-multipart needs a form: off, on or auto")
                         sys.exit(2)
                     form = rest[i + 1]
                     rest = rest[:i] + rest[i + 2:]
@@ -162,9 +180,10 @@ def main():
                 resp = retry_payment(args[0], sign_whole=whole)
         else:
             from lib.payment import open_records_notice
-            notice = open_records_notice()
-            if notice:
-                print(notice, file=sys.stderr)
+            method, url, body, _ = _pay_args()
+            notice = open_records_notice(method, url, body)
+            for line in notice.splitlines():
+                say("{}", own(line))        # a sentence from the registry (words)
             resp = _pay_from_args()
         result = {
             "status": resp.status_code,
@@ -177,7 +196,7 @@ def main():
         if hasattr(resp, "payment_state"):
             result["payment"] = resp.payment_state
         if resp.signature_verdict != "signed":
-            print(json.dumps(result, indent=2))
+            data(result)
             sys.exit(1)
         # Parse response body once for auto-detection
         body_parsed = None
@@ -205,7 +224,7 @@ def main():
                         result["pending_action"]["costs"] = costs_data
         except Exception:
             pass
-        print(json.dumps(result, indent=2))
+        data(result)
         if "refund" in result and not result["refund"].get("accepted"):
             # A refund the wallet did not take is saved; its import-refund command is printed.
             sys.exit(1)
@@ -213,20 +232,23 @@ def main():
     elif cmd == "upload":
         # upload <file> [server] [retention_min] [--public-base URL]
         rest = sys.argv[2:]
+        pay_again = "--pay-again" in rest
+        rest = [a for a in rest if a != "--pay-again"]
         public_base = None
         if "--public-base" in rest:
             i = rest.index("--public-base")
             public_base = rest[i + 1]
             del rest[i : i + 2]
         if len(rest) < 1:
-            print(json.dumps({"error": "UsageError",
-                              "message": "upload <file> [server] [retention_min] [--public-base URL]"}))
+            data({"error": "UsageError",
+                  "message": "upload <file> [server] [retention_min] [--public-base URL]"})
             sys.exit(1)
         file_path = rest[0]
         server = rest[1] if len(rest) > 1 else DEFAULT_STORAGE_SERVER
         retention = int(rest[2]) if len(rest) > 2 else DEFAULT_RETENTION_MINUTES
-        result = do_upload(file_path, server, retention_minutes=retention, public_base=public_base)
-        print(json.dumps(result, indent=2))
+        result = do_upload(file_path, server, retention_minutes=retention, public_base=public_base,
+                           pay_again=pay_again)
+        data(result)
 
     elif cmd == "execute-action":
         action_json = sys.argv[2]
@@ -239,15 +261,15 @@ def main():
             "labels": action_data.get("labels", ["app:x402"]),
         })
         txid = action_result.get("txid")
-        print(json.dumps({
+        data({
             "txid": txid,
             "inscription_id": f"{txid}_0" if txid else None,
             "description": action_data.get("description"),
-        }, indent=2))
+        })
 
     else:
-        print(f"Unknown command: {cmd}")
-        print(__doc__)
+        say("Unknown command: {}", cmd)
+        _usage()
         sys.exit(1)
 
 
@@ -260,5 +282,5 @@ if __name__ == "__main__":
         # Emit a clean JSON error instead of a raw traceback so callers
         # (the /x402 skill) can always parse stdout. Common cases: wallet
         # not running, wallet approval timeout, network errors.
-        print(json.dumps({"error": type(e).__name__, "message": str(e)}, indent=2))
+        data({"error": type(e).__name__, "message": str(e)})
         sys.exit(1)

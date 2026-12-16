@@ -111,18 +111,19 @@ def test_clear_all_dry_then_delete(monkeypatch, tmp_path, capsys):
     with pytest.raises(SystemExit) as e:
         module.main()
     assert e.value.code == 0
-    assert "one.json" in capsys.readouterr().out
+    assert "one.json" in capsys.readouterr().err
     assert len(list(tmp_path.glob("*.json"))) == 3
     monkeypatch.setattr(sys, "argv", ["helper", "session", "--clear-all"])
     with pytest.raises(SystemExit) as e:
         module.main()
     assert e.value.code == 0
-    assert "Cleared 2" in capsys.readouterr().out
+    assert "Cleared 2" in capsys.readouterr().err
     assert [p.name for p in tmp_path.iterdir()] == ["registry.json"]
 
 
-def test_unverified_challenge_never_pays(monkeypatch):
+def test_unverified_challenge_never_pays(monkeypatch, net, tmp_path):
     from lib import payment
+    monkeypatch.setattr(payment, "PENDING_DIR", tmp_path / "pending")   # the fake wallet, no home
     r = response(402)
     r.signature_verdict = "BAD SIGNATURE"
     monkeypatch.setattr(payment, "authenticated_request", lambda **kw: r)
@@ -150,7 +151,7 @@ def test_cli_status_verdict_and_failure(monkeypatch, capsys, command):
     monkeypatch.setattr(cli, "authenticated_request" if command == "auth" else "paid_request", lambda **kw: r)
     args = cli.build_parser().parse_args([command, "GET", SERVER + "/free"])
     assert getattr(cli, "cmd_" + command)(args) == 1
-    assert "200 BAD SIGNATURE" in capsys.readouterr().out
+    assert "200 BAD SIGNATURE" in capsys.readouterr().err
 
 
 def test_signed_request_integration(net, monkeypatch, verifier):

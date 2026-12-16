@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import logging
 import sys
+import time
+from lib.channels import fmt, own, say
 from lib.metanet import internalize_action
 
 log = logging.getLogger(__name__)
@@ -95,22 +97,28 @@ def import_served_refund(response):
         if result.get("accepted", False):
             return {"processed": True, "accepted": True,
                     "satoshis": refund.satoshis, "txid": refund.txid}
-        failure = "the wallet did not accept the refund"
+        failure = payment_words("WALLET", "refund_refused", time.time())
     except Exception as exc:
         log.error("Refund %s could not be imported: %s", refund.txid, exc)
-        failure = f"the refund could not be imported ({type(exc).__name__})"
+        failure = payment_words("HELPER", "refund_failed", own(type(exc).__name__))
     # A door serves a deferred refund once: save it, so it can be imported later.
     return save_served_refund(response, refund, failure)
+
+
+def payment_words(tag: str, form: str, x=None, cap: bool = False) -> str:
+    """A clause of the helper's one registry (lib.payment.MONEY_CLAUSES)."""
+    from lib import payment
+    return payment.words(getattr(payment, tag), form, x, cap=cap)
 
 
 def save_served_refund(response, refund, failure: str) -> dict:
     """Save a served refund the wallet did not take, with its import-refund command."""
     import json
     from lib import payment
-    summary = {"processed": False, "accepted": False, "error": failure,
+    summary = {"processed": False, "accepted": False, "error": str(failure),
                "satoshis": refund.satoshis, "txid": refund.txid}
     if not payment.valid_txid(refund.txid):
-        summary["error"] += "; the refund's txid is not 64 hex, so it was not saved"
+        summary["error"] = str(fmt("{}; {}", failure, payment_words("HELPER", "refund_txid_bad")))
         return summary
     try:
         from lib.metanet import get_identity_key
@@ -130,16 +138,19 @@ def save_served_refund(response, refund, failure: str) -> dict:
         payment._ensure_dirs()
         payment._save_pending(record, path)
     except OSError as exc:
-        print(f"Could not write the refund record {path} ({exc}). The refund, to import by "
-              "hand: " + json.dumps({
+        # JSON-escaped (every control and non-ASCII character an escape, every string
+        # in JSON's quotes): shown whole, so it can be imported by hand.
+        say("{}", payment_words("HELPER", "refund_unsaved", (own(path), exc, own(json.dumps({
                   "transaction": refund.transaction,
                   "derivationPrefix": refund.derivation_prefix,
                   "derivationSuffix": refund.derivation_suffix,
                   "senderIdentityKey": refund.sender_identity_key,
-                  "satoshis": refund.satoshis, "txid": refund.txid}), file=sys.stderr)
-        summary["error"] += f"; the record could not be written to {path}; the refund was printed to stderr"
+                  "satoshis": refund.satoshis, "txid": refund.txid}))), cap=True))
+        summary["error"] = str(fmt("{}; the record could not be written to {}; {}", failure,
+                                   own(path), payment_words("HELPER", "refund_printed")))
         return summary
-    summary.update(path=str(path), command=payment._recovery_command(path, "import-refund"))
+    command = payment._recovery_command(path, "import-refund")
+    summary.update(path=str(path), command=str(command))
     log.error("Refund %s: %s. Saved: %s. Import by hand: %s",
-              refund.txid, failure, path, summary["command"])
+              own(refund.txid), failure, own(path), command)   # a checked txid
     return summary

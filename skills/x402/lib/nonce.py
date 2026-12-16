@@ -54,20 +54,3 @@ def nonce_to_base64(nonce_bytes: bytes) -> str:
 def nonce_from_base64(nonce_b64: str) -> bytes:
     """Convert base64 string back to nonce bytes."""
     return base64.b64decode(nonce_b64)
-
-
-if __name__ == "__main__":
-    # Demonstrate nonce generation and conversion
-    nonce = generate_nonce()
-    nonce_b64 = nonce_to_base64(nonce)
-    roundtrip = nonce_from_base64(nonce_b64)
-
-    print(f"Nonce (hex):    {nonce.hex()}")
-    print(f"Nonce (base64): {nonce_b64}")
-    print(f"Roundtrip OK:   {nonce == roundtrip}")
-    print(f"Length (bytes):  {len(nonce)}")
-    print()
-
-    # Generate convenience base64 versions directly
-    print(f"Random nonce:      {generate_nonce_base64()}")
-    print(f"Random request ID: {generate_request_id_base64()}")

@@ -6,6 +6,8 @@ import time
 
 import requests
 
+from lib.channels import fmt, joined, own
+
 REGISTRY_URL = "https://x402agency.com/.well-known/agents"
 
 _CACHE_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "brc31-sessions")
@@ -41,8 +43,7 @@ def _load_registry() -> dict:
             return json.load(f)
 
     raise RuntimeError(
-        f"Could not fetch agent registry from {REGISTRY_URL} "
-        "and no local cache exists."
+        fmt("Could not fetch agent registry from {} and no local cache exists.", own(REGISTRY_URL))
     )
 
 
@@ -93,8 +94,7 @@ def resolve(identifier: str) -> str:
 
     available = [a.get("name", "?") for a in agents]
     raise ValueError(
-        f"Agent '{name}' not found in registry. "
-        f"Available: {', '.join(available)}"
+        fmt("Agent {} not found in registry. Available: {}", name, joined(", ", available))
     )
 
 
@@ -123,8 +123,7 @@ def resolve_x402_info(identifier: str) -> str:
 
     available = [a.get("name", "?") for a in reg.get("agents", [])]
     raise ValueError(
-        f"Agent '{name}' not found in registry. "
-        f"Available: {', '.join(available)}"
+        fmt("Agent {} not found in registry. Available: {}", name, joined(", ", available))
     )
 
 

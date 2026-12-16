@@ -105,6 +105,9 @@ STOPS = {  # outcome -> the state its record is kept in
     "unsigned 302 redirect": "presenting",
     "signed 400 at 400 s": "terminal-unresolved",
     "signed 409 at 400 s": "replayed-unconfirmed",
+    # 1.1.8: `retryable` is read on a 503 only; on a 400 or a 500 the answer stops.
+    "signed 400 retryable": "terminal-unresolved",
+    "signed 500 retryable": "terminal-unresolved",
 }
 DELIVERED_FIRST = {"signed 200 at 600 s"}
 
@@ -211,14 +214,21 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
     # What was asked was written before the wallet was called, and survives.
     for key in ("derivationPrefix", "derivationSuffix", "satoshis", "server", "request_id", "locking_script"):
         assert record[key]
-    assert str(path) in str(error) and "No second payment" in str(error)
+    assert str(path) in str(error)
+    # Found sent and not presented: pay stops (retry-payment can still present it in
+    # the quote's last seconds); found nothing: pay and retry-payment take it up again.
+    assert ("Do not pay again" in str(error) if listed
+            else "never make a new payment" in str(error))
     if listed:
         assert record["txid"] == "ab" * 32 and record["wallet_status"] == "completed"
         assert ("ab" * 32) in str(error)
     elif listed is None:
-        assert "UNKNOWN" in str(error)
-    # The hand command only asks the wallet again; it never pays.
-    with pytest.raises(payment.PaymentError, match="cannot be presented"):
+        assert "could not be asked" in str(error)
+    # The hand command only asks the wallet again; it never pays.  A payment the
+    # wallet showed is presented only inside its quote (no source here gave its
+    # transaction, so it was not delivered: one plain sentence).
+    with pytest.raises(payment.PaymentError,
+                       match="did not present it" if listed else "presented nothing"):
         payment.retry_payment(path)
     assert len(actions) == 1 and len(calls) == 1
 
@@ -227,7 +237,7 @@ def test_wallet_refusal_it_confirms_closes_the_record(server, monkeypatch):
     error, actions, calls, lists = _lost_wallet(server, monkeypatch, [], answered=True)
     # The count, then the newest 50 from each end (BRC-100 promises no order).
     assert len(actions) == 1 and len(calls) == 1 and len(lists) == 3
-    assert "made no payment" in str(error)
+    assert "answered that it refused to make the payment" in str(error)
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))
     assert json.loads(closed.read_text())["state"] == "wallet-refused"

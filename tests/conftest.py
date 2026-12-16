@@ -33,6 +33,12 @@ class FakeResponse:
         self.text = json.dumps(body) if body is not None else ""
         self.headers = headers or {}
 
+    def iter_content(self, chunk_size=1):
+        yield self.text.encode("utf-8")
+
+    def close(self):
+        pass
+
     def json(self):
         if self._body is None:
             raise ValueError("no body")
@@ -50,6 +56,8 @@ class FakeNet:
         self.general = []           # (url, x-bsv-auth-identity-key)
         self.general_status = 200
         self._nonce = 0
+        self.beef = {}              # txid -> what the public source answers (hex text)
+        self.gets = []              # every GET (the public transaction source)
 
     def post(self, url, headers=None, json=None, data=None, timeout=None):
         for base, key in self.wallets.items():
@@ -73,6 +81,16 @@ class FakeNet:
             })
         raise requests.ConnectionError(f"unexpected POST {url}")
 
+    def get(self, url, timeout=None, **options):
+        """The public transaction source: what ``beef`` holds for the txid, else 404."""
+        self.gets.append(url)
+        for txid, text in self.beef.items():
+            if f"/tx/{txid}/" in url:
+                answer = FakeResponse(200)
+                answer.text = text
+                return answer
+        return FakeResponse(404)
+
     def request(self, method, url, headers=None, data=None, timeout=None, **options):
         self.general.append((url, headers.get("x-bsv-auth-identity-key")))
         return FakeResponse(self.general_status, {"ok": self.general_status == 200})
@@ -83,6 +101,7 @@ def net(monkeypatch, tmp_path):
     fake = FakeNet()
     monkeypatch.setattr(requests, "post", fake.post)
     monkeypatch.setattr(requests, "request", fake.request)
+    monkeypatch.setattr(requests, "get", fake.get)
     monkeypatch.setattr(session_mod, "SESSION_DIR", tmp_path / "sessions")
     monkeypatch.delenv("X402_WALLET_URL", raising=False)
     monkeypatch.delenv("METANET_URL", raising=False)

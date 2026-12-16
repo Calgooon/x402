@@ -33,6 +33,7 @@ from lib.metanet import get_identity_key, MetaNetClientError
 from lib.nonce import generate_nonce, nonce_to_base64, generate_session_nonce
 from lib.session import Session, save_session, load_session
 from lib.headers import AUTH_VERSION_VALUE
+from lib.channels import _quoted, fmt
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +50,11 @@ class HandshakeError(Exception):
 # Public API
 # ---------------------------------------------------------------------------
 
+
+
+def _quoted_body(resp) -> str:
+    """The server's body, quoted (lib.channels._quoted): its words, never the helper's."""
+    return _quoted(resp.text, 500)
 
 def do_handshake(server_url: str) -> Session:
     """Perform a BRC-31 handshake with the server.
@@ -85,7 +91,7 @@ def do_handshake(server_url: str) -> Session:
         identity_key = get_identity_key()
     except MetaNetClientError as exc:
         raise HandshakeError(
-            f"Cannot get identity key from MetaNet Client: {exc}"
+            fmt("Cannot get identity key from MetaNet Client: {}", exc)
         ) from exc
 
     # --- Step 3: build and send the initialRequest ---
@@ -119,23 +125,23 @@ def do_handshake(server_url: str) -> Session:
         )
     except http_requests.ConnectionError as exc:
         raise HandshakeError(
-            f"Cannot connect to {url}. Is the server running?"
+            fmt("Cannot connect to {}. Is the server running?", url)
         ) from exc
     except http_requests.Timeout as exc:
         raise HandshakeError(
-            f"Handshake request to {url} timed out."
+            fmt("Handshake request to {} timed out.", url)
         ) from exc
     except http_requests.RequestException as exc:
         raise HandshakeError(
-            f"HTTP error during handshake with {url}: {exc}"
+            fmt("HTTP error during handshake with {}: {}", url, exc)
         ) from exc
 
     # --- Step 4: check response status ---
     if resp.status_code != 200:
-        body_preview = resp.text[:500] if resp.text else "(empty body)"
+        body_preview = _quoted_body(resp) if resp.text else "(empty body)"
         raise HandshakeError(
-            f"Handshake failed: server returned HTTP {resp.status_code}. "
-            f"Body: {body_preview}"
+            fmt("Handshake failed: server returned HTTP {}. Body: {}", resp.status_code,
+                body_preview)
         )
 
     # --- Step 5: parse the initialResponse ---
@@ -182,7 +188,7 @@ def get_or_create_session(server_url: str, ttl: int = 3600) -> Session:
         identity_key = get_identity_key()
     except MetaNetClientError as exc:
         raise HandshakeError(
-            f"Cannot get identity key from MetaNet Client: {exc}"
+            fmt("Cannot get identity key from MetaNet Client: {}", exc)
         ) from exc
     session = load_session(server_url, ttl=ttl, client_identity_key=identity_key)
     if session is not None:
@@ -260,28 +266,27 @@ def _parse_initial_response(
     # --- Validate ---
     if not server_identity_key:
         raise HandshakeError(
-            "Server initialResponse is missing the server identity key. "
-            f"Body: {resp.text[:300]}"
+            fmt("Server initialResponse is missing the server identity key. Body: {}",
+                _quoted_body(resp))
         )
     if not server_nonce_b64:
         raise HandshakeError(
-            "Server initialResponse is missing the server nonce "
-            "(initialNonce). "
-            f"Body: {resp.text[:300]}"
+            fmt("Server initialResponse is missing the server nonce (initialNonce). Body: {}",
+                _quoted_body(resp))
         )
 
     # Verify the server echoed back our nonce (yourNonce should match our
     # client nonce).  This guards against replays / mix-ups.
     if your_nonce and your_nonce != client_nonce_b64:
         raise HandshakeError(
-            f"Server yourNonce mismatch: expected {client_nonce_b64!r}, "
-            f"got {your_nonce!r}. Possible MITM or server bug."
+            fmt("Server yourNonce mismatch: expected {}, got {}. Possible MITM or server bug.",
+                client_nonce_b64, your_nonce)
         )
 
     # Verify the server nonce is not empty or obviously invalid.
     if len(server_nonce_b64) < 4:
         raise HandshakeError(
-            f"Server nonce is suspiciously short: {server_nonce_b64!r}"
+            fmt("Server nonce is suspiciously short: {}", server_nonce_b64)
         )
 
     log.debug("  server identityKey: %s", server_identity_key)
@@ -289,25 +294,3 @@ def _parse_initial_response(
     log.debug("  yourNonce match: %s", your_nonce == client_nonce_b64)
 
     return server_identity_key, server_nonce_b64
-
-
-# ---------------------------------------------------------------------------
-# CLI smoke test
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    import sys
-
-    logging.basicConfig(level=logging.DEBUG, format="%(message)s")
-
-    url = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8787"
-    print(f"Performing BRC-31 handshake with {url}...")
-    try:
-        session = do_handshake(url)
-        print(f"Success! {session}")
-        print(f"  Server key:   {session.server_identity_key}")
-        print(f"  Server nonce: {session.server_nonce_b64}")
-        print(f"  Client nonce: {session.client_nonce_b64}")
-    except HandshakeError as e:
-        print(f"Handshake failed: {e}", file=sys.stderr)
-        sys.exit(1)

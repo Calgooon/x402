@@ -23,13 +23,13 @@ from __future__ import annotations
 
 import logging
 import base64
-import sys
 import time
 import requests as _requests
 from urllib.parse import urlparse
 
 from lib.serialize import serialize_request, serialize_response
 from lib.headers import filter_signable_headers, build_auth_headers
+from lib.channels import fmt, own, say
 from lib.metanet import get_identity_key, create_signature, _call
 from lib.nonce import generate_nonce, generate_request_id, nonce_to_base64
 from lib.session import Session, clear_session
@@ -158,7 +158,7 @@ def authenticated_request(
     try:
         my_identity_key = get_identity_key()
     except Exception as e:
-        raise AuthRequestError(f"Failed to get identity key: {e}") from e
+        raise AuthRequestError(fmt("Failed to get identity key: {}", e)) from e
 
     # A session belongs to the wallet that opened it. Never sign over a
     # session another identity opened: the server would bind the request
@@ -175,7 +175,7 @@ def authenticated_request(
             session = get_or_create_session(server_base)
         except Exception as e:
             raise AuthRequestError(
-                f"Failed to establish BRC-31 session with {server_base}: {e}"
+                fmt("Failed to establish BRC-31 session with {}: {}", server_base, e)
             ) from e
 
     # -----------------------------------------------------------------------
@@ -234,7 +234,7 @@ def authenticated_request(
             body=body_bytes,
         )
     except Exception as e:
-        raise AuthRequestError(f"Failed to serialize request: {e}") from e
+        raise AuthRequestError(fmt("Failed to serialize request: {}", e)) from e
 
     # -----------------------------------------------------------------------
     # 7. Sign the serialized payload
@@ -253,7 +253,7 @@ def authenticated_request(
             counterparty=session.server_identity_key,
         )
     except Exception as e:
-        raise AuthRequestError(f"Failed to sign request: {e}") from e
+        raise AuthRequestError(fmt("Failed to sign request: {}", e)) from e
 
     # -----------------------------------------------------------------------
     # 8. Build BRC-104 auth headers
@@ -292,7 +292,7 @@ def authenticated_request(
             **extra,
         )
     except _requests.RequestException as e:
-        raise AuthRequestError(f"HTTP request failed: {e}") from e
+        raise AuthRequestError(fmt("HTTP request failed: {}", e)) from e
 
     # -----------------------------------------------------------------------
     # 11. One-shot session recovery on 401
@@ -306,7 +306,7 @@ def authenticated_request(
     # -----------------------------------------------------------------------
     response.signature_verdict = verify_response(response, session, request_id_bytes)
     if response.signature_verdict != "signed":
-        print(f"Response: {response.status_code} {response.signature_verdict}", file=sys.stderr)
+        say("Response: {} {}", response.status_code, own(response.signature_verdict))
 
     if response.status_code == 401 and _allow_session_refresh:
         log.info(

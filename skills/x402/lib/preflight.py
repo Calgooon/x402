@@ -95,5 +95,6 @@ def require_requests() -> None:
     try:
         import requests  # noqa: F401
     except ImportError:
-        sys.stderr.write(missing_requests_message())
+        from lib.channels import own, say
+        say("{}", own(missing_requests_message()))
         sys.exit(EXIT_CANNOT_START)

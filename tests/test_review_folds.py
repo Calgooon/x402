@@ -82,14 +82,14 @@ def test_m1_wallet_answering_after_the_helpers_timeout(server, monkeypatch):
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
+    # 1.1.8: the helper kept looking while the quote lived and found it at 130 s;
+    # no source here gives its transaction, so it says so in one sentence.
     assert "made no payment" not in words
-    assert "YET" in words and "may still be completing it" in words
-    assert "Do not pay again" in words and "approve or reject in the wallet" in words
-    assert "retry-payment" in words
+    assert words.startswith("Your wallet listed payment " + "ab" * 32)
+    assert "did not present it" in words and "Do not pay again" in words
     path, record = _record()
-    assert record["wallet_answer"] == "not-found-yet" and record["state"] == "wallet-answer-lost"
-    now[0] = 1150
-    with pytest.raises(payment.PaymentError, match="the wallet made payment " + "ab" * 32):
+    assert record["wallet_answer"] == "found" and record["state"] == "wallet-answer-lost"
+    with pytest.raises(payment.PaymentError, match="Your wallet listed payment " + "ab" * 32):
         payment.retry_payment(path)
     assert json.loads(path.read_text())["wallet_answer"] == "found"
     assert len(actions) == 1 and len(calls) == 1
@@ -100,7 +100,7 @@ def test_m1_answered_refusal_alone_says_no_payment(server, monkeypatch):
         return FakeResponse(400, {"error": "Insufficient funds"})
 
     _wallet(monkeypatch, server, create, lambda now, actions: (3, []))
-    with pytest.raises(payment.PaymentError, match="made no payment"):
+    with pytest.raises(payment.PaymentError, match="answered that it refused to make the payment"):
         payment.paid_request("POST", URL)
 
 
@@ -123,7 +123,8 @@ def test_m2_only_one_late_send_then_window_closed(server):
     assert len(calls) == 3 and len(actions) == 1
     _, record = _record()
     assert record["state"] == "window-closed"
-    assert "may have taken it" in str(exc.value) and "the sats are yours" not in str(exc.value)
+    assert "presented it to service.example.test" in str(exc.value)
+    assert "the sats are yours" not in str(exc.value)
 
 
 def test_m2_signed_400_arriving_at_400s_reaches_the_caller(server):
@@ -162,7 +163,7 @@ def test_s1_lookup_reads_both_ends_and_compares_lowercased(server, monkeypatch):
         return 200, [ours] + [{"txid": "cd" * 32, "outputs": [{"lockingScript": OTHER_SCRIPT}]}] * 199
 
     lists = _wallet(monkeypatch, server, create, listing)
-    with pytest.raises(payment.PaymentError, match="the wallet made payment " + "ef" * 32):
+    with pytest.raises(payment.PaymentError, match="Your wallet listed payment " + "ef" * 32):
         payment.paid_request("POST", URL)
     assert [(c.get("offset"), c.get("limit")) for c in lists] == [(None, 1), (150, 50), (0, 50)]
 
@@ -182,18 +183,18 @@ def test_s1_retry_pages_back_to_the_records_time_and_never_downgrades(server, mo
         return state["total"], rows
 
     _wallet(monkeypatch, server, create, listing)
-    with pytest.raises(payment.PaymentError, match="YET"):
+    with pytest.raises(payment.PaymentError, match="lists no payment for this request \\(asked at"):
         payment.paid_request("POST", URL)
     path, record = _record()
     assert record["wallet_total"] == 120
     # The wallet approved it later, then 250 more actions arrived: the payment is
     # now the 251st newest, outside any fixed 50, inside the record's own time.
     state.update(total=400, ours_at=149)
-    with pytest.raises(payment.PaymentError, match="the wallet made payment " + "ab" * 32):
+    with pytest.raises(payment.PaymentError, match="Your wallet listed payment " + "ab" * 32):
         payment.retry_payment(path)
     # A later lookup that misses never overwrites "found".
     state.update(ours_at=None)
-    with pytest.raises(payment.PaymentError, match="the earlier finding stands"):
+    with pytest.raises(payment.PaymentError, match="Your wallet listed payment " + "ab" * 32):
         payment.retry_payment(path)
     assert json.loads(path.read_text())["wallet_answer"] == "found"
     assert len(actions) == 1
@@ -280,9 +281,9 @@ def test_s4_closed_record_keeps_identifiers_only(server):
     assert stat.S_IMODE(closed.stat().st_mode) == 0o600
 
 
-# --- S6: a crash during the wallet call leaves a record the next run reports ---
+# --- S6: a crash during the wallet call leaves a record the next pay resumes ---
 
-def test_s6_next_pay_reports_an_open_record(server, monkeypatch, capsys):
+def test_s6_next_pay_resumes_an_open_record(server, monkeypatch, capsys):
     outcomes, _, calls, _, _, _ = server
 
     def interrupted(**kwargs):
@@ -295,12 +296,14 @@ def test_s6_next_pay_reports_an_open_record(server, monkeypatch, capsys):
     path, record = _record()
     assert record["state"] == "creating"
     monkeypatch.setattr(payment, "create_action", real)
-    calls.clear()                                   # the next request is a fresh quote
+    calls.clear()
     outcomes.append(OK)
     monkeypatch.setattr(sys, "argv", ["helper", "pay", "POST", URL])
-    helper().main()
+    with pytest.raises(payment.PaymentError):
+        helper().main()       # the fake wallet cannot list: whether it paid is unknown
     err = capsys.readouterr().err
-    assert "still open" in err and str(path) in err and "retry-payment" in err
+    # 1.1.8: the next pay of the same request resumes that record; no quote, no payment.
+    assert f"Resuming payment {path}" in err and calls == []
 
 
 # --- S5: the 409 after a lost answer says the plain thing (also test_payment_retry) ---
@@ -377,7 +380,7 @@ def test_claim4_upload_413_after_payment_names_the_record(monkeypatch, tmp_path)
     with pytest.raises(upload.UploadError) as exc:
         upload.do_upload(str(small), "https://storage.example.test")
     words = str(exc.value)
-    assert record in words and "retry-payment" in words and "Do not pay again" in words
+    assert record in words and "answered /upload with HTTP 413 (at " in words
     assert "lighter UTXOs" not in words and "another wallet" not in words
 
 
@@ -407,7 +410,7 @@ def test_claim6_paid_get_puts_a_large_payment_in_the_header(server, monkeypatch)
 def test_claim6_paid_get_to_a_multipart_only_door_refused_before_the_wallet(server):
     _, actions, calls, _, _, quote_headers = server
     quote_headers["x-bsv-payment-transports"] = "multipart"
-    with pytest.raises(payment.PaymentError, match="no payment created"):
+    with pytest.raises(payment.PaymentError, match="made no payment request"):
         payment.paid_request("GET", URL)
     assert actions == [] and len(calls) == 1
 
@@ -442,7 +445,7 @@ def test_claim7_408_and_429_present_the_same_payment(server, answer):
 def test_claim7_a_paid_send_never_follows_a_redirect(server):
     outcomes, actions, calls, _, _, _ = server
     outcomes.append((308, None, False, {"Location": "https://elsewhere.example.test/x"}))
-    with pytest.raises(payment.PaymentError, match="redirect to https://elsewhere.example.test/x"):
+    with pytest.raises(payment.PaymentError, match='redirect to "https://elsewhere.example.test/x"'):
         payment.paid_request("POST", URL)
     assert SENDS[1] == {"allow_redirects": False} and len(calls) == 2
     assert _record()[1]["state"] == "presenting"
@@ -526,8 +529,8 @@ def test_m3_quote_expired_after_a_lost_answer_may_have_been_taken(server):
         payment.paid_request("POST", URL)
     words = str(exc.value)
     assert "did not take" not in words and "come back only by the door's refund" not in words
-    assert "may already have taken" in words and "You may have paid" in words
-    assert "do not pay again" in words and "operator" in words and "Keep this file" in words
+    assert "presented it to service.example.test twice" in words and "have paid" not in words
+    assert "Do not pay again" in words and "operator" in words and "Keep this file" in words
     assert "retry-payment" not in words
     _, record = _record()
     assert record["state"] == "expired-after-send" and record["sends"] == 2
@@ -543,16 +546,16 @@ def test_m3_quote_expired_names_the_route_an_earlier_answer_gave(server):
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
-    assert "may already have taken" in words and "did not take" not in words
+    assert "answered that the quote had expired" in words and "did not take" not in words
     assert "https://service.example.test/status/job-7" in words
-    assert "https://service.example.test/owed/n-7" in words and "job_id job-7" in words
+    assert "https://service.example.test/owed/n-7" in words and 'job_id "job-7"' in words
     assert len(actions) == 1
 
 
 def test_m3_first_send_quote_expired_still_says_not_taken(server):
     outcomes, _, _, _, _, _ = server
     outcomes.append((400, {"code": "ERR_QUOTE_EXPIRED"}, True))
-    with pytest.raises(payment.PaymentError, match="it did not take this payment"):
+    with pytest.raises(payment.PaymentError, match="answered that the quote had expired"):
         payment.paid_request("POST", URL)
     assert _record()[1]["state"] == "expired-unclaimed"
 
@@ -575,7 +578,8 @@ def test_m3_a_401_send_before_the_window_closed_counts_as_sent(server, monkeypat
         payment.paid_request("POST", URL)
     _, record = _record()
     assert record["state"] == "window-closed" and record["sends"] == 1
-    assert "it was sent" in str(exc.value) and "never presented" not in str(exc.value)
+    assert "presented it to service.example.test once" in str(exc.value)
+    assert "has not presented" not in str(exc.value)
     assert len(actions) == 1
 
 
@@ -594,7 +598,7 @@ def test_s8_journal_202_on_the_late_send_is_kept_and_told(server):
     assert record["door_routes"] == {
         "prediction_id": "pred-42", "poll_url": "https://service.example.test/status/pred-42",
         "owed_url": "https://service.example.test/owed/abc"}
-    assert "prediction_id pred-42" in words
+    assert 'prediction_id "pred-42"' in words
     assert "https://service.example.test/status/pred-42" in words
     assert "https://service.example.test/owed/abc" in words
     assert len(actions) == 1 and _paid_sends(calls) == 2
@@ -645,13 +649,14 @@ def test_s10_window_closed_before_any_send_says_never_presented(server, monkeypa
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
-    assert "never presented to the door" in words and "it was sent" not in words
+    assert "has not presented it to service.example.test" in words
+    assert "presented it to service.example.test once" not in words
     _, record = _record()
     assert record["state"] == "window-closed" and record.get("sends", 0) == 0
     assert len(actions) == 1 and _paid_sends(calls) == 0
 
 
-def test_s11_cli_pay_reports_an_open_record(server, monkeypatch, capsys):
+def test_s11_cli_pay_resumes_an_open_record(server, monkeypatch, capsys):
     """cli.py pay itself prints the notice before it pays (S6 had brc31_helpers only)."""
     import cli
     outcomes, _, calls, _, _, _ = server
@@ -669,6 +674,42 @@ def test_s11_cli_pay_reports_an_open_record(server, monkeypatch, capsys):
     calls.clear()
     outcomes.append(OK)
     monkeypatch.setattr(cli, "print_response", lambda resp: None)
-    assert cli.cmd_pay(cli.build_parser().parse_args(["pay", "POST", URL])) == 0
+    assert cli.cmd_pay(cli.build_parser().parse_args(["pay", "POST", URL])) == 1
     err = capsys.readouterr().err
-    assert "still open" in err and str(path) in err and "retry-payment" in err
+    # 1.1.8: the same request resumes its record (no quote, no payment); the
+    # list of open records names only other requests.
+    assert f"Resuming payment {path}" in err and calls == [] and "still open" not in err
+
+
+@pytest.mark.parametrize("state,closed,says,never", [
+    ("refunded", True, "`pay` will make a new payment", "retry-payment"),
+    ("terminal-unresolved", False, "Do not pay again", "`pay` will make a new payment"),
+], ids=["door-refunded", "door-unresolved"])
+def test_upload_advice_after_a_non_200_follows_the_records_state(monkeypatch, tmp_path, state,
+                                                                  closed, says, never):
+    """/upload's advice after a non-200 is payment._money's for the record as it
+    stands: a signed answer that carried a refund the wallet took in says pay
+    will buy again, never retry-payment; a stop says stop."""
+    from lib import upload
+    small = tmp_path / "f.txt"
+    small.write_text("x")
+    record = {"request_id": "r", "server": "https://storage.example.test", "satoshis": 5,
+              "expires_at": 1.0, "created_at": 0.5, "txid": TXID, "sends": 1, "state": state,
+              "transport": "header", "terminal_at": 0.9, "server_status": 500}
+    if closed:
+        record["closed_at"] = 0.9
+    else:
+        record["payment"] = {"transaction": "AA=="}
+    path = tmp_path / f"{TXID}.json"
+    path.write_text(json.dumps(record))
+    response = requests.Response()
+    response.status_code, response._content = 500, b'{"code":"ERR_X","refund":{}}\nline two'
+    response.payment_state = {"txid": TXID, "record": str(path), "state": state}
+    monkeypatch.setattr(upload, "paid_request", lambda *a, **k: response)
+    monkeypatch.setattr(upload.registry, "resolve", lambda s: "https://storage.example.test")
+    with pytest.raises(upload.UploadError) as exc:
+        upload.do_upload(str(small), "https://storage.example.test")
+    words = str(exc.value)
+    assert 'answered /upload with HTTP 500 (at ' in words and "\n" not in words
+    assert says in words and never not in words, words
+    assert str(path) in words
