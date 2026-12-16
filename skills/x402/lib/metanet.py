@@ -64,10 +64,7 @@ class MetaNetClientError(Exception):
 
 
 
-def _quoted(text) -> str:
-    """The wallet's own words, quoted (lib.payment._quoted)."""
-    from lib.payment import _quoted as quoted
-    return quoted(text)
+from lib.channels import _quoted, outside, outside_response, raw  # noqa: E402,F401
 
 def _never_connected(exc: BaseException) -> bool:
     """The connection was never made (refused, or no answer to the connect)."""
@@ -107,12 +104,12 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
     base = wallet_url()
     url = f"{base}/{method_name}"
     try:
-        resp = requests.post(
+        resp = outside_response(requests.post(
             url,
             headers=COMMON_HEADERS,
             json=params,
             timeout=timeout,
-        )
+        ))
     except requests.ConnectionError as e:
         raise MetaNetClientError(
             f"Cannot connect to MetaNet Client at {base} (or the connection "
@@ -176,8 +173,8 @@ def get_identity_key() -> str:
         raise MetaNetClientError(
             f"Unexpected getPublicKey response (missing 'publicKey'): {result}"
         )
-    _identity_cache[base] = pubkey
-    return pubkey
+    _identity_cache[base] = raw(pubkey)
+    return raw(pubkey)
 
 
 def reset_identity_cache() -> None:
@@ -218,7 +215,7 @@ def get_public_key(
         raise MetaNetClientError(
             f"Unexpected getPublicKey response (missing 'publicKey'): {result}"
         )
-    return pubkey
+    return raw(pubkey)
 
 
 def create_signature(
@@ -319,6 +316,7 @@ def create_action(
         raise MetaNetClientError(
             f"Unexpected createAction response (missing 'txid'): {result}"
         )
+    result["txid"] = raw(result["txid"])        # named in paths and URLs: data
 
     # Convert tx from JSON number array to bytes. Some wallet builds
     # serialize the byte array as an object with numeric string keys
@@ -420,7 +418,7 @@ def scan_actions_paying(locking_script: str, window: int = 50,
                 answered=True,
             )
         found = [a for a in actions if isinstance(a, dict) and any(
-            str(o.get("lockingScript", "")).lower() == want
+            str(raw(o.get("lockingScript", ""))).lower() == want
             for o in a.get("outputs") or [] if isinstance(o, dict))]
         if found:
             return found, total, depth

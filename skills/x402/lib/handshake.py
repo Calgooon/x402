@@ -33,6 +33,7 @@ from lib.metanet import get_identity_key, MetaNetClientError
 from lib.nonce import generate_nonce, nonce_to_base64, generate_session_nonce
 from lib.session import Session, save_session, load_session
 from lib.headers import AUTH_VERSION_VALUE
+from lib.channels import _quoted, outside_response, raw
 
 log = logging.getLogger(__name__)
 
@@ -52,9 +53,8 @@ class HandshakeError(Exception):
 
 
 def _quoted_body(resp) -> str:
-    """The server's body, quoted (lib.payment._quoted): its words, never the helper's."""
-    from lib.payment import _quoted
-    return _quoted(resp.text)
+    """The server's body, quoted (lib.channels._quoted): its words, never the helper's."""
+    return _quoted(resp.text, 500)
 
 def do_handshake(server_url: str) -> Session:
     """Perform a BRC-31 handshake with the server.
@@ -114,7 +114,7 @@ def do_handshake(server_url: str) -> Session:
     log.debug("  initialNonce: %s", client_nonce_b64)
 
     try:
-        resp = http_requests.post(
+        resp = outside_response(http_requests.post(
             url,
             headers={
                 "Content-Type": "application/json",
@@ -122,7 +122,7 @@ def do_handshake(server_url: str) -> Session:
             },
             data=json.dumps(body),
             timeout=30,
-        )
+        ))
     except http_requests.ConnectionError as exc:
         raise HandshakeError(
             f"Cannot connect to {url}. Is the server running?"
@@ -138,8 +138,7 @@ def do_handshake(server_url: str) -> Session:
 
     # --- Step 4: check response status ---
     if resp.status_code != 200:
-        from lib.payment import _quoted
-        body_preview = _quoted(resp.text) if resp.text else "(empty body)"
+        body_preview = _quoted_body(resp) if resp.text else "(empty body)"
         raise HandshakeError(
             f"Handshake failed: server returned HTTP {resp.status_code}. "
             f"Body: {body_preview}"
@@ -295,26 +294,5 @@ def _parse_initial_response(
     log.debug("  server nonce: %s", server_nonce_b64)
     log.debug("  yourNonce match: %s", your_nonce == client_nonce_b64)
 
-    return server_identity_key, server_nonce_b64
-
-
-# ---------------------------------------------------------------------------
-# CLI smoke test
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    import sys
-
-    logging.basicConfig(level=logging.DEBUG, format="%(message)s")
-
-    url = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8787"
-    print(f"Performing BRC-31 handshake with {url}...")
-    try:
-        session = do_handshake(url)
-        print(f"Success! {session}")
-        print(f"  Server key:   {session.server_identity_key}")
-        print(f"  Server nonce: {session.server_nonce_b64}")
-        print(f"  Client nonce: {session.client_nonce_b64}")
-    except HandshakeError as e:
-        print(f"Handshake failed: {e}", file=sys.stderr)
-        sys.exit(1)
+    # Checked protocol fields: the session keeps them as data.
+    return raw(server_identity_key), raw(server_nonce_b64)

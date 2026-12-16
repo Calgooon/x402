@@ -40,6 +40,7 @@ import re
 from lib.metanet import get_public_key, create_action, find_actions_paying, scan_actions_paying  # noqa: F401
 from lib.auth_request import authenticated_request, QuoteWindowClosed
 from lib.handshake import get_or_create_session
+from lib.channels import QUOTE_LIMIT, _quoted, outside, raw, say  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -256,7 +257,7 @@ def parse_402_response(response: requests.Response) -> PaymentRequired:
 
     payment_req = PaymentRequired(
         satoshis=satoshis,
-        derivation_prefix=derivation_prefix,
+        derivation_prefix=raw(derivation_prefix),   # the key derivation's input: data
         version=version,
         transports=transports,
     )
@@ -705,6 +706,8 @@ CLOSED_KEEPS = (
     "sends", "answer_lost", "wallet_call", "wallet_seen_at", "wallet_failed_at",
     "server_message", "door_routes", "UNDELIVERED", "undelivered_why",
     "undelivered_detail", "undelivered_at", "bought_again_at",
+    # A newer reason a found payment was not presented, beside the first.
+    "undelivered_later_why", "undelivered_later_detail",
 )
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made) and a saved
@@ -925,7 +928,7 @@ def _last_answer(record: dict) -> str:
     last = record.get("last_answer")
     if not last:
         return "no answer from the door arrived"
-    said = " ".join(str(x) for x in (last.get("code"), last.get("message")) if x)
+    said = " ".join(str(raw(x)) for x in (last.get("code"), last.get("message")) if x)
     return (f"the door's last answer was {'signed' if last.get('signed') else 'unsigned'} "
             f"HTTP {last.get('status')}" + (f" {_quoted(said)}" if said else ""))
 
@@ -944,8 +947,8 @@ def _keep_door_routes(record: dict, parsed) -> None:
     routes = dict(record.get("door_routes") or {})
     for key in DOOR_ROUTE_KEYS:
         value = parsed.get(key)
-        if isinstance(value, (str, int)) and str(value).strip():
-            value = str(value)[:300]
+        if isinstance(value, (str, int)) and str(raw(value)).strip():
+            value = str(raw(value))[:300]
             if key.endswith("_url"):
                 value = urljoin(record.get("url") or "", value)
             routes[key] = value
@@ -1314,7 +1317,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             closed = _close_record(record, path, state, status)
             _state(response, record, closed or path, f"payment {state}; record closed")
         else:
-            said = " ".join(str(x) for x in (code, server_message) if x)
+            said = " ".join(str(raw(x)) for x in (code, server_message) if x)
             record.update(state="terminal-unresolved", terminal_at=time.time(),
                           server_code=code, server_status=status,
                           server_message=server_message)
@@ -1371,22 +1374,23 @@ def _wallet_lists(record: dict, window: int, keep: bool = True,
         actions, total, depth = scan_actions_paying(
             record["locking_script"], window, record.get("wallet_total"), budget)
     except Exception as exc:
-        record.update(wallet_asked_at=time.time(), wallet_refused_connection=_refused(exc))
+        record.update(wallet_asked_at=time.time(), wallet_connect=_connect_seen(exc))
         return LISTS_UNKNOWN, type(exc).__name__, LISTS_UNKNOWN
     now = time.time()
     record.update(wallet_asked_at=now)
     record.setdefault("wallet_total", total)
     where = f"among the wallet's {depth} newest actions (read from both ends of its list)"
     classes = [_status_class(action.get("status", "unknown")) for action in actions]
+    held_sent = _found(record) == LISTS_SENT      # a sent finding already (1.1.7 wrote no time)
     for listed in (LISTS_SENT, LISTS_UNSENT):
         if listed in classes:
             if not (listed != LISTS_SENT and _found(record) == LISTS_SENT):
                 action = actions[classes.index(listed)]
-                record.update(wallet_answer="found", txid=action.get("txid"),
+                record.update(wallet_answer="found", txid=raw(action.get("txid")),
                               wallet_status=action.get("status", "unknown"),
                               wallet_actions=len(actions), wallet_seen_at=now)
                 record.pop("wallet_failed_at", None)
-                if listed == LISTS_SENT:
+                if listed == LISTS_SENT and not held_sent:    # the look that FIRST found it
                     record.setdefault("wallet_sent_seen_at", now)
             return listed, where, listed
     look = LOOK_FAILED if actions else LISTS_NOTHING
@@ -1397,10 +1401,23 @@ def _wallet_lists(record: dict, window: int, keep: bool = True,
     return LISTS_NOTHING, where, look
 
 
-def _refused(exc: Exception) -> bool:
-    """The connection to the wallet was refused or never made (lib.metanet's
-    ``unreachable``); any other error is a wallet that could not be asked."""
-    return bool(getattr(exc, "unreachable", False)) or isinstance(exc, ConnectionRefusedError)
+def _connect_seen(exc: BaseException):
+    """What the helper saw of the connection to the wallet, from the exception's
+    cause chain: "refused", "timed_out" (no answer to the connect), or None
+    (another error: a wallet that could not be asked)."""
+    from urllib3.exceptions import ConnectTimeoutError
+    seen, chain = exc, []
+    while seen is not None and len(chain) < 8 and seen not in chain:
+        chain.append(seen)
+        inner = seen.__cause__ or getattr(seen, "reason", None)    # never another failure's
+        if inner is None and getattr(seen, "args", None) and isinstance(seen.args[0], BaseException):
+            inner = seen.args[0]
+        seen = inner if isinstance(inner, BaseException) else None
+    if any(isinstance(e, ConnectionRefusedError) for e in chain):
+        return "refused"
+    if any(isinstance(e, (requests.ConnectTimeout, ConnectTimeoutError)) for e in chain):
+        return "timed_out"
+    return None
 
 
 def _found(record: dict):
@@ -1443,21 +1460,7 @@ FIND_INTERVAL = 3
 # asking its owner answers well inside it).
 APPROVAL_NOTICE_AFTER = 5
 _TOLD: set = set()
-# What a terminal must never be sent, from any source: C0 controls but the line
-# break, DEL, C1 controls, and the bidirectional controls (they can hide or
-# reorder what follows them).
-_NOT_FOR_TERMINAL = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f"
-                               "\u202a-\u202e\u2066-\u2069]")
-
-
-def terminal_text(text) -> str:
-    """``text`` as it may reach a terminal: every control character removed."""
-    return _NOT_FOR_TERMINAL.sub("", str(text))
-
-
-def tell(line, stream=None) -> None:
-    """The one writer of the helper's lines to the terminal (stderr by default)."""
-    print(terminal_text(line), file=stream or sys.stderr, flush=True)
+tell = say      # the helper's voice: lib.channels.say, one message one line
 
 
 def _say(record: dict, kind: str, line: str) -> None:
@@ -1473,7 +1476,8 @@ def _say_waiting(record: dict, look: str = LOOK_NOT) -> None:
     until = words(HELPER, "keeps_looking", _when(record["expires_at"]), cap=False)
     if look == LISTS_UNKNOWN and _found(record) is None:
         from lib.metanet import wallet_url
-        form = "unreachable" if record.get("wallet_refused_connection") else "not_askable"
+        form = {"refused": "unreachable", "timed_out": "timed_out"}.get(
+            record.get("wallet_connect"), "not_askable")
         _say(record, "unreachable",
              f"{words(WALLET, form, (wallet_url(), time.time()))}; {until}.")
     elif look in (LISTS_UNSENT, LISTS_UNKNOWN) and _found(record) == LISTS_UNSENT:
@@ -1504,6 +1508,10 @@ def _undelivered(record: dict, path: Path, why: str, look: str = LOOK_NOT,
         record["undelivered_why"] = why
         if detail:
             record["undelivered_detail"] = detail[:300]
+    elif why != record["undelivered_why"]:     # a newer reason is kept beside the first
+        record["undelivered_later_why"] = why
+        if detail:
+            record["undelivered_later_detail"] = detail[:300]
     record["UNDELIVERED"] = True
     record.setdefault("undelivered_at", time.time())
     sentence = _money(record, look)
@@ -1862,6 +1870,14 @@ LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LISTS_UNKNOWN = "sent", "unsent", "noth
 SERVED_STATES = ("delivered", "refunded", "wallet-refused", NO_PAYMENT_STATE)
 
 
+def _status_word(status):
+    """A wallet's status for a sentence: a BRC-100 status word as it is, anything else
+    the wallet's own words (Outside, quoted)."""
+    known = (*_SPENT_STATUSES, "unsigned", "unprocessed", "nosend", "nonfinal", "failed",
+             "gone", "unknown")
+    return raw(status) if status in known else outside(status)
+
+
 def _status_class(status) -> str:
     """A listed action's status: sent; unsent (held, it may yet be sent); or
     nothing (failed: the wallet will never send it)."""
@@ -2011,7 +2027,6 @@ _LISTED = {LISTS_SENT: LISTS_SENT, LISTS_UNSENT: LISTS_UNSENT, LISTS_NOTHING: LI
 # Why a payment the wallet listed as sent was not presented: the record's
 # ``undelivered_why``, one form each (not_had is the public source's word).
 WHY_FORMS = ("late", "quote_ended", "not_had", "source_refused", "tx_refused", "fetch_late")
-QUOTE_LIMIT = 200
 
 
 class History(NamedTuple):
@@ -2083,14 +2098,14 @@ def _history(record: dict, asked_at: float | None = None) -> History:
     else:
         kind = {LISTS_SENT: "sent", LISTS_UNSENT: "unsent", LISTS_NOTHING: "gone",
                 None: "none"}[_found(record)]
-    said = " ".join(str(x) for x in (record.get("server_status"), record.get("server_code"),
-                                      record.get("server_message")) if x)
+    said = " ".join(str(raw(x)) for x in (record.get("server_status"), record.get("server_code"),
+                                           record.get("server_message")) if x)
     expires_at = record.get("expires_at")
     why = record.get("undelivered_why")
     routes = record.get("door_routes") or {}
     return History(
-        kind=kind, txid=record["txid"] if valid_txid(record.get("txid")) else "",
-        status=record.get("wallet_status"), seen_at=record.get("wallet_seen_at"),
+        kind=kind, txid=raw(record["txid"]) if valid_txid(record.get("txid")) else "",
+        status=_status_word(record.get("wallet_status")), seen_at=record.get("wallet_seen_at"),
         failed_at=record.get("wallet_failed_at"), call=_wallet_call(record),
         sends=max(record.get("sends", 0) or 0, 1 if door in ("delivered", "refunded") else 0),
         door=door,
@@ -2101,7 +2116,7 @@ def _history(record: dict, asked_at: float | None = None) -> History:
         found=bool(record.get("transaction_source")), lost=bool(record.get("answer_lost")),
         why=(why if why in WHY_FORMS else "undelivered") if why or record.get("UNDELIVERED")
         else None,
-        why_detail=str(record.get("undelivered_detail") or ""),
+        why_detail=str(raw(record.get("undelivered_detail") or "")),
         why_at=record.get("undelivered_at"),
         routes=tuple(routes[key] for key in ("poll_url", "status_url", "owed_url") if key in routes),
         asked_at=asked_at)
@@ -2111,19 +2126,6 @@ def _clock(expires_at: float, now: float) -> str:
     if now < expires_at:
         return CLOCK_OPEN
     return CLOCK_GRACE if now - expires_at < SHEET_GRACE else CLOCK_LATER
-
-
-def _quoted(text, limit: int = QUOTE_LIMIT) -> str:
-    """A source's own words, quoted: on one line, no control characters, no
-    double quote of its own (it cannot close the quote and speak on), cut at
-    ``limit`` characters."""
-    import unicodedata
-    clean = "".join(" " if unicodedata.category(c)[0] in "CZ" and c != " " else c
-                    for c in str(text))
-    clean = " ".join(clean.split()).replace('"', "'")
-    if len(clean) > limit:
-        clean = clean[:limit] + "..."
-    return f'"{clean}"'
 
 
 def _at(seconds) -> str:
@@ -2184,6 +2186,8 @@ MONEY_CLAUSES = {
         # A site's: x is (the wallet's address, when).
         "unreachable": lambda h, x: (f"your wallet at {x[0]} could not be reached ({_at(x[1])}): "
                                      "it refused the connection"),
+        "timed_out": lambda h, x: (f"your wallet at {x[0]} could not be reached ({_at(x[1])}): "
+                                   "it did not answer the connection"),
         "not_askable": lambda h, x: f"your wallet at {x[0]} could not be asked ({_at(x[1])})",
         # x is (the wallet's words, when).
         "error": lambda h, x: f"your wallet answered ({_at(x[1])}): {_quoted(x[0])}",
@@ -2781,48 +2785,3 @@ def _pay_once(method, url, headers, body, payment_req, session, server_base, exp
 
     # 3. The transaction joins the record, renamed by txid (a 64-hex txid only).
     return _present_payment(record, intent_path, payment, max_payment_attempts)
-
-
-# ---------------------------------------------------------------------------
-# CLI smoke test
-# ---------------------------------------------------------------------------
-
-
-if __name__ == "__main__":
-    import sys
-
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format="%(name)s %(levelname)s: %(message)s",
-    )
-
-    # Quick test: parse a mock 402, build a P2PKH script
-    print("=== hash160 test ===")
-    # Known test vector: hash160 of 0x00 should be a specific value
-    test_hash = hash160(b"\x00")
-    print(f"hash160(0x00) = {test_hash.hex()}")
-    assert len(test_hash) == 20
-
-    print("\n=== P2PKH script test ===")
-    # Use a dummy compressed pubkey for testing
-    dummy_pubkey = "02" + "ab" * 32
-    script = build_p2pkh_script(dummy_pubkey)
-    print(f"P2PKH script for {dummy_pubkey[:16]}...: {script}")
-    assert script.startswith("76a914")
-    assert script.endswith("88ac")
-    assert len(script) == 50  # 25 bytes * 2 hex chars
-
-    print("\n=== All local tests passed ===")
-
-    if len(sys.argv) > 2 and sys.argv[1] == "--live":
-        # A real payment to a door you name: python3 -m lib.payment --live <url>
-        door_url = sys.argv[2]
-        print(f"\n=== Live test: paid_request to {door_url} ===")
-        try:
-            resp = paid_request("POST", door_url)
-            print(f"Response: HTTP {resp.status_code}")
-            print(f"Headers: {dict(resp.headers)}")
-            print(f"Body: {resp.text[:500]}")
-        except Exception as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)

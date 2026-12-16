@@ -33,6 +33,7 @@ from lib.auth_request import authenticated_request, AuthRequestError
 from lib.session import load_session, clear_session, clear_all_sessions, Session
 from lib.metanet import get_identity_key, MetaNetClientError
 from lib import registry
+from lib.channels import data, install, one_line, say
 
 # payment.py may not exist yet (built in parallel); import conditionally.
 try:
@@ -52,63 +53,25 @@ log = logging.getLogger("x402-client")
 
 
 # ---------------------------------------------------------------------------
-# Terminal colors (best-effort, no hard dependency)
-# ---------------------------------------------------------------------------
-
-class _Colors:
-    """ANSI colors, disabled if not a TTY or NO_COLOR is set."""
-
-    def __init__(self):
-        use_color = (
-            hasattr(sys.stdout, "isatty")
-            and sys.stdout.isatty()
-            and os.environ.get("NO_COLOR") is None
-            and os.environ.get("TERM") != "dumb"
-        )
-        if use_color:
-            self.BOLD = "\033[1m"
-            self.DIM = "\033[2m"
-            self.GREEN = "\033[32m"
-            self.YELLOW = "\033[33m"
-            self.RED = "\033[31m"
-            self.CYAN = "\033[36m"
-            self.RESET = "\033[0m"
-        else:
-            self.BOLD = ""
-            self.DIM = ""
-            self.GREEN = ""
-            self.YELLOW = ""
-            self.RED = ""
-            self.CYAN = ""
-            self.RESET = ""
-
-
-C = _Colors()
-
-
-# ---------------------------------------------------------------------------
 # Output helpers
 # ---------------------------------------------------------------------------
 
-def _clean(text) -> str:
-    """Text from anywhere, as it may reach the terminal (lib.payment.terminal_text)."""
-    from lib.payment import terminal_text
-    return terminal_text(text)
-
+# Stdout is data (lib.channels.data): the JSON result and the paid body.  Everything
+# the helper says is on stderr (lib.channels.say), one message one line.
 
 def print_err(msg: str):
-    """Print an error message to stderr with color."""
-    print(f"{C.RED}Error:{C.RESET} {_clean(msg)}", file=sys.stderr)
+    """An error, said on stderr."""
+    say(msg, lead="Error: ")
 
 
 def print_header(label: str, value: str):
-    """Print a labeled value."""
-    print(f"  {C.DIM}{_clean(label)}:{C.RESET} {_clean(value)}")
+    """A labeled value, said on stderr."""
+    say(f"{label}: {value}", lead="  ")
 
 
 def print_section(title: str):
-    """Print a section header."""
-    print(f"\n{C.BOLD}{title}{C.RESET}")
+    """A section's title, said on stderr."""
+    say(title)
 
 
 def format_age(seconds: float) -> str:
@@ -136,8 +99,7 @@ def print_session(session: Session):
 def print_response(resp, label: str = "Response"):
     """Print an HTTP response in a clean, readable format."""
     # Status line
-    status_color = C.GREEN if resp.status_code < 400 else C.YELLOW if resp.status_code < 500 else C.RED
-    print(f"\n{C.BOLD}{label}:{C.RESET} {status_color}{resp.status_code} {getattr(resp, 'signature_verdict', 'UNSIGNED')} {_clean(resp.reason)}{C.RESET}")
+    say(f"{label}: {resp.status_code} {getattr(resp, 'signature_verdict', 'UNSIGNED')} {resp.reason}")
 
     # Auth headers (x-bsv-auth-*)
     auth_hdrs = {k: v for k, v in resp.headers.items() if k.lower().startswith("x-bsv-auth-")}
@@ -153,19 +115,16 @@ def print_response(resp, label: str = "Response"):
         for k, v in sorted(pay_hdrs.items()):
             print_header(k, v)
 
-    # Body
+    # Body: on stdout, the one thing a script reads (JSON pretty-printed, else as sent).
     body = resp.text
     if body:
         print_section("Body")
-        # Try to pretty-print JSON
         try:
-            parsed = json.loads(body)
-            print(json.dumps(parsed, indent=2))
+            data(json.loads(body))
         except (json.JSONDecodeError, ValueError):
-            print(_clean(body))
+            data(body)
     else:
-        print_section("Body")
-        print("  (empty)")
+        print_section("Body: (empty)")
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +143,7 @@ def cmd_identity(args):
         )
         return 1
 
-    print(key)
+    data(key)
     return 0
 
 
@@ -192,7 +151,7 @@ def cmd_handshake(args):
     """Perform BRC-31 handshake with a server."""
     server_url = args.server_url.rstrip("/")
 
-    print(f"Performing BRC-31 handshake with {C.CYAN}{server_url}{C.RESET}...")
+    say(f"Performing BRC-31 handshake with {server_url}...")
     try:
         session = do_handshake(server_url)
     except HandshakeError as e:
@@ -205,7 +164,7 @@ def cmd_handshake(args):
         )
         return 1
 
-    print(f"{C.GREEN}Handshake successful.{C.RESET}")
+    say("Handshake successful.")
     print_section("Session")
     print_session(session)
     return 0
@@ -217,17 +176,17 @@ def cmd_session(args):
     if args.clear_all:
         from lib.session import list_session_files
         files = list_session_files()
-        print(f"Sessions to clear: {len(files)}")
+        say(f"Sessions to clear: {len(files)}")
         for path in files:
-            print(path.name)
+            say(path.name)
         if args.dry_run:
-            print("Dry run: no sessions deleted.")
+            say("Dry run: no sessions deleted.")
             return 0
         count = clear_all_sessions()
         if count == 0:
-            print("No stored sessions to clear.")
+            say("No stored sessions to clear.")
         else:
-            print(f"Cleared {count} stored session(s).")
+            say(f"Cleared {count} stored session(s).")
         return 0
 
     if args.dry_run:
@@ -242,9 +201,9 @@ def cmd_session(args):
         server_url = args.server_url.rstrip("/")
         deleted = clear_session(server_url)
         if deleted:
-            print(f"Cleared session for {server_url}.")
+            say(f"Cleared session for {server_url}.")
         else:
-            print(f"No stored session found for {server_url}.")
+            say(f"No stored session found for {server_url}.")
         return 0
 
     # show session
@@ -255,16 +214,15 @@ def cmd_session(args):
     server_url = args.server_url.rstrip("/")
     session = load_session(server_url)
     if session is None:
-        print(f"No stored session for {server_url}.")
-        print(f"Run: python3 cli.py handshake {server_url}")
+        say(f"No stored session for {server_url}.")
+        say(f"Run: python3 cli.py handshake {server_url}")
         return 1
 
     print_section("Stored session")
     print_session(session)
 
-    # Also print as JSON for scripting
-    print_section("JSON")
-    print(json.dumps(session.to_dict(), indent=2))
+    # The session as JSON, for scripting: data, on stdout.
+    data(session.to_dict())
     return 0
 
 
@@ -277,23 +235,18 @@ def cmd_list(args):
         return 1
 
     if not agents:
-        print("No agents found in registry.")
+        say("No agents found in registry.")
         return 0
 
-    # Calculate column widths
-    name_w = max(len(a.get("name", "")) for a in agents)
-    name_w = max(name_w, 4)  # minimum "Name" header width
-    tagline_w = max(len(a.get("tagline", "")) for a in agents)
-    tagline_w = max(tagline_w, 7)  # minimum "Tagline" header width
-
-    # Print table
-    print(f"  {C.BOLD}{'Name':<{name_w}}  {'Tagline':<{tagline_w}}  {'URL'}{C.RESET}")
-    print(f"  {'-' * name_w}  {'-' * tagline_w}  {'-' * 40}")
-    for a in agents:
-        name = a.get("name", "?")
-        tagline = a.get("tagline", "")
-        url = a.get("url", "")
-        print(f"  {C.CYAN}{name:<{name_w}}{C.RESET}  {tagline:<{tagline_w}}  {C.DIM}{url}{C.RESET}")
+    # The table a person reads on stdout: each cell the registry's text, one line, cut.
+    rows = [[one_line(a.get(key, default), 60) for key, default in
+             (("name", "?"), ("tagline", ""), ("url", ""))] for a in agents]
+    name_w = max([4] + [len(r[0]) for r in rows])
+    tagline_w = max([7] + [len(r[1]) for r in rows])
+    data(f"  {'Name':<{name_w}}  {'Tagline':<{tagline_w}}  URL")
+    data(f"  {'-' * name_w}  {'-' * tagline_w}  {'-' * 40}")
+    for name, tagline, url in rows:
+        data(f"  {name:<{name_w}}  {tagline:<{tagline_w}}  {url}")
 
     return 0
 
@@ -310,10 +263,7 @@ def cmd_auth(args):
         print_err(str(e))
         return 1
 
-    print(
-        f"{C.DIM}BRC-31 auth request:{C.RESET} "
-        f"{C.BOLD}{method}{C.RESET} {C.CYAN}{url}{C.RESET}"
-    )
+    say(f"BRC-31 auth request: {method} {url}")
 
     try:
         resp = authenticated_request(
@@ -338,7 +288,7 @@ def cmd_auth(args):
     from lib.refund import import_served_refund
     refund = import_served_refund(resp)
     if refund is not None:
-        print(json.dumps({"refund": refund}, indent=2))
+        data({"refund": refund})
         if not refund.get("accepted"):
             print_err(_import_saved(refund))
             return 1
@@ -365,7 +315,7 @@ def print_payment_outcome(resp) -> int:
     if getattr(resp, "refund_result", None):
         outcome["refund"] = resp.refund_result
     if outcome:
-        print(json.dumps(outcome, indent=2))
+        data(outcome)
     refund = outcome.get("refund")
     if refund and not refund.get("accepted"):
         print_err(_import_saved(refund))
@@ -380,8 +330,8 @@ def print_open_records(method=None, url=None, body=None) -> None:
         notice = open_records_notice(method, url, body)
     except Exception:
         return
-    if notice:
-        print_err(notice)
+    for line in notice.splitlines():
+        print_err(line)
 
 
 def cmd_pay(args):
@@ -407,10 +357,7 @@ def cmd_pay(args):
         print_err(str(e))
         return 1
 
-    print(
-        f"{C.DIM}BRC-31 auth + BRC-29 payment request:{C.RESET} "
-        f"{C.BOLD}{method}{C.RESET} {C.CYAN}{url}{C.RESET}"
-    )
+    say(f"BRC-31 auth + BRC-29 payment request: {method} {url}")
 
     print_open_records(method, url, body)
     try:
@@ -473,9 +420,9 @@ def cmd_upload(args):
         print_err(str(e))
         return 1
 
-    print(json.dumps(result, indent=2))
+    data(result)
     if result.get("publicURL"):
-        print(f"\n{C.BOLD}Public URL:{C.RESET} {C.CYAN}{result['publicURL']}{C.RESET}")
+        say(f"Public URL: {result['publicURL']}")
     return 0
 
 
@@ -651,35 +598,21 @@ def build_parser() -> argparse.ArgumentParser:
 # Main
 # ---------------------------------------------------------------------------
 
-def _clean_log(record: logging.LogRecord) -> bool:
-    record.msg, record.args = _clean(record.getMessage()), None
-    return True
-
-
 def main() -> int:
     """CLI entry point. Returns exit code."""
     parser = build_parser()
     args = parser.parse_args()
 
-    # --- Logging setup ---
+    # --- Logging: one record, one line, through the helper's voice ---
     if args.verbose:
-        logging.basicConfig(
-            level=logging.DEBUG,
-            format="%(name)s %(levelname)s: %(message)s",
-        )
+        install(logging.DEBUG, "%(name)s %(levelname)s: %(message)s")
     else:
-        logging.basicConfig(
-            level=logging.WARNING,
-            format="%(message)s",
-        )
-
-    # Log lines reach the terminal too: through the same rule as every other line.
-    for handler in logging.getLogger().handlers:
-        handler.addFilter(_clean_log)
+        install(logging.WARNING)
 
     # --- Dispatch ---
     if args.command is None:
-        parser.print_help()
+        for line in parser.format_help().splitlines():
+            say(line)
         return 0
 
     dispatch = {
@@ -695,21 +628,19 @@ def main() -> int:
 
     handler = dispatch.get(args.command)
     if handler is None:
-        parser.print_help()
+        for line in parser.format_help().splitlines():
+            say(line)
         return 1
 
     try:
         return handler(args)
     except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
+        say("Interrupted.")
         return 130
     except Exception as e:
-        # Catch-all for unexpected errors
+        # Catch-all for unexpected errors (its traceback is logged under --verbose)
         log.debug("Unexpected error", exc_info=True)
         print_err(f"Unexpected error: {e}")
-        if args.verbose:
-            import traceback
-            traceback.print_exc()
         return 1
 
 

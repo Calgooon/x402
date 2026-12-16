@@ -5,6 +5,7 @@ import base64
 import logging
 import sys
 import time
+from lib.channels import raw
 from lib.metanet import internalize_action
 
 log = logging.getLogger(__name__)
@@ -132,7 +133,7 @@ def save_served_refund(response, refund, failure: str) -> dict:
                      "body": base64.b64encode(response.content).decode("ascii")},
     }
     folder = payment.PENDING_DIR
-    path = folder / f"refund-{refund.txid}.json"
+    path = folder / f"refund-{raw(refund.txid)}.json"     # a checked 64-hex txid: data
     try:
         payment._ensure_dirs()
         payment._save_pending(record, path)

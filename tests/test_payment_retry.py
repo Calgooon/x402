@@ -524,7 +524,7 @@ def test_refund_save_failure_returns_response_and_prints_recovery(server, monkey
     err = capsys.readouterr().err
     assert f"{TXID}.json" in err and '"body"' not in err and "x-bsv-payment" not in err
     # The refund exists only in this answer: the refund itself is printed to import by hand.
-    printed = json.loads(err.split("The refund, to import by hand: ")[1])
+    printed = json.loads(err.split("The refund, to import by hand: ")[1].splitlines()[0])
     assert printed == body["excessRefund"]
     assert len(actions) == 1 and len(calls) == 2
 

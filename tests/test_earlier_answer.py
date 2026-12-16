@@ -277,6 +277,12 @@ LEGACY = [
     ("1.1.7 found sent", dict(BASE_117, state="wallet-answer-lost", wallet_answer="found",
                               txid=TXID, wallet_status="unproven",
                               wallet_error="MetaNet Client request to /createAction timed out.")),
+    # 1.1.7: the same, its quote over and looked at by 1.1.8 (no first-seen time, the
+    # neutral reason).
+    ("1.1.7 found sent, looked at after its quote", dict(
+        BASE_117, state="wallet-answer-lost", wallet_answer="found", txid=TXID,
+        wallet_status="unproven", wallet_seen_at=EXP + 60, UNDELIVERED="said",
+        undelivered_why="quote_ended", undelivered_at=EXP + 60)),
     # 1.1.7: a lost answer, nothing found yet; and one whose wallet could not be asked.
     ("1.1.7 not found yet", dict(BASE_117, state="wallet-answer-lost",
                                  wallet_answer="not-found-yet", wallet_error="timed out")),
@@ -325,3 +331,14 @@ def test_the_readme_table_is_this_table():
     assert [(cell[0], cell[1]) for cell in cells] == [
         (label, f"**{answer.upper()}**") for label, answer, _ in TABLE]
     assert re.search(r"15 minutes", section) and "--pay-again" in section
+
+
+def test_a_1_1_7_found_sent_record_gets_no_first_seen_time_and_the_neutral_reason(monkeypatch):
+    """neon 8 Fix 3: a 1.1.8 look after the quote at a record 1.1.7 found sent."""
+    record = dict(dict(LEGACY)["1.1.7 found sent"])
+    monkeypatch.setattr(payment.time, "time", lambda: EXP + 60)
+    monkeypatch.setattr(payment, "scan_actions_paying", lambda *a, **k: (
+        [{"txid": TXID, "status": "unproven"}], 1, 1))
+    assert payment._wallet_lists(record, 50)[0] == payment.LISTS_SENT
+    assert "wallet_sent_seen_at" not in record
+    assert payment._ended_why(record) == "quote_ended"

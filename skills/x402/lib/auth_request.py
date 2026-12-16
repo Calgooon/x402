@@ -23,13 +23,13 @@ from __future__ import annotations
 
 import logging
 import base64
-import sys
 import time
 import requests as _requests
 from urllib.parse import urlparse
 
 from lib.serialize import serialize_request, serialize_response
 from lib.headers import filter_signable_headers, build_auth_headers
+from lib.channels import outside_response, say
 from lib.metanet import get_identity_key, create_signature, _call
 from lib.nonce import generate_nonce, generate_request_id, nonce_to_base64
 from lib.session import Session, clear_session
@@ -305,8 +305,10 @@ def authenticated_request(
     # it never creates a new payment — it's safe to retry.
     # -----------------------------------------------------------------------
     response.signature_verdict = verify_response(response, session, request_id_bytes)
+    # Verified over its raw bytes; from here every string in it is the door's (Outside).
+    outside_response(response)
     if response.signature_verdict != "signed":
-        print(f"Response: {response.status_code} {response.signature_verdict}", file=sys.stderr)
+        say(f"Response: {response.status_code} {response.signature_verdict}")
 
     if response.status_code == 401 and _allow_session_refresh:
         log.info(

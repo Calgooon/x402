@@ -6,6 +6,8 @@ import time
 
 import requests
 
+from lib.channels import outside, raw
+
 REGISTRY_URL = "https://x402agency.com/.well-known/agents"
 
 _CACHE_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "brc31-sessions")
@@ -47,7 +49,11 @@ def _load_registry() -> dict:
 
 
 def _get_registry() -> dict:
-    """Return the registry, using the cache if fresh enough."""
+    """The registry (its every string an Outside), from the cache if fresh enough."""
+    return outside(_read_registry())
+
+
+def _read_registry() -> dict:
     if os.path.exists(_CACHE_FILE):
         try:
             with open(_CACHE_FILE, "r") as f:
@@ -86,7 +92,7 @@ def resolve(identifier: str) -> str:
 
     for agent in agents:
         if agent.get("name", "").lower() == name.lower():
-            base = agent["url"].rstrip("/")
+            base = raw(agent["url"]).rstrip("/")     # the URL the helper fetches
             if path:
                 return f"{base}/{path}"
             return base
@@ -94,7 +100,7 @@ def resolve(identifier: str) -> str:
     available = [a.get("name", "?") for a in agents]
     raise ValueError(
         f"Agent '{name}' not found in registry. "
-        f"Available: {', '.join(available)}"
+        f"Available: {', '.join(map(str, available))}"
     )
 
 
@@ -116,15 +122,15 @@ def resolve_x402_info(identifier: str) -> str:
     reg = _get_registry()
     for agent in reg.get("agents", []):
         if agent.get("name", "").lower() == name.lower():
-            return agent.get(
+            return raw(agent.get(                   # the URL the helper fetches
                 "x402_info",
-                f"{agent['url'].rstrip('/')}/.well-known/x402-info",
-            )
+                f"{raw(agent['url']).rstrip('/')}/.well-known/x402-info",
+            ))
 
     available = [a.get("name", "?") for a in reg.get("agents", [])]
     raise ValueError(
         f"Agent '{name}' not found in registry. "
-        f"Available: {', '.join(available)}"
+        f"Available: {', '.join(map(str, available))}"
     )
 
 

@@ -19,6 +19,7 @@ import urllib.parse
 import requests
 
 from lib import registry
+from lib.channels import outside, outside_response, raw
 from pathlib import Path
 
 from lib import payment
@@ -47,7 +48,7 @@ def _fetch_manifest(server: str) -> dict | None:
     """
     try:
         info_url = registry.resolve_x402_info(server)
-        resp = requests.get(info_url, timeout=15)
+        resp = outside_response(requests.get(info_url, timeout=15))
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -80,14 +81,14 @@ def _derive_public_url(
         if pattern:
             for placeholder in ("{id}", "{base58id}"):
                 if placeholder in pattern:
-                    return pattern.replace(placeholder, object_key.rsplit("/", 1)[-1])
+                    return outside(pattern).replace(placeholder, object_key.rsplit("/", 1)[-1])
     # 3. Strip the query off the presigned URL. Correct when the storage
     #    endpoint IS the public domain (public storage buckets).
     parsed = urllib.parse.urlparse(upload_url)
     if "r2.cloudflarestorage.com" in parsed.netloc:
         # R2's S3 API host is never public — caller must supply public_base.
         return None
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    return outside(f"{parsed.scheme}://{parsed.netloc}{parsed.path}")   # the door's URL
 
 
 def _after_upload(resp, record_path: Path, host: str) -> str:
@@ -95,6 +96,11 @@ def _after_upload(resp, record_path: Path, host: str) -> str:
     record's money sentence (payment._money, the same function every stop uses),
     so the instruction follows the record's state (a refund, a stop, a resume)."""
     lead = payment.words(payment.DOOR, "upload", (host, resp.status_code, resp.text, time.time()))
+    return _after_payment(lead, record_path)
+
+
+def _after_payment(lead: str, record_path: Path) -> str:
+    """``lead``, then the record's money sentence and the record's path."""
     try:
         record = json.loads(record_path.read_text())
     except (OSError, ValueError):
@@ -154,7 +160,7 @@ def do_upload(
     except Exception as exc:
         raise UploadError(f"/upload returned non-JSON: {payment._quoted(resp.text)}") from exc
 
-    upload_url = j.get("uploadURL")
+    upload_url = raw(j.get("uploadURL"))       # the URL the helper PUTs to: data
     if not upload_url:
         raise UploadError(f"/upload response missing uploadURL: {payment._quoted(json.dumps(j))}")
     required_headers = j.get("requiredHeaders") or {}
@@ -164,13 +170,14 @@ def do_upload(
     # ── Step 2: PUT the bytes straight to the presigned storage URL ───────────
     # requiredHeaders are part of the storage signature and MUST be sent
     # verbatim. Content-Type is unsigned but sets the served MIME type.
-    put_headers = dict(required_headers)
+    put_headers = {raw(k): raw(v) for k, v in required_headers.items()}   # sent, not shown
     put_headers["Content-Type"] = content_type
-    put = requests.put(upload_url, data=data, headers=put_headers, timeout=180)
+    put = outside_response(requests.put(upload_url, data=data, headers=put_headers, timeout=180))
     if put.status_code not in (200, 201):
-        raise UploadError(
-            f"PUT to storage failed: HTTP {put.status_code}: {payment._quoted(put.text)}"
-        )
+        failed = f"PUT to storage failed: HTTP {put.status_code}: {put.text}"
+        if record:              # the payment was presented and answered: what to do follows it
+            raise UploadError(_after_payment(failed, Path(record)))
+        raise UploadError(failed)
 
     # ── Step 3: derive (and optionally verify) the public URL ─────────────────
     manifest = _fetch_manifest(server)
@@ -196,7 +203,7 @@ def do_upload(
         )
     elif verify:
         try:
-            g = requests.get(public_url, timeout=25)
+            g = requests.get(raw(public_url), timeout=25)    # fetched, not shown
             result["verified"] = g.status_code == 200
             result["verifyStatus"] = g.status_code
         except Exception as exc:  # noqa: BLE001 - report, don't crash

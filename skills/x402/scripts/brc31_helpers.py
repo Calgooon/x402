@@ -51,12 +51,13 @@ from lib.payment import paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
+from lib.channels import data, install, outside_response, say
 
 
 def discover(manifest_url):
     """Fetch an x402-info manifest from a URL. Returns parsed JSON or error."""
     try:
-        resp = _requests.get(manifest_url, timeout=10)
+        resp = outside_response(_requests.get(manifest_url, timeout=10))
         if resp.status_code == 200:
             info = resp.json()
             # Annotate with refund summary for display
@@ -93,30 +94,36 @@ def _pay_from_args():
     return paid_request(method, url, body=body, pay_again=pay_again)
 
 
+def _usage():
+    for line in __doc__.splitlines():
+        say(line)
+
+
 def main():
+    install()                   # its log records: one line each, through the helper's voice
     if len(sys.argv) < 2:
-        print(__doc__)
+        _usage()
         sys.exit(1)
 
     cmd = sys.argv[1]
 
     if cmd == "list":
         agents = registry.list_agents()
-        print(json.dumps(agents, indent=2))
+        data(agents)
 
     elif cmd == "identity":
-        print(get_identity_key())
+        data(get_identity_key())
 
     elif cmd == "discover":
         identifier = sys.argv[2]
         x402_url = registry.resolve_x402_info(identifier)
         result = discover(x402_url)
-        print(json.dumps(result, indent=2))
+        data(result)
 
     elif cmd == "handshake":
         url = sys.argv[2]
         session = do_handshake(url)
-        print(json.dumps(session.to_dict(), indent=2))
+        data(session.to_dict())
 
     elif cmd == "session":
         from cli import build_parser, cmd_session
@@ -139,12 +146,12 @@ def main():
         refund = import_served_refund(resp)
         if refund is not None:
             result["refund"] = refund
-        print(json.dumps(result, indent=2))
+        data(result)
         if resp.signature_verdict != "signed" or (refund is not None and not refund.get("accepted")):
             sys.exit(1)
 
     elif cmd == "import-refund":
-        print(json.dumps(import_refund(sys.argv[2]), indent=2))
+        data(import_refund(sys.argv[2]))
 
     elif cmd in ("pay", "retry-payment"):
         if cmd == "retry-payment":
@@ -160,7 +167,7 @@ def main():
                     break
                 if a == "--sign-multipart":
                     if i + 1 >= len(rest):
-                        print("--sign-multipart needs a form: off, on or auto", file=sys.stderr)
+                        say("--sign-multipart needs a form: off, on or auto")
                         sys.exit(2)
                     form = rest[i + 1]
                     rest = rest[:i] + rest[i + 2:]
@@ -175,8 +182,8 @@ def main():
             from lib.payment import open_records_notice
             method, url, body, _ = _pay_args()
             notice = open_records_notice(method, url, body)
-            if notice:
-                print(notice, file=sys.stderr)
+            for line in notice.splitlines():
+                say(line)
             resp = _pay_from_args()
         result = {
             "status": resp.status_code,
@@ -189,7 +196,7 @@ def main():
         if hasattr(resp, "payment_state"):
             result["payment"] = resp.payment_state
         if resp.signature_verdict != "signed":
-            print(json.dumps(result, indent=2))
+            data(result)
             sys.exit(1)
         # Parse response body once for auto-detection
         body_parsed = None
@@ -217,7 +224,7 @@ def main():
                         result["pending_action"]["costs"] = costs_data
         except Exception:
             pass
-        print(json.dumps(result, indent=2))
+        data(result)
         if "refund" in result and not result["refund"].get("accepted"):
             # A refund the wallet did not take is saved; its import-refund command is printed.
             sys.exit(1)
@@ -233,15 +240,15 @@ def main():
             public_base = rest[i + 1]
             del rest[i : i + 2]
         if len(rest) < 1:
-            print(json.dumps({"error": "UsageError",
-                              "message": "upload <file> [server] [retention_min] [--public-base URL]"}))
+            data({"error": "UsageError",
+                  "message": "upload <file> [server] [retention_min] [--public-base URL]"})
             sys.exit(1)
         file_path = rest[0]
         server = rest[1] if len(rest) > 1 else DEFAULT_STORAGE_SERVER
         retention = int(rest[2]) if len(rest) > 2 else DEFAULT_RETENTION_MINUTES
         result = do_upload(file_path, server, retention_minutes=retention, public_base=public_base,
                            pay_again=pay_again)
-        print(json.dumps(result, indent=2))
+        data(result)
 
     elif cmd == "execute-action":
         action_json = sys.argv[2]
@@ -254,15 +261,15 @@ def main():
             "labels": action_data.get("labels", ["app:x402"]),
         })
         txid = action_result.get("txid")
-        print(json.dumps({
+        data({
             "txid": txid,
             "inscription_id": f"{txid}_0" if txid else None,
             "description": action_data.get("description"),
-        }, indent=2))
+        })
 
     else:
-        print(f"Unknown command: {cmd}")
-        print(__doc__)
+        say(f"Unknown command: {cmd}")
+        _usage()
         sys.exit(1)
 
 
@@ -275,5 +282,5 @@ if __name__ == "__main__":
         # Emit a clean JSON error instead of a raw traceback so callers
         # (the /x402 skill) can always parse stdout. Common cases: wallet
         # not running, wallet approval timeout, network errors.
-        print(json.dumps({"error": type(e).__name__, "message": str(e)}, indent=2))
+        data({"error": type(e).__name__, "message": str(e)})
         sys.exit(1)

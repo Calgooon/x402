@@ -129,6 +129,8 @@ The `/x402` command is the entry point. You can use it conversationally or with 
 
 Agent names (`banana`, `bsv-storage`, `whisper`, etc.) resolve automatically. Full URLs work too.
 
+Results are on stdout (the JSON result, and a paid response body as the service sent it); everything the helper says is on stderr, one line per message.
+
 ## Examples
 
 ### Generate an image

@@ -23,6 +23,7 @@ All cryptographic operations are delegated to the wallet at `X402_WALLET_URL` (d
 | `metanet.py` | HTTP wrapper for MetaNet Client wallet API (localhost:3321) |
 | `nonce.py` | Nonce and request ID generation (32-byte random, base64 encoding) |
 | `payment.py` | BRC-29 payment construction and 402 auto-retry flow |
+| `channels.py` | The two output channels (`data`: stdout, `say`: stderr, one line a message), the log installer, and `Outside`: a string from a door, wallet, source or registry, quoted wherever it is formatted, raw (`.raw`) as data |
 | `beef.py` | BEEF V1/V2/Atomic reader; checks a found payment's transaction and cuts its Atomic BEEF; the public source |
 | `serialize.py` | Binary serialization/deserialization of BRC-31 request/response payloads |
 | `session.py` | Session persistence to disk (`~/.local/share/brc31-sessions/`) |
