@@ -1203,11 +1203,23 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             late = late_used = True
         late_allowed = False
         started = time.time()
-        # Counted before the send: a send that fails may still have reached the door.
-        record["sends"] = record.get("sends", 0) + 1
+        # Counted, and ON DISK, before the send starts: a send that fails or is
+        # killed may still have reached the door, so a record a kill leaves says
+        # "sent, the door may have taken it"; one killed before this save was
+        # truly never sent.  Every send passes here: the first presentation,
+        # each re-presentation, retry-payment and a found payment.
+        sending = {"sends": record.get("sends", 0) + 1}
         if other_form:
-            record["signing_fallback_used"] = True    # both forms tried, once this goes
-            other_form = False
+            sending["signing_fallback_used"] = True   # both forms tried, once this goes
+        unsaved = _save_or_name(dict(record, **sending), path)
+        if unsaved:
+            message = (f"Payment {record['txid']}: not presented on this try: a send starts only "
+                       f"once the record says so on disk{unsaved}. Nothing was sent on this try. "
+                       f"{_retry_line(record, path)}")
+            log.error(message)
+            raise PaymentError(message)
+        record.update(sending)
+        other_form = False
         try:
             response = authenticated_request(
                 method=record["method"], url=record["url"],

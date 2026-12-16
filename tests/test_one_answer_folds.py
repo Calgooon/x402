@@ -207,20 +207,34 @@ def test_neon_fix2_a_saved_refund_does_not_block(server, net, monkeypatch, impor
 
 
 def test_neon_fix3_two_runs_started_together_make_one_payment(server, net, monkeypatch):
+    """The order is fixed by events, never by time: the first run stops mid-quote
+    holding the request's lock; the second finds that lock held and only then lets
+    the first go on, and waits for it; the first writes its record and reaches the
+    wallet; the second, given the lock, finds the record in flight and pays nothing."""
     outcomes, actions, calls, _, now, _ = server
-    quoted, go_on, approve = threading.Event(), threading.Event(), threading.Event()
+    quoted, go_on = threading.Event(), threading.Event()
+    at_wallet, approve = threading.Event(), threading.Event()
     real_request = requests.request
+    real_acquire = payment._RecordLock.acquire
 
     def request(*args, **kwargs):
         if threading.current_thread().name == "first" and not quoted.is_set():
             quoted.set()
-            go_on.wait(5)                                   # the first run, mid-quote
+            assert go_on.wait(10)                           # the first run, mid-quote
         return real_request(*args, **kwargs)
 
+    def acquire(lock, wait=0):
+        if wait and threading.current_thread() is threading.main_thread():
+            assert not real_acquire(lock)                   # the second run: the first holds it
+            go_on.set()                                     # the first goes on while the second waits
+        return real_acquire(lock, wait)
+
     monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(payment._RecordLock, "acquire", acquire)
 
     def create(now, params):
-        approve.wait(5)                                     # the first run, at the wallet
+        at_wallet.set()
+        assert approve.wait(10)                             # the first run, at the wallet
         txid, bundle, _, _ = _payment_bundle(params["outputs"][0]["lockingScript"])
         monkeypatch.setattr(test_payment_retry, "TXID", txid)
         return FakeResponse(body={"txid": txid, "tx": list(bundle)})
@@ -231,11 +245,11 @@ def test_neon_fix3_two_runs_started_together_make_one_payment(server, net, monke
     first = threading.Thread(name="first", daemon=True, target=lambda: result.update(
         status=payment.paid_request("POST", URL).status_code))
     first.start()
-    assert quoted.wait(5)
-    threading.Timer(0.3, go_on.set).start()                 # the first goes on while the second waits
-    with pytest.raises(payment.PaymentError, match="Another run of this helper"):
+    assert quoted.wait(10)
+    with pytest.raises(payment.PaymentError, match="Another run of this helper is working"):
         payment.paid_request("POST", URL)                    # started in the same second
-    assert len(actions) == 1 and len(calls) == 1
+    assert at_wallet.wait(10)                               # the first's one createAction
+    assert len(actions) == 1 and len(calls) == 1            # the second asked for nothing
     approve.set()
     first.join(10)
     assert result == {"status": 200} and len(actions) == 1
@@ -277,6 +291,66 @@ def test_a_sent_payment_whose_outcome_is_unknown_says_the_door_may_have_taken_it
     words = str(stop.value)
     assert "may have taken it" in words and "not delivered" not in words
     assert len(actions) == 0 and len(calls) == 0
+
+
+def _killed_mid_send(now):
+    raise KeyboardInterrupt                    # killed while the paid send is out
+
+
+def test_a_pay_killed_mid_send_leaves_a_record_that_says_the_door_may_have_taken_it(
+        server, net, monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+    outcomes.append(_killed_mid_send)
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    assert len(calls) == 2                                  # the quote and the paid send
+    path, record = _record()
+    assert record["sends"] == 1                             # on disk before the send started
+    now[0] = record["expires_at"] + 1
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    assert "may have taken it" in words and "never sent" not in words
+    assert len(actions) == 1 and len(calls) == 2
+
+
+def test_a_pay_killed_before_the_send_is_saved_leaves_a_record_that_says_never_sent(
+        server, net, monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+    real_save = payment._save_or_name
+
+    def killed_at_the_save(record, path):
+        if record.get("sends"):
+            raise KeyboardInterrupt                         # killed before the send is on disk
+        return real_save(record, path)
+
+    monkeypatch.setattr(payment, "_save_or_name", killed_at_the_save)
+    outcomes.append(OK)
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    assert len(calls) == 1 and outcomes == [OK]             # the quote only: nothing sent
+    monkeypatch.setattr(payment, "_save_or_name", real_save)
+    path, record = _record()
+    assert record.get("sends", 0) == 0
+    now[0] = record["expires_at"] + 1
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    assert "never sent" in words and "may have taken it" not in words
+    assert len(actions) == 1 and len(calls) == 1
+
+
+def test_a_send_whose_record_cannot_be_written_is_not_sent(server, net, monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+    real_save = payment._save_or_name
+    monkeypatch.setattr(payment, "_save_or_name", lambda record, path: (
+        " (the record could not be written)" if record.get("sends") else real_save(record, path)))
+    outcomes.append(OK)
+    with pytest.raises(payment.PaymentError, match="Nothing was sent on this try") as stop:
+        payment.paid_request("POST", URL)
+    assert "retry-payment" in str(stop.value)
+    assert len(calls) == 1 and len(actions) == 1 and outcomes == [OK]
+    assert _record()[1].get("sends", 0) == 0
 
 
 def test_the_notice_skips_bought_again_and_undelivered_records(server):
