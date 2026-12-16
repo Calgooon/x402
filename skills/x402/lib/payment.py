@@ -1377,9 +1377,6 @@ def _send_pending(record: dict, path: Path, max_retries: int,
 
 # A listed action in one of these the wallet has sent: its coins are spent.
 _SPENT_STATUSES = {"completed", "unproven", "sending"}
-# One in these the wallet holds and has NOT sent (BRC-100 action statuses):
-# nothing is paid yet, and the coins it would spend are held by the wallet.
-_UNSENT_STATUSES = {"unprocessed", "unsigned", "nosend"}
 
 
 def _unsent_line(record: dict) -> str:
@@ -1390,51 +1387,79 @@ def _unsent_line(record: dict) -> str:
             "the helper never presents a payment the wallet has not sent")
 
 
-def _ask_wallet(record: dict, answered: bool = False, window: int = WALLET_LOOKBACK) -> str:
-    """Ask the wallet (listActions, matched by the payee script) what it did. Read-only.
+def _wallet_lists(record: dict, window: int) -> tuple[str, str]:
+    """What the wallet lists now for the record's payee script, in one word, and
+    for the sentences how deep it read (or why it could not be asked).  The one
+    place an action's status is read; every reader of listActions comes here.
 
-    Updates ``record`` and returns one line saying what is known.  A record
-    that already says ``found`` is never downgraded by a later miss.
+    LISTS_SENT or LISTS_UNSENT: such an action is listed, and becomes the
+    record's finding (its txid and status).  LISTS_NOTHING: no action, or only
+    failed ones (a failed action will never be sent).  LISTS_UNKNOWN: the
+    wallet could not be asked.  Neither of the last two changes a finding, and
+    a finding of a sent payment is never replaced by a later listing: its
+    coins are spent and the door may hold it, so a wallet that later lists it
+    failed, or a read that does not reach it, does not make it unpaid.
     """
     try:
         actions, total, depth = scan_actions_paying(
             record["locking_script"], window, record.get("wallet_total"))
     except Exception as exc:
         record.update(wallet_asked_at=time.time())
-        if record.get("wallet_answer") == "found":
-            return (f"the wallet could not be asked again ({type(exc).__name__}); an earlier "
-                    f"lookup found payment {record.get('txid')} (status {record.get('wallet_status')})")
-        record.update(wallet_answer="unavailable")
-        return (f"the wallet could not be asked what it did ({type(exc).__name__}); "
-                "whether it made this payment is UNKNOWN; do not pay again for this request")
+        return LISTS_UNKNOWN, type(exc).__name__
     record.update(wallet_asked_at=time.time())
     record.setdefault("wallet_total", total)
-    if not actions:
-        where = f"among the wallet's {depth} newest actions (read from both ends of its list)"
+    where = f"among the wallet's {depth} newest actions (read from both ends of its list)"
+    classes = [_status_class(action.get("status", "unknown")) for action in actions]
+    for listed in (LISTS_SENT, LISTS_UNSENT):
+        if listed in classes:
+            if not (listed != LISTS_SENT and _found(record) == LISTS_SENT):
+                action = actions[classes.index(listed)]
+                record.update(wallet_answer="found", txid=action.get("txid"),
+                              wallet_status=action.get("status", "unknown"),
+                              wallet_actions=len(actions))
+            return listed, where
+    return LISTS_NOTHING, where
+
+
+def _found(record: dict):
+    """What the record's finding says the wallet listed: LISTS_SENT, LISTS_UNSENT, or None."""
+    if record.get("wallet_answer") != "found":
+        return None
+    return _status_class(record.get("wallet_status"))
+
+
+def _ask_wallet(record: dict, answered: bool = False, window: int = WALLET_LOOKBACK) -> str:
+    """Ask the wallet (listActions, matched by the payee script) what it did. Read-only.
+
+    Updates ``record`` and returns one line saying what is known.  A record
+    that already says ``found`` is never downgraded by a later miss.
+    """
+    listed, how = _wallet_lists(record, window)
+    if listed == LISTS_UNKNOWN:
+        if record.get("wallet_answer") == "found":
+            return (f"the wallet could not be asked again ({how}); an earlier "
+                    f"lookup found payment {record.get('txid')} (status {record.get('wallet_status')})")
+        record.update(wallet_answer="unavailable")
+        return (f"the wallet could not be asked what it did ({how}); "
+                "whether it made this payment is UNKNOWN; do not pay again for this request")
+    if listed == LISTS_NOTHING:
         if record.get("wallet_answer") == "found":
             return (f"an earlier lookup found payment {record.get('txid')} (status "
-                    f"{record.get('wallet_status')}); this lookup did not see it again {where}, "
-                    "and the earlier finding stands")
+                    f"{record.get('wallet_status')}); this lookup did not list it as sent or "
+                    f"held {how}, and the earlier finding stands")
         if answered:
             record.update(wallet_answer="none")
-            return f"no action pays this payment's script {where}: it made no payment"
+            return f"no action pays this payment's script {how}: it made no payment"
         record.update(wallet_answer="not-found-yet")
-        return (f"not found {where} YET; the wallet may still be completing it (an approval "
+        return (f"not found {how} YET; the wallet may still be completing it (an approval "
                 "prompt may be on screen). Do not pay again: approve or reject in the wallet, "
                 "then run retry-payment on this record")
-    classes = [_status_class(action.get("status", "unknown")) for action in actions]
-    action = actions[min(range(len(actions)), key=lambda at: (LISTS_SENT, LISTS_UNSENT,
-                                                              LISTS_NOTHING).index(classes[at]))]
-    txid = action.get("txid")
-    status = action.get("status", "unknown")
-    record.update(wallet_answer="found", txid=txid, wallet_status=status,
-                  wallet_actions=len(actions))
-    if _status_class(status) == LISTS_UNSENT:
+    if _found(record) == LISTS_UNSENT:
         return _unsent_line(record)
-    spent = ("its inputs are spent and the payment output pays the door's derived key"
-             if status in _SPENT_STATUSES else "it was not broadcast")
-    return (f"the wallet made payment {txid} (status {status}; {spent}), but its answer was lost "
-            "before the transaction reached the helper, so it was never presented to the door")
+    return (f"the wallet made payment {record.get('txid')} (status {record.get('wallet_status')}; "
+            "its inputs are spent and the payment output pays the door's derived key), but its "
+            "answer was lost before the transaction reached the helper, so it was never "
+            "presented to the door")
 
 
 # While a wallet may be showing its owner an approval sheet, the helper waits
@@ -1469,7 +1494,7 @@ def _say_waiting(record: dict) -> None:
         from lib.metanet import wallet_url
         _say(record, "unreachable", f"Your wallet at {wallet_url()} is unreachable (it dropped "
              f"or refused the connection); {until}.")
-    elif record.get("wallet_answer") == "found" and record.get("wallet_status") in _UNSENT_STATUSES:
+    elif _found(record) == LISTS_UNSENT:
         held = f"payment {record['txid']}" if valid_txid(record.get("txid")) else "a payment"
         _say(record, "unsent", f"Your wallet holds {held} but has not sent it (status "
              f"{record.get('wallet_status')}); {until}.")
@@ -1523,6 +1548,11 @@ def _present_payment(record: dict, intent_path: Path, payment: Payment,
             payment_json, body, headers.get("content-type"))
     else:
         headers["x-bsv-payment"] = payment_json
+    # From here the record answers by what was sent: a sentence written while no
+    # transaction could be had (UNDELIVERED, "nothing to run again") is no longer
+    # true, and earlier_answer never sees UNDELIVERED with a transaction.
+    record.pop("UNDELIVERED", None)
+    record.pop("recovery_message", None)
     record.update({
         "txid": payment.txid, "payment": payment, "state": "presenting",
         "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
@@ -1603,8 +1633,7 @@ def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
     _save_or_name(record, path)
 
     def sent() -> bool:
-        return (record.get("wallet_answer") == "found"
-                and _status_class(record.get("wallet_status")) == LISTS_SENT)
+        return _found(record) == LISTS_SENT
 
     while wait and not sent() and time.time() + FIND_INTERVAL < record["expires_at"]:
         _say_waiting(record)
@@ -1632,15 +1661,13 @@ def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
         if why in ("unsent", "unsent-unknown", "unknown"):
             raise PaymentError(f"Request {record['request_id']}: {_stop_sentence(record, why, path)} "
                                f"Nothing was presented. Record: {path}.")
-    if (record.get("wallet_answer") == "found" and valid_txid(record.get("txid"))
-            and _status_class(record.get("wallet_status")) == LISTS_SENT):
+    if _found(record) == LISTS_SENT and valid_txid(record.get("txid")):
         # The txid is on disk before anything is fetched.
         _save_or_name(record, path)
         _say(record, "found", f"The wallet's answer was lost; found payment {record['txid']}; "
              "presenting it.")
         return _present_found(record, path, max_attempts)
-    if (record.get("wallet_answer") == "found"
-            and _status_class(record.get("wallet_status")) == LISTS_UNSENT):
+    if _found(record) == LISTS_UNSENT:
         message = (f"Request {record['request_id']}: {_unsent_line(record)}. Nothing was "
                    "presented, and the wallet will not be asked to pay again for this request.")
         unsaved = _save_or_name(record, path)
@@ -1898,8 +1925,7 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
         return RESUME, "open"
     if record.get("UNDELIVERED"):
         return STOP, "undelivered"
-    seen = (_status_class(record.get("wallet_status"))
-            if record.get("wallet_answer") == "found" else None)
+    seen = _found(record)
     if seen == LISTS_SENT:
         return (RESUME, "open") if quote_open else (STOP, "found-sent")
     call = _wallet_call(record)
@@ -1923,26 +1949,9 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
 
 
 def _lists_now(record: dict) -> str:
-    """Read the wallet as deep as it allows for the record's payee script. A
-    sent or unsent payment it lists is kept in the record (its txid)."""
-    from lib.metanet import SCAN_CAP, scan_actions_paying
-    try:
-        actions, total, _ = scan_actions_paying(
-            record["locking_script"], SCAN_CAP, record.get("wallet_total"))
-    except Exception:
-        record["wallet_asked_at"] = time.time()
-        return LISTS_UNKNOWN
-    record.update(wallet_asked_at=time.time())
-    record.setdefault("wallet_total", total)
-    classes = [_status_class(action.get("status", "unknown")) for action in actions]
-    for wanted in (LISTS_SENT, LISTS_UNSENT):
-        if wanted in classes:
-            action = actions[classes.index(wanted)]
-            record.update(wallet_answer="found", txid=action.get("txid"),
-                          wallet_status=action.get("status", "unknown"),
-                          wallet_actions=len(actions))
-            return wanted
-    return LISTS_NOTHING
+    """What the wallet lists now for the record's payee script, read as deep as it allows."""
+    from lib.metanet import SCAN_CAP
+    return _wallet_lists(record, SCAN_CAP)[0]
 
 
 def _named(record: dict) -> str:

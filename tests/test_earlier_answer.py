@@ -5,8 +5,9 @@ IGNORE.  This file enumerates every combination of the record members the
 helper itself writes and that the function reads, crossed with the clock and
 with what the wallet lists now; drops the families the helper can never write
 (each with its reason); and asserts the ONE answer a table written by hand
-from the rule gives.  Records written by 1.1.7 and 1.1.5 are rows of the same
-table, and README's table is checked against it, row for row.
+from the rule gives.  Records written by 1.1.7, 1.1.5 and 1.1.4, and refund.py's
+unimported refund, are rows of the same table, and README's table is checked
+against it, row for row.
 """
 from __future__ import annotations
 import itertools
@@ -75,13 +76,18 @@ IMPOSSIBLE = [
      lambda f: f["payment"] and f["wallet"] is not None
      and not (_listed(f) == "sent" and f["wallet"][2] == TXID)),
     ("sends, or a saved refund, on a record with no transaction: both are written by "
-     "_send_pending only",
-     lambda f: not f["payment"] and (f["sends"] or f["refund"])),
+     "_send_pending only (refund.py's own record of a served refund, refund-not-imported, is "
+     "a row: LEGACY below)",
+     lambda f: not f["payment"] and (f["sends"] or f["refund"])
+     and f["state"] != "refund-not-imported"),
     ("a saved refund with no send, or outside presenting: it is saved from a door's answer "
-     "to a send, while the record is presenting, and retry-payment refuses such a record",
-     lambda f: f["refund"] and (not f["sends"] or f["state"] not in (None, "presenting"))),
-    ("UNDELIVERED with a transaction, or without a found sent payment and its txid: "
-     "_undelivered is written only for such a payment, before any transaction joins",
+     "to a send, while the record is presenting, and retry-payment refuses such a record "
+     "(a record with no state is 1.1.4's, which counted no sends: a row)",
+     lambda f: f["refund"] and f["state"] is not None and f["state"] != "refund-not-imported"
+     and (not f["sends"] or f["state"] != "presenting")),
+    ("UNDELIVERED with a transaction: _present_payment removes UNDELIVERED when the "
+     "transaction joins (test_review3_fix1_...); or without a found sent payment and its "
+     "txid: _undelivered is written only for such a payment",
      lambda f: f["undelivered"] and (f["payment"] or not (
          _listed(f) == "sent" and f["wallet"][2] == TXID))),
     ("wallet_answer none in pending/: it is written only by a read that closes the record "
@@ -239,7 +245,7 @@ def test_every_state_has_one_answer_from_the_table():
     assert all(by_family.values()), [reason for reason, n in by_family.items() if not n]
 
 
-# --- records written by 1.1.7 and 1.1.5, as their tests wrote them, are rows too ---
+# --- records written by 1.1.7, 1.1.5, 1.1.4 and refund.py, as they wrote them, are rows too ---
 
 def _features(record: dict, clock: str, now: str) -> dict:
     """A record's members, read as the table reads them."""
@@ -287,6 +293,15 @@ LEGACY = [
     # 1.1.4: no state at all.
     ("1.1.4 no state", {"url": "https://door.test/x", "txid": TXID, "expires_at": EXP,
                         "payment": {"transaction": "AQID"}}),
+    # 1.1.4: a saved refund (no state, no sends: 1.1.4 counted none).
+    ("1.1.4 saved refund", {"url": "https://door.test/x", "txid": TXID, "expires_at": EXP,
+                            "payment": {"transaction": "AQID"},
+                            "response": {"status": 200, "headers": {}, "body": ""}}),
+    # refund.py: a served refund the wallet did not take (save_served_refund).
+    ("refund not imported", {"state": "refund-not-imported", "refund_txid": TXID,
+                             "satoshis": 5, "identity_key": "02" + "aa" * 32,
+                             "url": "https://door.test/x",
+                             "response": {"status": 200, "body": ""}}),
 ]
 
 

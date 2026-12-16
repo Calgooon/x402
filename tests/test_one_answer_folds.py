@@ -359,3 +359,120 @@ def test_a_dropped_connection_is_no_answer():
     from lib import metanet
     assert not metanet._never_connected(requests.ConnectionError("connection reset"))
     assert metanet._never_connected(requests.ConnectTimeout("connect timed out"))
+
+
+# --- the two reads of d438bdb ---
+
+def _failed_listing(now, acts):
+    """The wallet lists the request's action as failed (no txid): it made nothing."""
+    if not acts:
+        return 0, []
+    script = acts[0]["outputs"][0]["lockingScript"]
+    return 1, [{"txid": "", "status": "failed", "outputs": [{"lockingScript": script}]}]
+
+
+def test_neon3_fix1_a_refusal_the_wallet_lists_as_failed_is_closed_as_refused(server, net,
+                                                                              monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+
+    def refuse(now, params):
+        return FakeResponse(400, {"message": "the owner said no"})
+
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, refuse), _failed_listing)
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    assert "made no payment" in words and "made payment" not in words
+    assert list(payment.PENDING_DIR.glob("*.json")) == []
+    [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))
+    assert json.loads(closed.read_text())["state"] == "wallet-refused"
+    calls.clear()
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 2
+
+
+def test_neon3_fix1_a_lost_answer_listed_only_as_failed_is_not_a_payment_made(server, net,
+                                                                              monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+
+    def lost(now, params):
+        raise requests.ReadTimeout("lost")
+
+    _wallet(monkeypatch, server, lost, _failed_listing)
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    assert "made payment" not in str(stop.value)
+    [path] = list(payment.PENDING_DIR.glob("*.json"))
+    record = json.loads(path.read_text())
+    assert record["wallet_answer"] != "found" and "wallet_status" not in record
+    assert len(actions) == 1 and len(calls) == 1
+
+
+@pytest.mark.parametrize("later", ["failed", "unsigned"])
+def test_an_earlier_sent_finding_is_kept_whatever_a_later_listing_shows(monkeypatch, later):
+    """A sent payment's coins are spent and the door may hold it: a later listing
+    of the same script that shows it failed or held does not make it unpaid."""
+    record = {"locking_script": "76a914" + "22" * 20 + "88ac", "wallet_answer": "found",
+              "wallet_status": "unproven", "txid": "ab" * 32}
+    monkeypatch.setattr(payment, "scan_actions_paying",
+                        lambda *a, **k: ([{"txid": "", "status": later}], 1, 1))
+    payment._ask_wallet(dict(record))
+    for read in (payment._ask_wallet, payment._lists_now):
+        after = dict(record)
+        read(after)
+        assert (after["wallet_answer"], after["wallet_status"], after["txid"]) == (
+            "found", "unproven", "ab" * 32)
+    assert payment._lists_now(dict(record)) == (
+        payment.LISTS_NOTHING if later == "failed" else payment.LISTS_UNSENT)
+
+
+def test_review3_fix1_a_payment_presented_after_undelivered_answers_by_what_was_sent(
+        server, net, monkeypatch):
+    """Lost answer; the explorer's answer refused inside the quote (UNDELIVERED);
+    retry-payment by hand; the explorer answers; the send is killed.  No save
+    ever holds UNDELIVERED with a transaction; the record answers RESUME while
+    the quote is open and the sent-unsettled sentence after it."""
+    outcomes, actions, calls, _, now, _ = server
+    made = {}
+    build = _make(monkeypatch, net, made)
+    real_save = payment._save_pending
+
+    def save(record, *args, **kwargs):
+        assert not ("UNDELIVERED" in record and "payment" in record), record
+        return real_save(record, *args, **kwargs)
+
+    monkeypatch.setattr(payment, "_save_pending", save)
+
+    def lost(now, params):
+        build(params["outputs"][0]["lockingScript"])
+        raise requests.ReadTimeout("lost")
+
+    limit = beef.MAX_BEEF_TEXT
+    monkeypatch.setattr(beef, "MAX_BEEF_TEXT", 10)          # the explorer's answer refused
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, lost), _found_after(0, made))
+    with pytest.raises(payment.PaymentError, match="was not delivered"):
+        payment.paid_request("POST", URL)
+    [path] = list(payment.PENDING_DIR.glob("*.json"))
+    assert json.loads(path.read_text())["UNDELIVERED"]
+    monkeypatch.setattr(beef, "MAX_BEEF_TEXT", limit)       # the explorer answers this time
+
+    def killed(now):
+        raise KeyboardInterrupt                             # the run is killed mid-send
+    outcomes.append(killed)
+    with pytest.raises(KeyboardInterrupt):
+        payment.retry_payment(path)
+    paid = payment.PENDING_DIR / f"{made['txid']}.json"
+    record = json.loads(paid.read_text())
+    assert "payment" in record and record["state"] == "presenting" and not path.exists()
+    assert "UNDELIVERED" not in record and "recovery_message" not in record
+    assert payment.earlier_answer(record, now[0], lambda: None) == (payment.RESUME, "open")
+    sent = dict(record, sends=1)                            # the send counted, as the reads wrote it
+    late = payment.earlier_answer(sent, record["expires_at"] + 1, lambda: None)
+    assert late == (payment.STOP, "sent-unsettled")
+    words = payment._stop_sentence(sent, late[1], paid)
+    assert "may have taken it" in words and "not delivered" not in words
+    # The next pay, inside the quote, presents the same payment again: served, one payment.
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 1
