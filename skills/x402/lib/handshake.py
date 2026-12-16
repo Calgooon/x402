@@ -50,6 +50,12 @@ class HandshakeError(Exception):
 # ---------------------------------------------------------------------------
 
 
+
+def _quoted_body(resp) -> str:
+    """The server's body, quoted (lib.payment._quoted): its words, never the helper's."""
+    from lib.payment import _quoted
+    return _quoted(resp.text)
+
 def do_handshake(server_url: str) -> Session:
     """Perform a BRC-31 handshake with the server.
 
@@ -132,7 +138,8 @@ def do_handshake(server_url: str) -> Session:
 
     # --- Step 4: check response status ---
     if resp.status_code != 200:
-        body_preview = resp.text[:500] if resp.text else "(empty body)"
+        from lib.payment import _quoted
+        body_preview = _quoted(resp.text) if resp.text else "(empty body)"
         raise HandshakeError(
             f"Handshake failed: server returned HTTP {resp.status_code}. "
             f"Body: {body_preview}"
@@ -261,13 +268,13 @@ def _parse_initial_response(
     if not server_identity_key:
         raise HandshakeError(
             "Server initialResponse is missing the server identity key. "
-            f"Body: {resp.text[:300]}"
+            f"Body: {_quoted_body(resp)}"
         )
     if not server_nonce_b64:
         raise HandshakeError(
             "Server initialResponse is missing the server nonce "
             "(initialNonce). "
-            f"Body: {resp.text[:300]}"
+            f"Body: {_quoted_body(resp)}"
         )
 
     # Verify the server echoed back our nonce (yourNonce should match our

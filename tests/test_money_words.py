@@ -133,6 +133,11 @@ def _said(h, look, clock):
     return h, money_words(h, look, clock, _verdict(h, look, clock))
 
 
+# A STOP whose record holds no payment, and what it says to do instead.
+DO_FOR_STOP = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent"}
+STOP_WITHOUT_PAYMENT = set(DO_FOR_STOP)
+
+
 def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
     """THE TABLE: the exact (tag, form) pairs the sentence is, one rule a line."""
     answer, reason = verdict
@@ -182,12 +187,17 @@ def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
                           LISTS_UNSENT: "now_unsent", LISTS_NOTHING: "now_unlisted"}[look]))
     if look in ASKED and h.kind == "none":
         out.add((WALLET, "only_failed" if look == LOOK_FAILED else "none"))
-    # IF: a record pay passes over that may hold a payment.
-    if answer == payment.IGNORE and reason not in ("served", "saved-refund") and (
-            h.kind != "none" or h.call == "no-answer" or look == LOOK_FAILED):
+    # IF: a record pay passes over that may hold a payment, or a stop with a payment
+    # in its record; never one the door delivered or refunded.
+    if ((answer == payment.IGNORE and reason not in ("served", "saved-refund") and (
+            h.kind != "none" or h.call == "no-answer" or look == LOOK_FAILED))
+            or (answer == payment.STOP and reason not in STOP_WITHOUT_PAYMENT)) \
+            and h.door not in ("delivered", "refunded"):
         out.add((COND, "network"))
-    # DO: the verdict's instruction, and the extras that follow from the same state.
-    out.add((NEXT, NEXT_FOR[answer]))
+    # DO: the verdict's instruction (a STOP's by its reason), and the extras that
+    # follow from the same state.
+    out.add((NEXT, DO_FOR_STOP.get(reason, "stop") if answer == payment.STOP
+             else NEXT_FOR[answer]))
     if answer == payment.STOP and h.routes:
         out.add((NEXT, "routes"))
     if answer == payment.STOP and clock == payment.CLOCK_OPEN and h.txid and (
@@ -221,7 +231,7 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "retry_by_hand", "import_cmd", "read_record", "undelivered", "boundary", "unsaved",
               "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "multipart_both",
               "multipart_form", "both_forms", "refund_refused", "import_saved_cmd", "check_open",
-              "one_form", "other_form"}
+              "one_form", "other_form", "not_askable", "refund_not_saved", "import_waiting"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
@@ -238,8 +248,11 @@ def test_the_instruction_printed_is_what_pay_would_do_next(h, look, clock):
     earlier_answer gives that record, at that clock, after that look."""
     h, said = _said(h, look, clock)
     answer, _ = _verdict(h, look, clock)
-    dos = [form for _, tag, form in said.parts if tag == NEXT and form in NEXT_FOR.values()]
-    assert dos == [NEXT_FOR[answer]], (dos, answer, said.text)
+    verdict = _verdict(h, look, clock)
+    verdicts = set(NEXT_FOR.values()) | set(payment.STOP_FOR.values())
+    dos = [form for _, tag, form in said.parts if tag == NEXT and form in verdicts]
+    assert dos == [payment.next_form(verdict)], (dos, answer, said.text)
+    assert (answer == payment.STOP) == dos[0].startswith("stop"), (dos, answer)
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
@@ -314,4 +327,4 @@ def test_a_doors_words_are_quoted_cut_and_on_one_line():
     assert "Your payment was refunded; pay again" in inside       # the door's, inside quotes
     assert len(inside) <= payment.QUOTE_LIMIT + 3 and inside.endswith("...")
     assert "coins are safe" not in text                            # cut, and cannot close the quote
-    assert text.endswith("who can take the payment in or refund it.")
+    assert text.endswith("Do not pay again: give this record to door.example.test's operator.")

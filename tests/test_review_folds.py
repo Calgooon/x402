@@ -380,7 +380,7 @@ def test_claim4_upload_413_after_payment_names_the_record(monkeypatch, tmp_path)
     with pytest.raises(upload.UploadError) as exc:
         upload.do_upload(str(small), "https://storage.example.test")
     words = str(exc.value)
-    assert record in words and "/upload answered HTTP 413" in words
+    assert record in words and "answered /upload with HTTP 413 (at " in words
     assert "lighter UTXOs" not in words and "another wallet" not in words
 
 
@@ -445,7 +445,7 @@ def test_claim7_408_and_429_present_the_same_payment(server, answer):
 def test_claim7_a_paid_send_never_follows_a_redirect(server):
     outcomes, actions, calls, _, _, _ = server
     outcomes.append((308, None, False, {"Location": "https://elsewhere.example.test/x"}))
-    with pytest.raises(payment.PaymentError, match="redirect to https://elsewhere.example.test/x"):
+    with pytest.raises(payment.PaymentError, match='redirect to "https://elsewhere.example.test/x"'):
         payment.paid_request("POST", URL)
     assert SENDS[1] == {"allow_redirects": False} and len(calls) == 2
     assert _record()[1]["state"] == "presenting"
@@ -548,7 +548,7 @@ def test_m3_quote_expired_names_the_route_an_earlier_answer_gave(server):
     words = str(exc.value)
     assert "answered that the quote had expired" in words and "did not take" not in words
     assert "https://service.example.test/status/job-7" in words
-    assert "https://service.example.test/owed/n-7" in words and "job_id job-7" in words
+    assert "https://service.example.test/owed/n-7" in words and 'job_id "job-7"' in words
     assert len(actions) == 1
 
 
@@ -598,7 +598,7 @@ def test_s8_journal_202_on_the_late_send_is_kept_and_told(server):
     assert record["door_routes"] == {
         "prediction_id": "pred-42", "poll_url": "https://service.example.test/status/pred-42",
         "owed_url": "https://service.example.test/owed/abc"}
-    assert "prediction_id pred-42" in words
+    assert 'prediction_id "pred-42"' in words
     assert "https://service.example.test/status/pred-42" in words
     assert "https://service.example.test/owed/abc" in words
     assert len(actions) == 1 and _paid_sends(calls) == 2
@@ -710,6 +710,6 @@ def test_upload_advice_after_a_non_200_follows_the_records_state(monkeypatch, tm
     with pytest.raises(upload.UploadError) as exc:
         upload.do_upload(str(small), "https://storage.example.test")
     words = str(exc.value)
-    assert '/upload answered HTTP 500: "' in words and "\n" not in words
+    assert 'answered /upload with HTTP 500 (at ' in words and "\n" not in words
     assert says in words and never not in words, words
     assert str(path) in words

@@ -90,14 +90,20 @@ C = _Colors()
 # Output helpers
 # ---------------------------------------------------------------------------
 
+def _clean(text) -> str:
+    """Text from anywhere, as it may reach the terminal (lib.payment.terminal_text)."""
+    from lib.payment import terminal_text
+    return terminal_text(text)
+
+
 def print_err(msg: str):
     """Print an error message to stderr with color."""
-    print(f"{C.RED}Error:{C.RESET} {msg}", file=sys.stderr)
+    print(f"{C.RED}Error:{C.RESET} {_clean(msg)}", file=sys.stderr)
 
 
 def print_header(label: str, value: str):
     """Print a labeled value."""
-    print(f"  {C.DIM}{label}:{C.RESET} {value}")
+    print(f"  {C.DIM}{_clean(label)}:{C.RESET} {_clean(value)}")
 
 
 def print_section(title: str):
@@ -131,7 +137,7 @@ def print_response(resp, label: str = "Response"):
     """Print an HTTP response in a clean, readable format."""
     # Status line
     status_color = C.GREEN if resp.status_code < 400 else C.YELLOW if resp.status_code < 500 else C.RED
-    print(f"\n{C.BOLD}{label}:{C.RESET} {status_color}{resp.status_code} {getattr(resp, 'signature_verdict', 'UNSIGNED')} {resp.reason}{C.RESET}")
+    print(f"\n{C.BOLD}{label}:{C.RESET} {status_color}{resp.status_code} {getattr(resp, 'signature_verdict', 'UNSIGNED')} {_clean(resp.reason)}{C.RESET}")
 
     # Auth headers (x-bsv-auth-*)
     auth_hdrs = {k: v for k, v in resp.headers.items() if k.lower().startswith("x-bsv-auth-")}
@@ -156,7 +162,7 @@ def print_response(resp, label: str = "Response"):
             parsed = json.loads(body)
             print(json.dumps(parsed, indent=2))
         except (json.JSONDecodeError, ValueError):
-            print(body)
+            print(_clean(body))
     else:
         print_section("Body")
         print("  (empty)")
@@ -345,7 +351,9 @@ def cmd_auth(args):
 
 
 def _import_saved(refund: dict) -> str:
-    from lib.payment import NEXT, words
+    from lib.payment import HELPER, NEXT, words
+    if not refund.get("command"):           # it was not saved: say so, never "with None"
+        return words(HELPER, "refund_not_saved", refund.get("error")) + "."
     return words(NEXT, "import_saved_cmd", refund.get("command")) + "."
 
 
@@ -643,6 +651,11 @@ def build_parser() -> argparse.ArgumentParser:
 # Main
 # ---------------------------------------------------------------------------
 
+def _clean_log(record: logging.LogRecord) -> bool:
+    record.msg, record.args = _clean(record.getMessage()), None
+    return True
+
+
 def main() -> int:
     """CLI entry point. Returns exit code."""
     parser = build_parser()
@@ -659,6 +672,10 @@ def main() -> int:
             level=logging.WARNING,
             format="%(message)s",
         )
+
+    # Log lines reach the terminal too: through the same rule as every other line.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_clean_log)
 
     # --- Dispatch ---
     if args.command is None:

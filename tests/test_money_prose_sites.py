@@ -21,7 +21,8 @@ SKILL = ROOT / "skills" / "x402"
 FILES = [SKILL / "lib" / "payment.py", SKILL / "lib" / "upload.py", SKILL / "lib" / "refund.py",
          SKILL / "cli.py", *sorted((SKILL / "scripts").glob("*.py"))]
 MONEY = re.compile(r"(?i)\b(pay|paid|paying|pays|payments?|coins?|sats|refunds?|refunded|money|"
-                   r"operators?|operator's|sent|deliver\w*|held|lost)\b")
+                   r"operators?|operator's|sent|deliver\w*|held|lost|funds?|balances?|charged|credited|"
+                   r"reimburs\w*)\b")
 ALLOWED_FILE = Path(__file__).with_name("money_prose_allowed.json")
 REASONS = {"key", "header", "flag", "log", "help", "table", "label", "command", "error"}
 
@@ -81,3 +82,17 @@ def test_the_scan_fails_on_a_new_flat_sentence_at_a_call_site():
     assert scratch != source
     outside = _outside(path, scratch)
     assert any("the money is not lost" in line for line in outside), outside
+
+
+@pytest.mark.parametrize("sentence", ["Your funds came back.", "Your balance is whole.",
+                                      "You were not charged.", "The door credited you.",
+                                      "The door will reimburse you."])
+def test_the_scan_knows_the_words_a_money_sentence_can_hide_behind(sentence):
+    """The seventh read's sentence ("your funds came back") passed the scan; now it
+    and its kin fail it."""
+    path = SKILL / "lib" / "upload.py"
+    source = path.read_text()
+    site = 'return f"{lead}. {payment._money(record)} Record: {record_path}."'
+    assert site in source
+    scratch = source.replace(site, site[:-1] + f' {sentence}"', 1)
+    assert any(sentence in line for line in _outside(path, scratch))

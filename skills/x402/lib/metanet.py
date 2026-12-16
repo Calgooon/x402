@@ -63,6 +63,12 @@ class MetaNetClientError(Exception):
         self.unreachable = unreachable
 
 
+
+def _quoted(text) -> str:
+    """The wallet's own words, quoted (lib.payment._quoted)."""
+    from lib.payment import _quoted as quoted
+    return quoted(text)
+
 def _never_connected(exc: BaseException) -> bool:
     """The connection was never made (refused, or no answer to the connect)."""
     from urllib3.exceptions import ConnectTimeoutError
@@ -129,22 +135,22 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
     except (json.JSONDecodeError, ValueError) as e:
         raise MetaNetClientError(
             f"MetaNet Client /{method_name} returned invalid JSON "
-            f"(HTTP {resp.status_code}): {resp.text[:200]}"
+            f"(HTTP {resp.status_code}): {_quoted(resp.text)}"
         ) from e
 
     # Check for error responses from the wallet
     if not resp.ok:
-        error_msg = data.get("message") or data.get("error") or resp.text[:200]
+        error_msg = data.get("message") or data.get("error") or resp.text
         raise MetaNetClientError(
             f"MetaNet Client /{method_name} returned HTTP {resp.status_code}: "
-            f"{error_msg}",
+            f"{_quoted(error_msg)}",
             answered=True,
         )
 
     # Some wallet errors come back as 200 with an error field
     if isinstance(data, dict) and data.get("error"):
         raise MetaNetClientError(
-            f"MetaNet Client /{method_name} error: {data['error']}",
+            f"MetaNet Client /{method_name} error: {_quoted(data['error'])}",
             answered=True,
         )
 

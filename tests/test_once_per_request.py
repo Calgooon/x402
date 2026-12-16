@@ -325,8 +325,8 @@ def test_a_wallet_that_drops_the_connection_is_said_unreachable(server, net, mon
     real_post = requests.post
 
     def post(url, **kwargs):
-        if url.endswith("/listActions"):
-            raise requests.ConnectionError("connection refused")
+        if url.endswith("/listActions"):     # as requests raises a refused connect
+            raise requests.ConnectionError(ConnectionRefusedError(61, "Connection refused"))
         return real_post(url, **kwargs)
 
     monkeypatch.setattr(requests, "post", post)

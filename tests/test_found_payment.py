@@ -218,8 +218,9 @@ def test_found_after_the_quote_lapsed_says_one_sentence_and_pays_nothing_more(se
                                "service.example.test as sent (status unproven, asked at ")
     assert "This helper learned of it only after the quote ended" in sentence
     # What to do is pay's verdict: stop, and give the record to the operator.
-    assert sentence.endswith("Do not pay again: give this record to service.example.test's "
-                             "operator, who can take the payment in or refund it.")
+    assert sentence.endswith(f"If the network has payment {made['txid']}, service.example.test's "
+                             "operator can take it in or refund it from this record. Do not pay "
+                             "again: give this record to service.example.test's operator.")
     assert "the money is not lost" not in sentence and "retry-payment" not in sentence
     assert rest == f"{path}."
     assert record["derivationSuffix"] not in words and "test-quote" not in words

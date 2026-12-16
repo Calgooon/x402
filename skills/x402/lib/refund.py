@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import logging
 import sys
+import time
 from lib.metanet import internalize_action
 
 log = logging.getLogger(__name__)
@@ -95,7 +96,7 @@ def import_served_refund(response):
         if result.get("accepted", False):
             return {"processed": True, "accepted": True,
                     "satoshis": refund.satoshis, "txid": refund.txid}
-        failure = payment_words("WALLET", "refund_refused")
+        failure = payment_words("WALLET", "refund_refused", time.time())
     except Exception as exc:
         log.error("Refund %s could not be imported: %s", refund.txid, exc)
         failure = payment_words("HELPER", "refund_failed", type(exc).__name__)
@@ -136,12 +137,12 @@ def save_served_refund(response, refund, failure: str) -> dict:
         payment._ensure_dirs()
         payment._save_pending(record, path)
     except OSError as exc:
-        print(payment_words("HELPER", "refund_unsaved", (path, exc, json.dumps({
+        payment.tell(payment_words("HELPER", "refund_unsaved", (path, exc, json.dumps({
                   "transaction": refund.transaction,
                   "derivationPrefix": refund.derivation_prefix,
                   "derivationSuffix": refund.derivation_suffix,
                   "senderIdentityKey": refund.sender_identity_key,
-                  "satoshis": refund.satoshis, "txid": refund.txid})), cap=True), file=sys.stderr)
+                  "satoshis": refund.satoshis, "txid": refund.txid})), cap=True))
         summary["error"] += (f"; the record could not be written to {path}; "
                              + payment_words("HELPER", "refund_printed"))
         return summary
