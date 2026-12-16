@@ -214,18 +214,19 @@ def test_found_after_the_quote_lapsed_says_one_sentence_and_pays_nothing_more(se
     words = str(exc.value)
     path, record = _record()
     sentence, rest = words.split(" Record: ")
-    assert sentence.count(". ") == 0 and sentence.endswith(".")
     assert sentence.startswith(f"Your wallet listed payment {made['txid']} of 5 sats to "
-                               "service.example.test as sent at ")
-    assert "; it was not delivered because the quote ran out" in sentence
-    assert "the money is not lost" in sentence and "nothing to run again" in sentence
-    assert "service.example.test's operator can take it in" in sentence
+                               "service.example.test as sent (status unproven, asked at ")
+    assert "This helper learned of it only after the quote ended" in sentence
+    # What to do is pay's verdict: stop, and give the record to the operator.
+    assert sentence.endswith("Do not pay again: give this record to service.example.test's "
+                             "operator, who can take the payment in or refund it.")
+    assert "the money is not lost" not in sentence and "retry-payment" not in sentence
     assert rest == f"{path}."
     assert record["derivationSuffix"] not in words and "test-quote" not in words
     assert net.gets == [] and len(calls) == 1 and len(actions) == 1
     # Nothing left to run: not listed as open, and retry-payment presents nothing.
     assert payment.open_records() == []
-    with pytest.raises(payment.PaymentError, match="nothing to run again"):
+    with pytest.raises(payment.PaymentError, match="Do not pay again"):
         payment.retry_payment(path)
     assert len(calls) == 1 and len(actions) == 1
 
@@ -275,10 +276,11 @@ def test_a_wrong_transaction_from_the_source_is_refused(server, net, monkeypatch
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
-    assert f"the transaction {beef.TX_SOURCE_HOST} gave was refused" in words
-    # Inside the quote: the same payment can still be presented, so not "nothing to run".
-    assert made["why"] in words and "nothing to run again" not in words
-    assert "retry-payment on this record can still present it" in words
+    assert (f"this helper refused the transaction {beef.TX_SOURCE_HOST} gave" in words.lower()
+            or f"this helper could not use what {beef.TX_SOURCE_HOST} gave" in words.lower()), words
+    # Inside the quote: retry-payment can still present the same payment.
+    assert made["why"] in words
+    assert "`retry-payment` on this record presents this same payment again" in words
     _, record = _record()
     assert made["why"] in record["transaction_refused"] and "payment" not in record
     assert len(calls) == 1 and len(actions) == 1          # nothing presented, nothing paid again
@@ -294,7 +296,8 @@ def test_nothing_from_the_source_before_the_quote_ends(server, net, monkeypatch)
         raise requests.ReadTimeout("lost")
 
     _wallet(monkeypatch, server, create, _found_after(0, made))
-    with pytest.raises(payment.PaymentError, match="could not be had from api.whatsonchain.com"):
+    with pytest.raises(payment.PaymentError,
+                       match="public source api.whatsonchain.com did not have its transaction"):
         payment.paid_request("POST", URL)
     assert len(net.gets) > 50 and now[0] >= _record()[1]["expires_at"] - payment.FIND_INTERVAL
     assert len(calls) == 1 and len(actions) == 1
@@ -304,10 +307,11 @@ def test_a_payment_the_wallet_did_not_broadcast_is_not_fetched(server, net, monk
     _, actions, calls, _, _, _ = server
     made = {"txid": "ab" * 32}
     _wallet(monkeypatch, server, _lost, _found_after(0, made, status="nosend"))
-    with pytest.raises(payment.PaymentError, match="holds payment " + "ab" * 32 + " for this "
-                       "request but has not sent it") as exc:
+    with pytest.raises(payment.PaymentError, match="listed payment " + "ab" * 32 + " for this "
+                       r"request as not yet sent \(status nosend") as exc:
         payment.paid_request("POST", URL)
-    assert "made payment" not in str(exc.value) and "no coins have left it" in str(exc.value)
+    assert "answered with payment" not in str(exc.value)
+    assert "This helper has not presented it" in str(exc.value)
     assert net.gets == [] and len(calls) == 1 and len(actions) == 1
 
 
@@ -342,7 +346,7 @@ def test_lost_answer_message_names_the_record_not_the_derivation(server, monkeyp
         payment.paid_request("POST", URL)
     path, record = _record()
     words = str(exc.value)
-    assert str(path) in words and "No second payment" in words
+    assert str(path) in words and "never make a new payment" in words
     for secret in (record["derivationPrefix"], record["derivationSuffix"],
                    record["locking_script"], record["server_identity_key"]):
         assert secret not in words

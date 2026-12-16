@@ -57,6 +57,17 @@ def _listing(states, mode=OMITS_FAILED):
     return listing, seen
 
 
+# Words that state where the money is, or whether it was paid: never said.
+WORLD = ("nothing was paid", "nothing is paid", "nothing has been paid", "coins are yours",
+         "your coins", "money is not lost", "held by the wallet", "derived key",
+         "may have paid", "made no payment.", "made no payment (", "never sent later")
+
+
+def _says_nothing_of_the_world(words: str) -> None:
+    for claim in WORLD:
+        assert claim not in words.lower(), (claim, words)
+
+
 def test_fold5_a_found_sent_payment_the_wallet_now_lists_failed_is_not_said_paid(
         server, net, monkeypatch, mode):
     """(a) The wallet listed T sending; no source had it; its broadcast was refused,
@@ -65,7 +76,7 @@ def test_fold5_a_found_sent_payment_the_wallet_now_lists_failed_is_not_said_paid
     outcomes, actions, calls, _, now, _ = server
     listing, seen = _listing(["sending"], mode)
     _wallet(monkeypatch, server, _lost, listing)
-    with pytest.raises(payment.PaymentError, match="was not delivered"):
+    with pytest.raises(payment.PaymentError, match="did not present it"):
         payment.paid_request("POST", URL)
     path, record = _record()
     assert record["UNDELIVERED"] and record["txid"] == TXID
@@ -77,14 +88,12 @@ def test_fold5_a_found_sent_payment_the_wallet_now_lists_failed_is_not_said_paid
             run()
         words = str(stop.value)
         if mode == LISTS_FAILED:
-            assert "now lists it as failed" in words, words
-            assert ("if the network never took it, nothing was paid and your coins are yours"
-                    in words)
+            assert "Your wallet lists it as failed (asked at" in words, words
         else:
-            assert "asked now, does not list it as sent" in words, words
-            assert "if the network never took it, nothing was paid;" in words, words
-        assert "the money is not lost" not in words and "nothing to run again" not in words
-        assert "Your wallet made payment" not in words
+            assert "Your wallet does not list it (asked at" in words, words
+        _says_nothing_of_the_world(words)
+        assert "Do not pay again: give this record to" in words
+        assert "Your wallet answered with payment" not in words
     assert seen and len(actions) == 1 and len(calls) == 1
     assert bool(json.loads(path.read_text()).get("wallet_failed_at")) == (mode == LISTS_FAILED)
 
@@ -100,9 +109,10 @@ def test_fold5_an_unsent_payment_the_owner_aborted_is_not_said_held(server, net,
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "held by the wallet" not in words and "wallet holds" not in words
-    assert "no longer holds it" in words and "nothing was paid" in words
-    assert "closed (no-payment-found)" in words
+    _says_nothing_of_the_world(words)
+    assert "Your wallet had listed an unsent payment for this request, then" in words
+    assert "If the network has a payment for this request" in words
+    assert "`pay` will make a new payment" in words and "closed (no-payment-found)" in words
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))
     assert json.loads(closed.read_text())["state"] == payment.NO_PAYMENT_STATE
@@ -119,10 +129,10 @@ def test_fold5_an_unsent_finding_then_a_wallet_that_cannot_be_asked_is_unknown(
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "has not sent it" not in words and "nothing is paid" not in words
-    assert "held by the wallet" not in words
-    assert "it could not be asked now, so whether it has since been sent is unknown" in words
-    assert "do not pay again until it can be asked" in words
+    _says_nothing_of_the_world(words)
+    assert "as not yet sent (status unsigned, asked at" in words, words
+    assert "Your wallet could not be asked (at" in words, words
+    assert "`pay` and `retry-payment` take up this same record" in words
     assert len(actions) == 1 and len(calls) == 1
 
 
@@ -134,13 +144,111 @@ def test_fold5_no_answer_and_a_wallet_that_cannot_be_asked_in_the_grace_is_unkno
     outcomes, actions, calls, _, now, _ = server
     listing, _ = _listing(["raise"], mode)
     _wallet(monkeypatch, server, _lost, listing)
-    with pytest.raises(payment.PaymentError, match="UNKNOWN"):
+    with pytest.raises(payment.PaymentError, match="could not be asked"):
         payment.paid_request("POST", URL)
     path, record = _record()
     now[0] = record["expires_at"] + 60
     with pytest.raises(payment.PaymentError) as stop:
         payment.retry_payment(path)
     words = str(stop.value)
-    assert "lists no payment" not in words and "nothing was paid" not in words.lower()
-    assert "could not be asked" in words and "UNKNOWN" in words
+    assert "lists no payment" not in words
+    _says_nothing_of_the_world(words)
+    assert "Your wallet could not be asked (at" in words
+    assert "reject it there; `pay` will not pay for this request again before" in words
     assert len(actions) == 1 and len(calls) == 1
+
+
+# --- the sixth read's sequences: a payment the wallet no longer lists, or never listed ---
+
+def test_an_unsent_payment_signed_and_refused_between_two_looks_is_not_said_unpaid(
+        server, net, monkeypatch, mode):
+    """[gone-signed]: the answer is lost; the wallet lists the payment unsent
+    (signed, being broadcast); between two looks its broadcast is refused and it
+    lists it failed, or (both real wallets) no longer lists it.  The network may
+    have it anyway.  The helper says what the wallet listed and when, the
+    conditional, and what pay does next; then pay does exactly that."""
+    outcomes, actions, calls, _, now, _ = server
+    listing, seen = _listing(["unprocessed", "failed"], mode)
+    _wallet(monkeypatch, server, _lost, listing)
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    _says_nothing_of_the_world(words)
+    assert "Your wallet had listed an unsent payment for this request, then" in words, words
+    assert "If the network has a payment for this request, service.example.test's operator" in words
+    assert words.rstrip().endswith(".") and "`pay` will make a new payment." in words
+    assert len(actions) == 1
+    # The instruction was pay's: the next pay makes a new payment.
+    calls.clear()
+    outcomes.append((200, {"ok": True}, True))
+    listing, _ = _listing([None], mode)
+    _wallet(monkeypatch, server, _pays(monkeypatch), listing)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 2
+
+
+def _pays(monkeypatch):
+    """createAction answers with a real payment."""
+    import test_payment_retry
+    from conftest import FakeResponse
+    from test_found_payment import _payment_bundle
+
+    def create(now, params):
+        txid, bundle, _, _ = _payment_bundle(params["outputs"][0]["lockingScript"])
+        monkeypatch.setattr(test_payment_retry, "TXID", txid)
+        return FakeResponse(body={"txid": txid, "tx": list(bundle)})
+    return create
+
+
+def test_a_request_the_wallet_never_listed_a_payment_for_is_not_said_unpaid(
+        server, net, monkeypatch, mode, capsys):
+    """The never-listed twin: the answer is lost, and a sign, a refused broadcast
+    and the failed mark all come before the first look.  At every step the
+    sentence says what the wallet listed and when, and ends on what pay does
+    next; and pay does that next."""
+    outcomes, actions, calls, _, now, _ = server
+    listing, _ = _listing(["failed"], mode)
+    _wallet(monkeypatch, server, _lost, listing)
+    with pytest.raises(payment.PaymentError) as stop:        # inside the quote
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    _says_nothing_of_the_world(words)
+    assert ("lists no payment for this request (asked at" in words
+            or "lists a payment for this request only as failed (asked at" in words), words
+    assert "`pay` and `retry-payment` take up this same record" in words
+    path, record = _record()
+    now[0] = record["expires_at"] + 60                        # in the grace
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    _says_nothing_of_the_world(words)
+    assert "`pay` will not pay for this request again before" in words, words
+    assert len(actions) == 1
+    now[0] = record["expires_at"] + payment.SHEET_GRACE + 60  # after it
+    calls.clear()
+    outcomes.append((200, {"ok": True}, True))
+    _wallet(monkeypatch, server, _pays(monkeypatch), listing)
+    capsys.readouterr()
+    assert payment.paid_request("POST", URL).status_code == 200
+    said = capsys.readouterr().err
+    _says_nothing_of_the_world(said)
+    assert "If the network has a payment for this request" in said, said
+    assert "`pay` will make a new payment." in said and len(actions) == 2
+
+
+def test_a_refusal_the_wallet_then_lists_as_failed_does_not_contradict_itself(
+        server, net, monkeypatch):
+    """The wallet answered no, and lists one only as failed: the sentence gives both
+    as what the wallet said, never "made no payment" beside "lists one"."""
+    from conftest import FakeResponse
+    from test_one_answer_folds import _failed_listing
+    outcomes, actions, calls, _, now, _ = server
+    _wallet(monkeypatch, server, lambda now, params: FakeResponse(400, {"message": "no"}),
+            _failed_listing)
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    _says_nothing_of_the_world(words)
+    assert "Your wallet answered that it refused to make the payment (asked at" in words, words
+    assert "Your wallet lists a payment for this request only as failed (asked at" in words
+    assert "If the network has a payment for this request" in words

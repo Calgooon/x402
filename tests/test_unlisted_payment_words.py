@@ -3,9 +3,9 @@
 Both real wallets (the TypeScript wallet-toolbox inside MetaNet Client, and
 the Rust toolbox the bsv-wallet daemon runs) leave a failed action out of
 listActions, so a refused broadcast reads as "not listed", never as
-"failed".  The helper then holds no proof the network took the payment, so it
-says only the conditional: if the network took it, the operator can take it
-in; if not, nothing was paid.  Never the flat "the money is not lost".
+"failed".  The helper holds no proof either way of what the network has, so
+it says what the wallet listed and when, and what to do: never that the
+money is lost, not lost, or anyone's.
 
 No real wallet or network is touched; the clock is the fixture's.
 """
@@ -16,9 +16,9 @@ import pytest
 from lib import payment
 from test_found_payment import _lost, _record, _wallet
 from test_payment_retry import URL, server  # noqa: F401  (fixture)
-from test_money_sequences import _listing
+from test_money_sequences import _listing, _says_nothing_of_the_world
 
-CONDITIONAL = "if the network never took it, nothing was paid"
+STOP_WORDS = "Do not pay again: give this record to service.example.test's operator"
 
 
 def _found_sent_then(server, monkeypatch, later):
@@ -27,7 +27,7 @@ def _found_sent_then(server, monkeypatch, later):
     outcomes, actions, calls, _, now, _ = server
     listing, _ = _listing(["sending"])
     _wallet(monkeypatch, server, _lost, listing)
-    with pytest.raises(payment.PaymentError, match="was not delivered"):
+    with pytest.raises(payment.PaymentError, match="did not present it"):
         payment.paid_request("POST", URL)
     path, record = _record()
     listing, _ = _listing(later)
@@ -43,40 +43,37 @@ def _stops(path):
         yield str(stop.value)
 
 
-def test_a_sent_payment_the_wallet_stops_listing_is_not_said_with_the_operator(
+def test_a_sent_payment_the_wallet_stops_listing_is_said_as_listed_and_then_unlisted(
         server, net, monkeypatch):
     path, actions = _found_sent_then(server, monkeypatch, [None])
     for words in _stops(path):
-        assert "the money is not lost" not in words, words
-        assert CONDITIONAL in words, words
+        _says_nothing_of_the_world(words)
+        assert "Your wallet does not list it (asked at" in words and STOP_WORDS in words, words
     assert len(actions) == 1
 
 
 def test_a_made_never_sent_payment_the_wallet_does_not_list_is_not_said_at_the_door():
-    h = payment.History("made", txid="ab" * 32, sends=0, sats=5, host="d.example.test",
-                        expires_at=10_000.0)
-    said = payment.money_words(h, payment.LISTS_NOTHING, payment.CLOCK_LATER)
-    assert payment.COINS_AT_DOOR not in said.tags, said.text
-    assert {payment.OPERATOR_IF, payment.MAYBE_PAID} <= said.tags, said.text
+    record = {"server": "https://d.example.test", "satoshis": 5, "expires_at": 10_000.0,
+              "created_at": 9_700.0, "txid": "ab" * 32, "payment": {}, "state": "presenting"}
+    words = payment._money(record, payment.LISTS_NOTHING, now=11_000.0)
+    _says_nothing_of_the_world(words)
+    assert "This helper has not presented it to d.example.test" in words, words
+    assert "Your wallet does not list it (asked at" in words and "Do not pay again" in words
 
 
 def test_a_sent_payment_then_a_wallet_that_cannot_be_asked_makes_no_flat_claim(
         server, net, monkeypatch):
     path, actions = _found_sent_then(server, monkeypatch, ["raise"])
     for words in _stops(path):
-        assert "the money is not lost" not in words, words
-        assert CONDITIONAL in words and "could not be asked" in words, words
+        _says_nothing_of_the_world(words)
+        assert "Your wallet could not be asked (at" in words and STOP_WORDS in words, words
     assert len(actions) == 1
 
 
-def test_a_sent_payment_later_listed_unsent_names_no_status_the_look_did_not_give(
+def test_a_sent_payment_later_listed_unsent_dates_each_status_to_its_look(
         server, net, monkeypatch):
     path, actions = _found_sent_then(server, monkeypatch, ["unsigned"])
     for words in _stops(path):
-        assert "status sending" not in words, words
-        assert "not sent" in words and CONDITIONAL in words, words
-    h = payment.History("sent", txid="ab" * 32, status="sending", seen_at=9_000.0, sats=5,
-                        host="d.example.test", expires_at=10_000.0)
-    said = payment.money_words(h, payment.LISTS_UNSENT, payment.CLOCK_LATER)
-    assert "sending" not in said.text, said.text
+        assert "(status sending, asked at" in words, words
+        assert "Your wallet lists it as not sent (asked at" in words and STOP_WORDS in words
     assert len(actions) == 1

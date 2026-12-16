@@ -485,7 +485,8 @@ def test_retry_auto_after_both_forms_presents_nothing(door, monkeypatch):
     door.reads = (MEDIA, WHOLE)
     with pytest.raises(payment.PaymentError, match="both multipart signing forms") as exc:
         payment.retry_payment(path, signing="auto")
-    assert "nothing was presented" in str(exc.value) and "--sign-multipart off|on" in str(exc.value)
+    assert "this run presented nothing" in str(exc.value)
+    assert "--sign-multipart off|on" in str(exc.value)
     assert door.sends == [] and len(door.actions) == 1
     # A named form still presents it.
     assert payment.retry_payment(path, signing="on").status_code == 200

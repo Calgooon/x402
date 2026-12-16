@@ -78,8 +78,8 @@ def test_review2_fix1_an_unsent_payment_the_wallet_dropped_no_longer_blocks(serv
     with pytest.raises(payment.PaymentError) as stop:       # the sheet is still open: stop
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "holds an unsent payment for this request" in words
-    assert "payment  " not in words and "payment for this request but" in words
+    assert "listed a payment for this request as not yet sent" in words
+    assert "payment  " not in words and "This helper has not presented it" in words
     listed["on"] = False                                    # the owner rejected it
     now[0] += 60
     calls.clear()
@@ -134,7 +134,7 @@ def test_review2_resume_line_says_how_to_buy_again(server, net, monkeypatch, cap
     outcomes.append(OK)
     assert payment.paid_request("POST", URL).status_code == 200
     err = capsys.readouterr().err
-    assert "Resuming payment" in err and "To buy this request again on purpose, add --pay-again" in err
+    assert "Resuming payment" in err and "add --pay-again" in err
 
 
 @pytest.mark.parametrize("k", [8, 10, 11])
@@ -186,7 +186,7 @@ def test_neon_fix1_no_new_payment_for_15_minutes_after_a_call_with_no_answer(ser
             payment.paid_request("POST", URL)
         words = str(wait.value)
         assert "An earlier record for this request" in words
-        assert "may still be asking you to approve it" in words
+        assert "reject it there; `pay` will not pay for this request again before" in words
         assert payment._when(record["expires_at"] + GRACE) in words
         assert "add --pay-again" in words and len(actions) == 1 and len(calls) == 1
     now[0] = record["expires_at"] + GRACE
@@ -274,7 +274,7 @@ def test_neon_fix4_pay_again_buys_while_an_undelivered_quote_is_open(server, net
     assert str(path) not in payment.open_records_notice()
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
-    assert str(stop.value).startswith(record["UNDELIVERED"]) and len(actions) == 1
+    assert record["UNDELIVERED"] in str(stop.value) and len(actions) == 1
     calls.clear()
     outcomes.append(OK)
     assert payment.paid_request("POST", URL, pay_again=True).status_code == 200
@@ -290,7 +290,8 @@ def test_a_sent_payment_whose_outcome_is_unknown_says_the_door_may_have_taken_it
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "may have taken it" in words and "not delivered" not in words
+    assert "This helper presented it to service.example.test once" in words
+    assert "did not present it" not in words
     assert len(actions) == 0 and len(calls) == 0
 
 
@@ -311,7 +312,8 @@ def test_a_pay_killed_mid_send_leaves_a_record_that_says_the_door_may_have_taken
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "may have taken it" in words and "never sent" not in words
+    assert "This helper presented it to service.example.test once" in words
+    assert "has not presented it" not in words
     assert len(actions) == 1 and len(calls) == 2
 
 
@@ -337,7 +339,8 @@ def test_a_pay_killed_before_the_send_is_saved_leaves_a_record_that_says_never_s
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "never sent" in words and "may have taken it" not in words
+    assert "This helper has not presented it to service.example.test" in words
+    assert "presented it to service.example.test once" not in words
     assert len(actions) == 1 and len(calls) == 1
 
 
@@ -347,7 +350,7 @@ def test_a_send_whose_record_cannot_be_written_is_not_sent(server, net, monkeypa
     monkeypatch.setattr(payment, "_save_or_name", lambda record, path: (
         " (the record could not be written)" if record.get("sends") else real_save(record, path)))
     outcomes.append(OK)
-    with pytest.raises(payment.PaymentError, match="Nothing was sent on this try") as stop:
+    with pytest.raises(payment.PaymentError, match="Nothing was presented on this try") as stop:
         payment.paid_request("POST", URL)
     assert "retry-payment" in str(stop.value)
     assert len(calls) == 1 and len(actions) == 1 and outcomes == [OK]
@@ -457,7 +460,8 @@ def test_neon3_fix1_a_refusal_the_wallet_lists_as_failed_is_closed_as_refused(se
     with pytest.raises(payment.PaymentError) as stop:
         payment.paid_request("POST", URL)
     words = str(stop.value)
-    assert "made no payment" in words and "made payment" not in words
+    assert "answered that it refused to make the payment" in words
+    assert "answered with payment" not in words
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))
     assert json.loads(closed.read_text())["state"] == "wallet-refused"
@@ -526,7 +530,7 @@ def test_review3_fix1_a_payment_presented_after_undelivered_answers_by_what_was_
     limit = beef.MAX_BEEF_TEXT
     monkeypatch.setattr(beef, "MAX_BEEF_TEXT", 10)          # the explorer's answer refused
     _wallet(monkeypatch, server, _then_pays(monkeypatch, lost), _found_after(0, made))
-    with pytest.raises(payment.PaymentError, match="was not delivered"):
+    with pytest.raises(payment.PaymentError, match="did not present it"):
         payment.paid_request("POST", URL)
     [path] = list(payment.PENDING_DIR.glob("*.json"))
     assert json.loads(path.read_text())["UNDELIVERED"]
@@ -545,8 +549,9 @@ def test_review3_fix1_a_payment_presented_after_undelivered_answers_by_what_was_
     sent = dict(record, sends=1)                            # the send counted, as the reads wrote it
     late = payment.earlier_answer(sent, record["expires_at"] + 1, lambda: None)
     assert late == (payment.STOP, "sent-unsettled")
-    words = payment._stop_sentence(sent, late[1], paid)
-    assert "may have taken it" in words and "not delivered" not in words
+    words = payment._stop_sentence(sent, paid)
+    assert "This helper presented it to service.example.test once" in words
+    assert "did not present it" not in words
     # The next pay, inside the quote, presents the same payment again: served, one payment.
     outcomes.append(OK)
     assert payment.paid_request("POST", URL).status_code == 200

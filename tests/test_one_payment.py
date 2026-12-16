@@ -215,20 +215,20 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
     for key in ("derivationPrefix", "derivationSuffix", "satoshis", "server", "request_id", "locking_script"):
         assert record[key]
     assert str(path) in str(error)
-    # Found sent and not delivered: "nothing to run again" once the quote has
-    # ended, or the retry line in its last seconds (the source is asked until then).
-    assert (("nothing to run again" in str(error) or "can still present it" in str(error))
-            if listed else "No second payment" in str(error))
+    # Found sent and not presented: pay stops (retry-payment can still present it in
+    # the quote's last seconds); found nothing: pay and retry-payment take it up again.
+    assert ("Do not pay again" in str(error) if listed
+            else "never make a new payment" in str(error))
     if listed:
         assert record["txid"] == "ab" * 32 and record["wallet_status"] == "completed"
         assert ("ab" * 32) in str(error)
     elif listed is None:
-        assert "UNKNOWN" in str(error)
+        assert "could not be asked" in str(error)
     # The hand command only asks the wallet again; it never pays.  A payment the
     # wallet showed is presented only inside its quote (no source here gave its
     # transaction, so it was not delivered: one plain sentence).
     with pytest.raises(payment.PaymentError,
-                       match="not delivered" if listed else "nothing to present"):
+                       match="did not present it" if listed else "presented nothing"):
         payment.retry_payment(path)
     assert len(actions) == 1 and len(calls) == 1
 
@@ -237,7 +237,7 @@ def test_wallet_refusal_it_confirms_closes_the_record(server, monkeypatch):
     error, actions, calls, lists = _lost_wallet(server, monkeypatch, [], answered=True)
     # The count, then the newest 50 from each end (BRC-100 promises no order).
     assert len(actions) == 1 and len(calls) == 1 and len(lists) == 3
-    assert "made no payment" in str(error)
+    assert "answered that it refused to make the payment" in str(error)
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))
     assert json.loads(closed.read_text())["state"] == "wallet-refused"

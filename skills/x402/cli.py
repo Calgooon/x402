@@ -334,7 +334,7 @@ def cmd_auth(args):
     if refund is not None:
         print(json.dumps({"refund": refund}, indent=2))
         if not refund.get("accepted"):
-            print_err(f"The refund was not imported; it is saved. Import it with: {refund.get('command')}")
+            print_err(_import_saved(refund))
             return 1
 
     # Return non-zero for server errors (5xx), but 0 for client errors (4xx)
@@ -342,6 +342,11 @@ def cmd_auth(args):
     if resp.status_code >= 500 or getattr(resp, "signature_verdict", "UNSIGNED") != "signed":
         return 1
     return 0
+
+
+def _import_saved(refund: dict) -> str:
+    from lib.payment import NEXT, words
+    return words(NEXT, "import_saved_cmd", refund.get("command")) + "."
 
 
 def print_payment_outcome(resp) -> int:
@@ -355,7 +360,7 @@ def print_payment_outcome(resp) -> int:
         print(json.dumps(outcome, indent=2))
     refund = outcome.get("refund")
     if refund and not refund.get("accepted"):
-        print_err(f"The refund was not imported; it is saved. Import it with: {refund.get('command')}")
+        print_err(_import_saved(refund))
         return 1
     return 0
 
@@ -590,8 +595,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pay.add_argument(
         "--pay-again", action="store_true",
-        help="Buy this request again although an earlier payment for it was not delivered "
-             "and cannot be by this command (that payment is not coming back by it).")
+        help="Buy this request again on purpose, past an earlier record of it that this "
+             "command will not settle.")
 
     p_retry = subparsers.add_parser("retry-payment", help="Replay a saved payment.")
     p_retry.add_argument("file", help="Saved payment JSON file.")
@@ -628,7 +633,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_up.add_argument(
         "--pay-again", action="store_true",
-        help="Pay for this upload again although an earlier payment for it was not delivered.")
+        help="Buy this upload again on purpose, past an earlier record of it that this "
+             "command will not settle.")
 
     return parser
 

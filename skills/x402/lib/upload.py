@@ -20,7 +20,8 @@ import requests
 from lib import registry
 from pathlib import Path
 
-from lib.payment import paid_request, PaymentError, _recovery_command
+from lib import payment
+from lib.payment import paid_request, PaymentError
 
 # A year, in minutes (UHRP retention is expressed in minutes; 525600 = 365d).
 DEFAULT_RETENTION_MINUTES = 525_600
@@ -88,6 +89,18 @@ def _derive_public_url(
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
 
+def _after_upload(resp, record_path: Path) -> str:
+    """A non-200 /upload after a payment was presented: the door's words, then the
+    record's money sentence (payment._money, the same function every stop uses),
+    so the instruction follows the record's state (a refund, a stop, a resume)."""
+    lead = payment.words(payment.DOOR, "upload", (resp.status_code, resp.text))
+    try:
+        record = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        return f"{lead}. {payment.words(payment.NEXT, 'read_record', record_path)}."
+    return f"{lead}. {payment._money(record)} Record: {record_path}."
+
+
 def do_upload(
     file_path: str,
     server: str = DEFAULT_STORAGE_SERVER,
@@ -120,23 +133,17 @@ def do_upload(
         resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
                             request_tag="file-sha256:" + hashlib.sha256(data).hexdigest())
     except PaymentError as exc:
-        raise UploadError(f"/upload payment stopped: {exc}") from exc
+        raise UploadError(f"/upload stopped: {exc}") from exc
 
     state = getattr(resp, "payment_state", None) or {}
     record = state.get("record")
     if resp.status_code != 200 and record:
-        # A payment was made and presented: never advise another payment.
-        command = _recovery_command(Path(record), "retry-payment")
-        raise UploadError(
-            f"/upload answered HTTP {resp.status_code} after payment {state.get('txid')} was "
-            f"made: {resp.text[:300]}. Do not pay again. The payment is recorded at {record}; "
-            f"present the same payment again with: {command} (it never makes a new payment), "
-            "or give the server's operator the record's txid, derivation prefix and suffix."
-        )
+        # A payment was made and presented: what to do follows the record's state.
+        raise UploadError(_after_upload(resp, Path(record)))
     if resp.status_code == 413:
         raise UploadError(
-            "413 from /upload before any payment: the request exceeds this "
-            "server's request/header size limit."
+            "/upload answered HTTP 413 to the request before the 402: the request exceeds "
+            "this server's request/header size limit."
         )
     if resp.status_code != 200:
         raise UploadError(f"/upload failed: HTTP {resp.status_code}: {resp.text[:400]}")

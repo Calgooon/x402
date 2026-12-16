@@ -64,7 +64,9 @@ def test_pay_twice_after_a_kill_makes_one_payment_and_is_served(server, net, mon
     assert len(calls) == 2                         # no second quote: the one paid send
     err = capsys.readouterr().err
     assert f"Resuming payment {path}" in err
-    assert f"The wallet's answer was lost; found payment {made['txid']}; presenting it." in err
+    assert (f"Your wallet listed payment {made['txid']} of 5 sats to service.example.test as "
+            "sent (status") in err
+    assert "This helper is presenting it to service.example.test now." in err
     assert "approve" not in err.split("Resuming")[1]   # the wallet had paid: no prompt named
     assert (payment.PENDING_DIR.parent / "closed" / f"{made['txid']}.json").exists()
 
@@ -123,8 +125,9 @@ def test_an_undelivered_payment_stops_pay_and_the_flag_buys_again(server, net, m
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
-    assert words.startswith(f"Your wallet listed payment {made['txid']} of 5 sats")
-    assert f"record is {path}" in words and "add --pay-again" in words
+    assert words.startswith("An earlier record for this request is not settled")
+    assert f"Your wallet listed payment {made['txid']} of 5 sats" in words
+    assert f"Record: {path}" in words and "add --pay-again" in words
     assert len(actions) == 1 and len(calls) == 1   # no quote, no payment
 
     calls.clear()
@@ -160,8 +163,9 @@ def test_an_unsent_payment_after_its_quote_stops_with_its_own_words(server, net,
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
-    assert "holds payment " + "ab" * 32 in words and "has not sent it" in words
-    assert "no coins have left it" in words and "made payment" not in words
+    assert "listed payment " + "ab" * 32 + " for this request as not yet sent" in words
+    assert "This helper has not presented it" in words and "answered with payment" not in words
+    assert "Do not pay again" in words
     assert len(actions) == 1 and len(calls) == 1
 
 
@@ -176,7 +180,8 @@ def test_an_unsent_payment_is_never_called_made(server, net, monkeypatch, status
     _wallet(monkeypatch, server, lost, _found_after(0, made, status=status))
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
-    assert "has not sent it" in str(exc.value) and "made payment" not in str(exc.value)
+    assert "as not yet sent" in str(exc.value)
+    assert "answered with payment" not in str(exc.value)
     assert net.gets == [] and len(calls) == 1
 
 
@@ -200,7 +205,7 @@ def test_a_wallet_refusal_does_not_block(server, net, monkeypatch):
 
     first = {"create": refuse}
     _wallet(monkeypatch, server, _pays_for_real(monkeypatch, first), lambda now, a: (0, []))
-    with pytest.raises(payment.PaymentError, match="made no payment"):
+    with pytest.raises(payment.PaymentError, match="answered that it refused to make the payment"):
         payment.paid_request("POST", URL)
     calls.clear()
     outcomes.append(OK)
@@ -325,10 +330,10 @@ def test_a_wallet_that_drops_the_connection_is_said_unreachable(server, net, mon
         return real_post(url, **kwargs)
 
     monkeypatch.setattr(requests, "post", post)
-    with pytest.raises(payment.PaymentError, match="UNKNOWN"):
+    with pytest.raises(payment.PaymentError, match="could not be asked"):
         payment.paid_request("POST", URL)
     err = capsys.readouterr().err
-    assert "is unreachable" in err and "Waiting for your wallet" not in err
+    assert "could not be reached" in err and "Waiting for your wallet" not in err
     assert len(actions) == 1 and len(calls) == 1
 
 
@@ -431,7 +436,7 @@ def test_retry_payment_closes_a_dead_record_the_wallet_lists_nothing_for(server,
         payment.paid_request("POST", URL)
     path, _ = _record()
     now[0] += 400                                  # inside the 15 minutes: it waits
-    with pytest.raises(payment.PaymentError, match="may still be asking you to approve"):
+    with pytest.raises(payment.PaymentError, match="reject it there; `pay` will not pay"):
         payment.retry_payment(path)
     assert path.exists()
     now[0] += payment.SHEET_GRACE
