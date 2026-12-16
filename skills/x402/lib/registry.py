@@ -6,7 +6,7 @@ import time
 
 import requests
 
-from lib.channels import outside, raw
+from lib.channels import fmt, joined, own
 
 REGISTRY_URL = "https://x402agency.com/.well-known/agents"
 
@@ -43,17 +43,12 @@ def _load_registry() -> dict:
             return json.load(f)
 
     raise RuntimeError(
-        f"Could not fetch agent registry from {REGISTRY_URL} "
-        "and no local cache exists."
+        fmt("Could not fetch agent registry from {} and no local cache exists.", own(REGISTRY_URL))
     )
 
 
 def _get_registry() -> dict:
-    """The registry (its every string an Outside), from the cache if fresh enough."""
-    return outside(_read_registry())
-
-
-def _read_registry() -> dict:
+    """Return the registry, using the cache if fresh enough."""
     if os.path.exists(_CACHE_FILE):
         try:
             with open(_CACHE_FILE, "r") as f:
@@ -92,15 +87,14 @@ def resolve(identifier: str) -> str:
 
     for agent in agents:
         if agent.get("name", "").lower() == name.lower():
-            base = raw(agent["url"]).rstrip("/")     # the URL the helper fetches
+            base = agent["url"].rstrip("/")
             if path:
                 return f"{base}/{path}"
             return base
 
     available = [a.get("name", "?") for a in agents]
     raise ValueError(
-        f"Agent '{name}' not found in registry. "
-        f"Available: {', '.join(map(str, available))}"
+        fmt("Agent {} not found in registry. Available: {}", name, joined(", ", available))
     )
 
 
@@ -122,15 +116,14 @@ def resolve_x402_info(identifier: str) -> str:
     reg = _get_registry()
     for agent in reg.get("agents", []):
         if agent.get("name", "").lower() == name.lower():
-            return raw(agent.get(                   # the URL the helper fetches
+            return agent.get(
                 "x402_info",
-                f"{raw(agent['url']).rstrip('/')}/.well-known/x402-info",
-            ))
+                f"{agent['url'].rstrip('/')}/.well-known/x402-info",
+            )
 
     available = [a.get("name", "?") for a in reg.get("agents", [])]
     raise ValueError(
-        f"Agent '{name}' not found in registry. "
-        f"Available: {', '.join(map(str, available))}"
+        fmt("Agent {} not found in registry. Available: {}", name, joined(", ", available))
     )
 
 

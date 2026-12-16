@@ -19,7 +19,7 @@ import urllib.parse
 import requests
 
 from lib import registry
-from lib.channels import outside, outside_response, raw
+from lib.channels import fmt, own
 from pathlib import Path
 
 from lib import payment
@@ -48,7 +48,7 @@ def _fetch_manifest(server: str) -> dict | None:
     """
     try:
         info_url = registry.resolve_x402_info(server)
-        resp = outside_response(requests.get(info_url, timeout=15))
+        resp = requests.get(info_url, timeout=15)
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -81,14 +81,14 @@ def _derive_public_url(
         if pattern:
             for placeholder in ("{id}", "{base58id}"):
                 if placeholder in pattern:
-                    return outside(pattern).replace(placeholder, object_key.rsplit("/", 1)[-1])
+                    return pattern.replace(placeholder, object_key.rsplit("/", 1)[-1])
     # 3. Strip the query off the presigned URL. Correct when the storage
     #    endpoint IS the public domain (public storage buckets).
     parsed = urllib.parse.urlparse(upload_url)
     if "r2.cloudflarestorage.com" in parsed.netloc:
         # R2's S3 API host is never public — caller must supply public_base.
         return None
-    return outside(f"{parsed.scheme}://{parsed.netloc}{parsed.path}")   # the door's URL
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
 
 def _after_upload(resp, record_path: Path, host: str) -> str:
@@ -104,8 +104,8 @@ def _after_payment(lead: str, record_path: Path) -> str:
     try:
         record = json.loads(record_path.read_text())
     except (OSError, ValueError):
-        return f"{lead}. {payment.words(payment.NEXT, 'read_record', record_path)}."
-    return f"{lead}. {payment._money(record)} Record: {record_path}."
+        return fmt("{}. {}.", lead, payment.words(payment.NEXT, 'read_record', own(record_path)))
+    return fmt("{}. {} Record: {}.", lead, payment._money(record), own(record_path))
 
 
 def do_upload(
@@ -123,7 +123,7 @@ def do_upload(
     be derived), the ``objectKey``, sats paid, and a verify result.
     """
     if not os.path.isfile(file_path):
-        raise UploadError(f"file not found: {file_path}")
+        raise UploadError(fmt("file not found: {}", file_path))
 
     data = open(file_path, "rb").read()
     file_size = len(data)
@@ -140,29 +140,32 @@ def do_upload(
         resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
                             request_tag="file-sha256:" + hashlib.sha256(data).hexdigest())
     except PaymentError as exc:
-        raise UploadError(f"/upload stopped: {exc}") from exc
+        raise UploadError(fmt("/upload stopped: {}", exc)) from exc
 
     state = getattr(resp, "payment_state", None) or {}
     record = state.get("record")
     if resp.status_code != 200 and record:
         # A payment was made and presented: what to do follows the record's state.
-        raise UploadError(_after_upload(resp, Path(record), urllib.parse.urlparse(base).netloc))
+        raise UploadError(_after_upload(resp, Path(record),
+                                        payment.named_host(urllib.parse.urlparse(base).netloc)))
     if resp.status_code == 413:
         raise UploadError(
             "/upload answered HTTP 413 to the request before the 402: the request exceeds "
             "this server's request/header size limit."
         )
     if resp.status_code != 200:
-        raise UploadError(f"/upload failed: HTTP {resp.status_code}: {payment._quoted(resp.text)}")
+        raise UploadError(fmt("/upload failed: HTTP {}: {}", resp.status_code,
+                              payment._quoted(resp.text)))
 
     try:
         j = resp.json()
     except Exception as exc:
-        raise UploadError(f"/upload returned non-JSON: {payment._quoted(resp.text)}") from exc
+        raise UploadError(fmt("/upload returned non-JSON: {}", payment._quoted(resp.text))) from exc
 
-    upload_url = raw(j.get("uploadURL"))       # the URL the helper PUTs to: data
+    upload_url = j.get("uploadURL")
     if not upload_url:
-        raise UploadError(f"/upload response missing uploadURL: {payment._quoted(json.dumps(j))}")
+        raise UploadError(fmt("/upload response missing uploadURL: {}",
+                              payment._quoted(json.dumps(j))))
     required_headers = j.get("requiredHeaders") or {}
     amount = j.get("amount")
     object_key = _object_key(upload_url)
@@ -170,11 +173,11 @@ def do_upload(
     # ── Step 2: PUT the bytes straight to the presigned storage URL ───────────
     # requiredHeaders are part of the storage signature and MUST be sent
     # verbatim. Content-Type is unsigned but sets the served MIME type.
-    put_headers = {raw(k): raw(v) for k, v in required_headers.items()}   # sent, not shown
+    put_headers = dict(required_headers)
     put_headers["Content-Type"] = content_type
-    put = outside_response(requests.put(upload_url, data=data, headers=put_headers, timeout=180))
+    put = requests.put(upload_url, data=data, headers=put_headers, timeout=180)
     if put.status_code not in (200, 201):
-        failed = f"PUT to storage failed: HTTP {put.status_code}: {put.text}"
+        failed = fmt("PUT to storage failed: HTTP {}: {}", put.status_code, put.text)
         if record:              # the payment was presented and answered: what to do follows it
             raise UploadError(_after_payment(failed, Path(record)))
         raise UploadError(failed)
@@ -203,7 +206,7 @@ def do_upload(
         )
     elif verify:
         try:
-            g = requests.get(raw(public_url), timeout=25)    # fetched, not shown
+            g = requests.get(public_url, timeout=25)
             result["verified"] = g.status_code == 200
             result["verifyStatus"] = g.status_code
         except Exception as exc:  # noqa: BLE001 - report, don't crash

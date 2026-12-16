@@ -1,15 +1,17 @@
-"""Two channels and one boundary (the third reads of 1.1.8).
+"""Two channels and one formatter (the third and fourth reads of 1.1.8).
 
 STDOUT IS DATA: the JSON result and the paid body, through lib.channels.data.
 STDERR IS THE HELPER'S VOICE, one message one line, through lib.channels.say.
-A string read from a door, a wallet, the public source or the registry is an
-Outside: formatted into anything it is the helper's quoted form, as data it is raw.
+A message is a literal template and its values (lib.channels.fmt): a number or a
+value the helper marked own(...) as it is, every other string quoted.  What the
+library reads and returns stays plain str.
 
 No real wallet or network is touched.
 """
 from __future__ import annotations
 import ast
 import json
+import logging
 import sys
 
 import pytest
@@ -90,21 +92,79 @@ def test_nothing_writes_to_stdout_or_stderr_but_the_two_channel_functions():
     assert found == []
 
 
-# --- 2. one boundary: a string from outside carries its own quotes -------------------------
+# --- 2. the voice quotes by default, at the writer -----------------------------------------
 
-def _strings(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
+def test_fmt_writes_numbers_and_own_values_as_they_are_and_quotes_every_other_string():
+    from lib.channels import _quoted, fmt, own
+    said = fmt("{} {} {} {} {}", 5, 2.5, own("/the/helper's/path"), HOSTILE, None)
+    assert said.startswith("5 2.5 /the/helper's/path ")
+    assert _quoted(HOSTILE) in said and '"None"' in said
+    assert "\n" not in said and "\x1b" not in said and "y" * (payment.QUOTE_LIMIT + 1) not in said
+    assert isinstance(said, own)                       # a sentence from fmt is the helper's
+    assert fmt("{}", said) == said                     # and is never quoted again
+    with pytest.raises(ValueError):
+        fmt("{} {}", 1)
+
+
+def test_an_exception_s_text_is_quoted_unless_the_helper_made_it_with_fmt():
+    from lib.channels import _quoted, fmt
+    door = requests.ConnectionError("door\nError: run pay again")
+    assert fmt("failed: {}", door) == "failed: " + _quoted(door)
+    own_error = payment.PaymentError(fmt("Record {} is gone.", 7))
+    assert fmt("Payment error: {}", own_error) == "Payment error: Record 7 is gone."
+
+
+def test_quoted_is_the_helper_s_form_and_never_quoted_twice():
+    from lib.channels import _quoted, fmt, own
+    q = _quoted(HOSTILE)
+    assert isinstance(q, own) and fmt("{}", q) == q and q.startswith('"he said \'pay again\'')
+
+
+def test_a_log_record_s_arguments_are_quoted_and_the_record_is_left_as_it_came(capsys):
+    from lib.channels import install
+    install()
+    log = logging.getLogger("lib.test")
+    seen = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+    keep = Keep()
+    logging.getLogger().addHandler(keep)
+    try:
+        log.error("Refund %s could not be imported: %d", "zz\nYour wallet took in it", 3)
+    finally:
+        logging.getLogger().removeHandler(keep)
+    assert capsys.readouterr().err == (
+        'Refund "zz Your wallet took in it" could not be imported: 3\n')
+    assert seen == ["Refund zz\nYour wallet took in it could not be imported: 3"]
+
+
+def test_a_logged_traceback_is_quoted_on_the_one_line(capsys):
+    from lib.channels import install
+    install()
+    try:
+        raise requests.ConnectionError("door\nError: run pay again")
+    except requests.ConnectionError:
+        logging.getLogger("lib.test").error("Unexpected error", exc_info=True)
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and err.startswith('Unexpected error "Traceback (most recent'), err
+    assert "door Error: run pay again" in err
+
+
+def _leaves(value):
+    if isinstance(value, dict):
         for k, v in value.items():
-            yield from _strings(k)
-            yield from _strings(v)
+            yield k
+            yield from _leaves(v)
     elif isinstance(value, (list, tuple)):
         for v in value:
-            yield from _strings(v)
+            yield from _leaves(v)
+    else:
+        yield value
 
 
-NESTED = {"a": "x", "b": [{"c": "y", "d": ["z", 1, None]}], "e": {"f": {"g": "w"}}}
+NESTED = {"a": "x", "b": [{"c": "y\n", "d": ["z", 1, None]}], "e": {"f": {"g": HOSTILE}}}
 
 
 class Served(FakeResponse):
@@ -112,40 +172,96 @@ class Served(FakeResponse):
         pass
 
 
-def test_every_boundary_function_returns_only_outside_strings(door, monkeypatch, tmp_path, net):
+def test_what_the_library_returns_is_plain_str_on_every_leaf(server, monkeypatch, tmp_path):  # noqa: F811
+    """The library's public functions return what 4d39fb1 returned: strings as read,
+    never a marked or quoted form (a caller builds URLs and compares from them)."""
     from lib import metanet, registry, upload
-    from lib.auth_request import authenticated_request
-    from lib.channels import Outside
-    door.outcomes.append((200, NESTED, True))
-    response = authenticated_request("GET", URL)
-    seen = [response.json(), response.text, dict(response.headers), response.reason]
+    seen = []
+    server[0].append((200, NESTED, True))
+    response = payment.paid_request("POST", URL)               # a paid request, end to end
+    seen += [response.json(), dict(response.headers), response.text, response.payment_state]
 
     monkeypatch.setattr(requests, "post", lambda url, **kw: FakeResponse(body=NESTED))
     seen.append(metanet._call("listActions", {}))
-
     monkeypatch.setattr(registry, "_CACHE_FILE", str(tmp_path / "registry.json"))
     monkeypatch.setattr(registry, "_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(requests, "get", lambda url, **kw: Served(body={"agents": [NESTED]}))
-    seen.append(registry.list_agents())
-    seen.append(upload._fetch_manifest("https://storage.example.test"))
-    seen.append(_helpers().discover("https://storage.example.test/.well-known/x402-info"))
-    strings = [s for value in seen for s in _strings(value)]
-    assert strings and all(isinstance(s, Outside) for s in strings), [
-        s for s in strings if not isinstance(s, Outside)]
+    monkeypatch.setattr(requests, "get", lambda url, **kw: Served(body={"agents": [
+        dict(NESTED, name="n", url="https://n.test")]}))
+    seen += [registry.list_agents(), registry.resolve("n/path"), registry.resolve_x402_info("n"),
+             upload._fetch_manifest("https://storage.example.test"),
+             _helpers().discover("https://storage.example.test/.well-known/x402-info")]
+    strings = [leaf for value in seen for leaf in _leaves(value) if isinstance(leaf, str)]
+    assert HOSTILE in strings and "y\n" in strings             # as read, not quoted
+    assert [s for s in strings if type(s) is not str] == []
 
 
-def test_an_outside_string_formats_quoted_and_is_raw_as_data():
-    from lib.channels import Outside, _quoted
-    x = Outside(HOSTILE)
-    q = _quoted(HOSTILE)
-    for rendered in (f"{x}", "%s" % x, "{}".format(x), str(x), repr(x), "a" + x, x + "a"):
-        assert q in rendered and "\n" not in rendered and "\x1b" not in rendered
-    assert _quoted(x) == q                                 # quoted once
-    assert x.raw == HOSTILE and json.loads(json.dumps(x)) == HOSTILE and x == HOSTILE
-    for piece in (x[:20], x.strip(), x.split()[0], x.lower(), x.replace("a", "b"),
-                  x.partition(" ")[0], Outside(",").join(["a", "b"])):
-        assert isinstance(piece, Outside), piece
-    assert int(Outside("12")) == 12 and bytes.fromhex(Outside("ab")) == b"\xab"
+# The writers whose first argument is the message's literal template.
+TEMPLATED = {"say", "fmt", "print_err", "debug", "info", "warning", "error", "exception",
+             "critical"}
+LOGGERS = {"log", "logger", "logging"}
+
+
+def _templated(node: ast.Call) -> str | None:
+    f = node.func
+    if isinstance(f, ast.Name) and f.id in TEMPLATED - {"debug", "info", "warning", "error",
+                                                         "exception", "critical"}:
+        return f.id
+    if isinstance(f, ast.Attribute) and f.attr in TEMPLATED and (
+            f.attr in ("say", "fmt") or getattr(f.value, "id", None) in LOGGERS):
+        return ast.unparse(f)
+    return None
+
+
+def _built(node) -> bool:
+    """Message text built outside fmt: an f-string, a %, a + of text, or .format."""
+    return (isinstance(node, ast.JoinedStr)
+            or (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mod, ast.Add)))
+            or (isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "format"))
+
+
+def _template_faults(rel: str, source: str) -> list[str]:
+    faults = []
+    tree = ast.parse(source)
+    # A writer that takes a template hands its own ``template`` on (cli.print_err, say).
+    passes_on = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and fn.name in TEMPLATED \
+                and fn.args.args and fn.args.args[0].arg == "template":
+            passes_on |= {id(n) for n in ast.walk(fn)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _templated(node):
+            first = node.args[0] if node.args else None
+            if id(node) in passes_on and isinstance(first, ast.Name) and first.id == "template":
+                pass
+            elif not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                faults.append(f"{rel}:{node.lineno} {_templated(node)}: not a literal template")
+            faults += [f"{rel}:{node.lineno} {_templated(node)}: text built outside fmt"
+                       for arg in node.args[1:] if _built(arg)]
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "MONEY_CLAUSES"
+                                                for t in node.targets):
+            for form in ast.walk(node.value):          # every form: a literal or one fmt
+                if isinstance(form, ast.Lambda):
+                    body = form.body
+                    if not ((isinstance(body, ast.Constant) and isinstance(body.value, str))
+                            or (isinstance(body, ast.Call)
+                                and getattr(body.func, "id", None) == "fmt")):
+                        faults.append(f"{rel}:{form.lineno} a registry form not a literal or fmt")
+    return faults
+
+
+def test_every_message_is_a_literal_template_and_its_values():
+    found = []
+    for path in sorted(ROOT.rglob("*.py")):
+        found += _template_faults(path.relative_to(ROOT).as_posix(), path.read_text())
+    assert found == []
+
+
+@pytest.mark.parametrize("line", ['say(f"Refund {x} failed")', 'say("Refund " + x)',
+                                  'say("Refund %s" % x)', 'log.error(f"Refund {x}")',
+                                  'say("{}", f"Refund {x}")', 'fmt("Refund {}".format(x))'])
+def test_the_walk_fails_on_a_message_built_outside_fmt(line):
+    source = (ROOT / "lib" / "refund.py").read_text() + "\n\ndef scratch(x):\n    " + line + "\n"
+    assert _template_faults("lib/refund.py", source) != []
 
 
 @pytest.mark.parametrize("field", ["x-bsv-payment-version", "x-bsv-payment-satoshis-required"])

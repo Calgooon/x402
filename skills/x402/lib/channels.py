@@ -1,4 +1,4 @@
-"""The helper's two channels, and the one boundary for text from outside.
+"""The helper's two channels, and the one formatter of what it says.
 
 STDOUT IS DATA (``data``): the JSON result and the paid response body, as
 received.  STDERR IS THE HELPER'S VOICE (``say``): one message is one line.
@@ -6,16 +6,20 @@ Nothing else in the helper writes to either (tests/test_two_channels.py walks
 the source for it); ``install`` routes the ``logging`` records of both entry
 points through ``say``.
 
-A string read from a door, a wallet, the public source or the registry is an
-``Outside``: formatted into anything it renders as the helper's quoted form
-(in quote marks, one line, no control characters, cut), so it can never speak
-in the helper's voice; used as data it is the raw string (``x.raw``,
-``json.dumps``, comparison, hashing, ``int``, ``bytes.fromhex``).
+A message is a literal template and its arguments: ``say("Refund {} could not
+be imported: {}", txid, exc)``.  ``fmt`` renders each argument: a number as it
+is; a value the helper made itself and marked ``own(...)`` as it is; every
+other string, wherever it came from, quoted (``_quoted``).  So nothing has to
+remember where a string came from: a door's, a wallet's or the registry's words
+can never appear unquoted, and a value the helper forgot to mark is only quoted
+too.  Strings themselves are never changed: what the library reads and returns
+is plain ``str``.
 
 This module imports nothing outside the standard library.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -26,117 +30,64 @@ import unicodedata
 QUOTE_LIMIT = 200
 
 
-def _quoted(text, limit: int = QUOTE_LIMIT) -> str:
-    """A source's own words, quoted: on one line, no control characters, no
-    double quote of its own (it cannot close the quote and speak on), cut at
-    ``limit`` characters.  An ``Outside`` is quoted once, from its raw text."""
-    raw = text.raw if isinstance(text, Outside) else str(text)
-    clean = "".join(" " if unicodedata.category(c)[0] in "CZ" and c != " " else c
-                    for c in raw)
-    clean = " ".join(clean.split()).replace('"', "'")
-    if len(clean) > limit:
-        clean = clean[:limit] + "..."
-    return f'"{clean}"'
-
-
-def _piece(method):
-    """A str method whose string results stay Outside."""
-    base = getattr(str, method)
-
-    def wrapped(self, *args, **kwargs):
-        return outside(base(self, *args, **kwargs))
-    wrapped.__name__ = method
-    return wrapped
-
-
-class Outside(str):
-    """Text from outside the helper: quoted wherever it is formatted, raw as data."""
+class own(str):
+    """Text the helper made itself (a path, a time, a command, an amount, a
+    sentence from ``fmt``): ``fmt`` writes it as it is.  Nothing else about it
+    differs from ``str``."""
 
     __slots__ = ()
 
-    @property
-    def raw(self) -> str:
-        return str.__str__(self)
-
-    def __str__(self) -> str:
-        return _quoted(self)
-
-    __repr__ = __str__
-
-    def __format__(self, spec: str) -> str:
-        return format(_quoted(self), spec)
-
-    def __add__(self, other):
-        return _quoted(self) + (other if isinstance(other, str) and not isinstance(other, Outside)
-                                else str(other))
-
-    def __radd__(self, other):
-        return str(other) + _quoted(self)
-
-    def __getitem__(self, key):
-        return outside(str.__getitem__(self, key))
-
-    for _name in ("strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "lower",
-                  "upper", "casefold", "title", "capitalize", "swapcase", "replace", "join",
-                  "partition", "rpartition", "expandtabs", "center", "ljust", "rjust", "zfill",
-                  "removeprefix", "removesuffix", "translate", "format", "format_map"):
-        if hasattr(str, _name):
-            locals()[_name] = _piece(_name)
-    del _name
+    def __new__(cls, value=""):
+        return str.__new__(cls, value)
 
 
-def outside(value):
-    """``value`` with every string in it (keys too, at every depth) an ``Outside``."""
-    if isinstance(value, Outside):
+def _quoted(text, limit: int = QUOTE_LIMIT) -> own:
+    """A source's own words, quoted: on one line, no control characters, no
+    double quote of its own (it cannot close the quote and speak on), cut at
+    ``limit`` characters.  Its result is the helper's (never quoted again)."""
+    clean = "".join(" " if unicodedata.category(c)[0] in "CZ" and c != " " else c
+                    for c in str(text))
+    clean = " ".join(clean.split()).replace('"', "'")
+    if len(clean) > limit:
+        clean = clean[:limit] + "..."
+    return own(f'"{clean}"')
+
+
+def _rendered(value):
+    """One argument of a message: a number or an ``own`` value as it is; an
+    exception the helper raised with a ``fmt`` sentence as that sentence;
+    anything else (an exception's text among it) quoted."""
+    if isinstance(value, own):
         return value
-    if isinstance(value, str):
-        return Outside(value)
-    if isinstance(value, dict):
-        return {outside(k): outside(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value)(outside(v) for v in value)
-    return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, BaseException) and len(value.args) == 1 and isinstance(value.args[0], own):
+        return value.args[0]
+    return _quoted(value)
 
 
-def raw(value):
-    """An ``Outside`` as its raw text, for use as data (anything else as it is)."""
-    return value.raw if isinstance(value, Outside) else value
+def fmt(template: str, *args) -> own:
+    """THE one formatter of the helper's words: ``template`` is a literal whose
+    ``{}`` take ``args`` in order, each rendered by ``_rendered``."""
+    pieces = template.split("{}")
+    if len(pieces) != len(args) + 1:
+        raise ValueError(f"{len(pieces) - 1} places for {len(args)} values: {template!r}")
+    out = [pieces[0]]
+    for value, piece in zip(args, pieces[1:]):
+        out.append(str(_rendered(value)))
+        out.append(piece)
+    return own("".join(out))
 
 
-_RESPONSE_CLASSES: dict = {}
+def capital(text) -> own:
+    """``text`` (the helper's) with its first letter a capital."""
+    text = str(text)
+    return own(text[:1].upper() + text[1:])
 
 
-def outside_response(response):
-    """A response from a door, a wallet or a source, read only as ``Outside``:
-    its body text, its JSON, its headers, its reason and its URL.  The same
-    object comes back (attributes set on it later stay); its bytes stay bytes."""
-    cls = type(response)
-    if cls not in _RESPONSE_CLASSES.values():
-        if cls not in _RESPONSE_CLASSES:
-            def text(self):
-                raw = self.__dict__["text"] if "text" in self.__dict__ else super(sub, self).text
-                return outside(raw)
-
-            def set_text(self, value):
-                self.__dict__["text"] = value
-
-            def json_(self, *args, **kwargs):
-                return outside(super(sub, self).json(*args, **kwargs))
-            sub = type("Outside" + cls.__name__, (cls,),
-                       {"text": property(text, set_text), "json": json_})
-            _RESPONSE_CLASSES[cls] = sub
-        response.__class__ = _RESPONSE_CLASSES[cls]
-    headers = getattr(response, "headers", None)
-    if headers is not None:
-        try:
-            for key in list(headers.keys()):
-                headers[outside(key)] = outside(headers.pop(key))
-        except (TypeError, AttributeError):
-            response.headers = outside(dict(headers))
-    for name in ("reason", "url"):
-        if isinstance(getattr(response, name, None), str):
-            setattr(response, name, outside(getattr(response, name)))
-    return response
+def joined(sep: str, items) -> own:
+    """The helper's ``items``, each rendered as ``fmt`` renders it, joined by ``sep``."""
+    return own(sep.join(str(_rendered(item)) for item in items))
 
 
 # --- the two channels ----------------------------------------------------------------------
@@ -151,8 +102,7 @@ _NOT_IN_A_LINE = re.compile("[\x00-\x1f\x7f-\x9f  ؜‎‏"
 
 def one_line(text, limit: int | None = None) -> str:
     """``text`` on one line: each line break and control character a space; cut at ``limit``."""
-    raw = text.raw if isinstance(text, Outside) else str(text)
-    line = _NOT_IN_A_LINE.sub(" ", raw)
+    line = _NOT_IN_A_LINE.sub(" ", str(text))
     return line[:limit] + "..." if limit is not None and len(line) > limit else line
 
 
@@ -164,7 +114,7 @@ def data(value) -> None:
     if isinstance(value, (dict, list)):
         text = json.dumps(value, indent=2)
     else:
-        text = value.raw if isinstance(value, Outside) else str(value)
+        text = str(value)
         isatty = getattr(sys.stdout, "isatty", None)
         if isatty and isatty():
             text = _NOT_ON_A_TERMINAL.sub("", text)
@@ -172,32 +122,43 @@ def data(value) -> None:
     sys.stdout.flush()
 
 
-def say(message, lead: str = "") -> None:
-    """THE one writer of stderr: one message, one line.  Every line break and control
-    character inside ``message`` becomes a space before it is written, so nothing
-    interpolated into it can begin a line or move the cursor.  ``lead`` is the
-    helper's own constant prefix (a color and a label), never outside text."""
-    sys.stderr.write(lead + one_line(message) + "\n")
+def say(template: str, *args, lead: str = "") -> None:
+    """THE one writer of stderr: one message, one line.  The message is
+    ``fmt(template, *args)``; every line break and control character in it then
+    becomes a space, so nothing in it can begin a line or move the cursor.
+    ``lead`` is the helper's own constant prefix (a color and a label)."""
+    sys.stderr.write(lead + one_line(fmt(template, *args)) + "\n")
     sys.stderr.flush()
 
 
 class _Voice(logging.Handler):
-    """One log record, one line, through ``say``."""
+    """One log record, one line, through ``say``: its message is a literal
+    %-template, and each argument is rendered as ``fmt`` renders it."""
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            say(self.format(record))
+            record = copy.copy(record)     # another handler sees the record as it came
+            if record.args:
+                args = record.args if isinstance(record.args, tuple) else (record.args,)
+                record.msg, record.args = str(record.msg) % tuple(_rendered(a) for a in args), ()
+            trace = (self.formatter or logging.Formatter()).formatException(record.exc_info) \
+                if record.exc_info else None
+            record.exc_info = record.exc_text = None
+            if trace:                      # a traceback carries others' words: quoted, long
+                say("{} {}", own(self.format(record)), _quoted(trace, 4000))
+            else:
+                say("{}", own(self.format(record)))
         except Exception:
             self.handleError(record)
 
 
-def install(level: int = logging.WARNING, fmt: str = "%(message)s") -> None:
+def install(level: int = logging.WARNING, layout: str = "%(message)s") -> None:
     """Route the ``logging`` output of an entry point through ``say`` (once per process)."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         if isinstance(handler, _Voice):
             root.removeHandler(handler)
     voice = _Voice()
-    voice.setFormatter(logging.Formatter(fmt))
+    voice.setFormatter(logging.Formatter(layout))
     root.addHandler(voice)
     root.setLevel(level)

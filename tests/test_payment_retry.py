@@ -498,7 +498,8 @@ def test_pending_write_failure_prints_payment_json(server, monkeypatch, capsys):
     # identifiers, and never prints the record or its transaction.
     err = capsys.readouterr().err
     assert "Could not write the payment record" in err and f"{TXID}.json" in err
-    assert "derivation prefix test-quote" in err and "AQID" not in err
+    # The prefix is the door's (quoted); the suffix and the path are the helper's own.
+    assert 'derivation prefix "test-quote"' in err and "AQID" not in err
     assert len(actions) == 1 and len(calls) == 1
     # The record of what was asked, written before the wallet paid, is still there.
     [intent] = list(payment.PENDING_DIR.glob("*.json"))

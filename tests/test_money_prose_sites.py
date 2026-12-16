@@ -75,7 +75,7 @@ def test_the_scan_fails_on_a_new_flat_sentence_at_a_call_site():
     old scans with, now fails."""
     path = SKILL / "lib" / "payment.py"
     source = path.read_text()
-    site = 'message = f"{lead}{_stop_sentence(record, path)}"'
+    site = 'message = fmt("{}{}"'
     assert site in source
     scratch = source.replace(site, site[:-1] + ' You have paid; the money is not lost and your '
                              'coins are safe."', 1)
@@ -92,7 +92,7 @@ def test_the_scan_knows_the_words_a_money_sentence_can_hide_behind(sentence):
     and its kin fail it."""
     path = SKILL / "lib" / "upload.py"
     source = path.read_text()
-    site = 'return f"{lead}. {payment._money(record)} Record: {record_path}."'
+    site = 'return fmt("{}. {} Record: {}."'
     assert site in source
     scratch = source.replace(site, site[:-1] + f' {sentence}"', 1)
     assert any(sentence in line for line in _outside(path, scratch))

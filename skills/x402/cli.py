@@ -33,7 +33,7 @@ from lib.auth_request import authenticated_request, AuthRequestError
 from lib.session import load_session, clear_session, clear_all_sessions, Session
 from lib.metanet import get_identity_key, MetaNetClientError
 from lib import registry
-from lib.channels import data, install, one_line, say
+from lib.channels import data, fmt, install, one_line, own, say
 
 # payment.py may not exist yet (built in parallel); import conditionally.
 try:
@@ -59,29 +59,24 @@ log = logging.getLogger("x402-client")
 # Stdout is data (lib.channels.data): the JSON result and the paid body.  Everything
 # the helper says is on stderr (lib.channels.say), one message one line.
 
-def print_err(msg: str):
-    """An error, said on stderr."""
-    say(msg, lead="Error: ")
+def print_err(template: str, *args):
+    """An error, said on stderr (a literal template and its values, as ``say`` takes them)."""
+    say(template, *args, lead="Error: ")
 
 
-def print_header(label: str, value: str):
-    """A labeled value, said on stderr."""
-    say(f"{label}: {value}", lead="  ")
-
-
-def print_section(title: str):
-    """A section's title, said on stderr."""
-    say(title)
+def print_header(label: str, value):
+    """A labeled value, said on stderr: the label the helper's, the value as ``fmt`` renders it."""
+    say("{}: {}", own(label), value, lead="  ")
 
 
 def format_age(seconds: float) -> str:
     """Format an age in seconds as a human-readable string."""
     if seconds < 60:
-        return f"{seconds:.0f}s"
+        return own(f"{seconds:.0f}s")
     elif seconds < 3600:
-        return f"{seconds / 60:.1f}m"
+        return own(f"{seconds / 60:.1f}m")
     else:
-        return f"{seconds / 3600:.1f}h"
+        return own(f"{seconds / 3600:.1f}h")
 
 
 def print_session(session: Session):
@@ -93,38 +88,40 @@ def print_session(session: Session):
     print_header("Server nonce", session.server_nonce_b64)
     print_header("Client nonce", session.client_nonce_b64)
     print_header("Age", format_age(age))
-    print_header("Expired", str(session.is_expired()))
+    print_header("Expired", own(str(session.is_expired())))
 
 
 def print_response(resp, label: str = "Response"):
     """Print an HTTP response in a clean, readable format."""
     # Status line
-    say(f"{label}: {resp.status_code} {getattr(resp, 'signature_verdict', 'UNSIGNED')} {resp.reason}")
+    say("{}: {} {}{}", own(label), resp.status_code,
+        own(getattr(resp, "signature_verdict", "UNSIGNED")),
+        fmt(" {}", resp.reason) if resp.reason else own(""))
 
     # Auth headers (x-bsv-auth-*)
     auth_hdrs = {k: v for k, v in resp.headers.items() if k.lower().startswith("x-bsv-auth-")}
     if auth_hdrs:
-        print_section("Auth headers")
+        say("Auth headers")
         for k, v in sorted(auth_hdrs.items()):
-            print_header(k, v)
+            say("{}: {}", k, v, lead="  ")          # the door's names and values
 
     # Payment headers (x-bsv-payment-*)
     pay_hdrs = {k: v for k, v in resp.headers.items() if k.lower().startswith("x-bsv-payment")}
     if pay_hdrs:
-        print_section("Payment headers")
+        say("Payment headers")
         for k, v in sorted(pay_hdrs.items()):
-            print_header(k, v)
+            say("{}: {}", k, v, lead="  ")
 
     # Body: on stdout, the one thing a script reads (JSON pretty-printed, else as sent).
     body = resp.text
     if body:
-        print_section("Body")
+        say("Body")
         try:
             data(json.loads(body))
         except (json.JSONDecodeError, ValueError):
             data(body)
     else:
-        print_section("Body: (empty)")
+        say("Body: (empty)")
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +133,7 @@ def cmd_identity(args):
     try:
         key = get_identity_key()
     except MetaNetClientError as e:
-        print_err(str(e))
+        print_err("{}", e)
         print_err(
             "Make sure MetaNet Client is running "
             "(look for the app in /Applications)."
@@ -151,21 +148,21 @@ def cmd_handshake(args):
     """Perform BRC-31 handshake with a server."""
     server_url = args.server_url.rstrip("/")
 
-    say(f"Performing BRC-31 handshake with {server_url}...")
+    say("Performing BRC-31 handshake with {}...", server_url)
     try:
         session = do_handshake(server_url)
     except HandshakeError as e:
-        print_err(str(e))
+        print_err("{}", e)
         return 1
     except MetaNetClientError as e:
-        print_err(str(e))
+        print_err("{}", e)
         print_err(
             "Make sure MetaNet Client is running."
         )
         return 1
 
     say("Handshake successful.")
-    print_section("Session")
+    say("Session")
     print_session(session)
     return 0
 
@@ -176,9 +173,9 @@ def cmd_session(args):
     if args.clear_all:
         from lib.session import list_session_files
         files = list_session_files()
-        say(f"Sessions to clear: {len(files)}")
+        say("Sessions to clear: {}", len(files))
         for path in files:
-            say(path.name)
+            say("{}", own(path.name))
         if args.dry_run:
             say("Dry run: no sessions deleted.")
             return 0
@@ -186,7 +183,7 @@ def cmd_session(args):
         if count == 0:
             say("No stored sessions to clear.")
         else:
-            say(f"Cleared {count} stored session(s).")
+            say("Cleared {} stored session(s).", count)
         return 0
 
     if args.dry_run:
@@ -201,9 +198,9 @@ def cmd_session(args):
         server_url = args.server_url.rstrip("/")
         deleted = clear_session(server_url)
         if deleted:
-            say(f"Cleared session for {server_url}.")
+            say("Cleared session for {}.", server_url)
         else:
-            say(f"No stored session found for {server_url}.")
+            say("No stored session found for {}.", server_url)
         return 0
 
     # show session
@@ -214,11 +211,11 @@ def cmd_session(args):
     server_url = args.server_url.rstrip("/")
     session = load_session(server_url)
     if session is None:
-        say(f"No stored session for {server_url}.")
-        say(f"Run: python3 cli.py handshake {server_url}")
+        say("No stored session for {}.", server_url)
+        say("Run: python3 cli.py handshake {}", server_url)
         return 1
 
-    print_section("Stored session")
+    say("Stored session")
     print_session(session)
 
     # The session as JSON, for scripting: data, on stdout.
@@ -231,7 +228,7 @@ def cmd_list(args):
     try:
         agents = registry.list_agents()
     except Exception as e:
-        print_err(f"Could not load agent registry: {e}")
+        print_err("Could not load agent registry: {}", e)
         return 1
 
     if not agents:
@@ -260,10 +257,10 @@ def cmd_auth(args):
     try:
         url = registry.resolve(url)
     except ValueError as e:
-        print_err(str(e))
+        print_err("{}", e)
         return 1
 
-    say(f"BRC-31 auth request: {method} {url}")
+    say("BRC-31 auth request: {} {}", own(method), url)
 
     try:
         resp = authenticated_request(
@@ -272,13 +269,13 @@ def cmd_auth(args):
             body=body,
         )
     except AuthRequestError as e:
-        print_err(str(e))
+        print_err("{}", e)
         return 1
     except HandshakeError as e:
-        print_err(f"Handshake failed: {e}")
+        print_err("Handshake failed: {}", e)
         return 1
     except MetaNetClientError as e:
-        print_err(str(e))
+        print_err("{}", e)
         print_err("Make sure MetaNet Client is running.")
         return 1
 
@@ -290,7 +287,7 @@ def cmd_auth(args):
     if refund is not None:
         data({"refund": refund})
         if not refund.get("accepted"):
-            print_err(_import_saved(refund))
+            print_err("{}", _import_saved(refund))
             return 1
 
     # Return non-zero for server errors (5xx), but 0 for client errors (4xx)
@@ -303,8 +300,8 @@ def cmd_auth(args):
 def _import_saved(refund: dict) -> str:
     from lib.payment import HELPER, NEXT, words
     if not refund.get("command"):           # it was not saved: say so, never "with None"
-        return words(HELPER, "refund_not_saved", refund.get("error")) + "."
-    return words(NEXT, "import_saved_cmd", refund.get("command")) + "."
+        return fmt("{}.", words(HELPER, "refund_not_saved", own(refund.get("error"))))
+    return fmt("{}.", words(NEXT, "import_saved_cmd", own(refund.get("command"))))
 
 
 def print_payment_outcome(resp) -> int:
@@ -318,7 +315,7 @@ def print_payment_outcome(resp) -> int:
         data(outcome)
     refund = outcome.get("refund")
     if refund and not refund.get("accepted"):
-        print_err(_import_saved(refund))
+        print_err("{}", _import_saved(refund))
         return 1
     return 0
 
@@ -330,8 +327,8 @@ def print_open_records(method=None, url=None, body=None) -> None:
         notice = open_records_notice(method, url, body)
     except Exception:
         return
-    for line in notice.splitlines():
-        print_err(line)
+    for line in notice.splitlines():        # each a sentence from the registry (words)
+        print_err("{}", own(line))
 
 
 def cmd_pay(args):
@@ -354,10 +351,10 @@ def cmd_pay(args):
     try:
         url = registry.resolve(url)
     except ValueError as e:
-        print_err(str(e))
+        print_err("{}", e)
         return 1
 
-    say(f"BRC-31 auth + BRC-29 payment request: {method} {url}")
+    say("BRC-31 auth + BRC-29 payment request: {} {}", own(method), url)
 
     print_open_records(method, url, body)
     try:
@@ -368,16 +365,16 @@ def cmd_pay(args):
             pay_again=args.pay_again,
         )
     except PaymentError as e:
-        print_err(f"Payment error: {e}")
+        print_err("Payment error: {}", e)
         return 1
     except AuthRequestError as e:
-        print_err(str(e))
+        print_err("{}", e)
         return 1
     except HandshakeError as e:
-        print_err(f"Handshake failed: {e}")
+        print_err("Handshake failed: {}", e)
         return 1
     except MetaNetClientError as e:
-        print_err(str(e))
+        print_err("{}", e)
         print_err("Make sure MetaNet Client is running.")
         return 1
 
@@ -397,7 +394,7 @@ def cmd_retry_payment(args):
         else:
             response = retry_payment(args.file, sign_whole=True if args.sign_multipart_whole else None)
     except (PaymentError, OSError, ValueError) as exc:
-        print_err(str(exc))
+        print_err("{}", exc)
         return 1
     print_response(response)
     failed = print_payment_outcome(response)
@@ -417,12 +414,12 @@ def cmd_upload(args):
             pay_again=args.pay_again,
         )
     except UploadError as e:
-        print_err(str(e))
+        print_err("{}", e)
         return 1
 
     data(result)
     if result.get("publicURL"):
-        say(f"Public URL: {result['publicURL']}")
+        say("Public URL: {}", result["publicURL"])
     return 0
 
 
@@ -612,7 +609,7 @@ def main() -> int:
     # --- Dispatch ---
     if args.command is None:
         for line in parser.format_help().splitlines():
-            say(line)
+            say("{}", own(line))
         return 0
 
     dispatch = {
@@ -629,7 +626,7 @@ def main() -> int:
     handler = dispatch.get(args.command)
     if handler is None:
         for line in parser.format_help().splitlines():
-            say(line)
+            say("{}", own(line))
         return 1
 
     try:
@@ -640,7 +637,7 @@ def main() -> int:
     except Exception as e:
         # Catch-all for unexpected errors (its traceback is logged under --verbose)
         log.debug("Unexpected error", exc_info=True)
-        print_err(f"Unexpected error: {e}")
+        print_err("Unexpected error: {}", e)
         return 1
 
 

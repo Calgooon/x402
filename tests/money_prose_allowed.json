@@ -88,24 +88,12 @@
   "402 response is missing x-bsv-payment-version header. The server may not support BRC-29 payments."
  ],
  [
-  "error",
-  "Unsupported payment version: server="
- ],
- [
   "header",
   "x-bsv-payment-satoshis-required"
  ],
  [
   "error",
   "402 response is missing x-bsv-payment-satoshis-required header."
- ],
- [
-  "error",
-  "Invalid x-bsv-payment-satoshis-required value: "
- ],
- [
-  "error",
-  "x-bsv-payment-satoshis-required must be > 0, got "
  ],
  [
   "header",
@@ -118,10 +106,6 @@
  [
   "header",
   "x-bsv-payment-transports"
- ],
- [
-  "error",
-  "Failed to derive payment public key: "
  ],
  [
   "log",
@@ -142,10 +126,6 @@
  [
   "label",
   "BRC-29 payment output"
- ],
- [
-  "error",
-  "Failed to create payment transaction: "
  ],
  [
   "log",
@@ -184,24 +164,8 @@
   "retry-payment"
  ],
  [
-  "label",
-  " Saved payment: "
- ],
- [
-  "label",
-  "Payment "
- ],
- [
-  "label",
-  ". Saved payment: "
- ],
- [
   "error",
   "Use the wallet identity that created this payment to import its refund."
- ],
- [
-  "command",
-  "retry-payment --sign-multipart "
  ],
  [
   "command",
@@ -218,10 +182,6 @@
  [
   "key",
   "refunded"
- ],
- [
-  "label",
-  "payment "
  ],
  [
   "log",
@@ -262,10 +222,6 @@
  [
   "label",
   "a payment"
- ],
- [
-  "label",
-  " sats to "
  ],
  [
   "key",
@@ -344,14 +300,6 @@
   "Use 'auth' command for authenticated requests without payment, or wait for payment.py to be completed."
  ],
  [
-  "label",
-  "BRC-31 auth + BRC-29 payment request: "
- ],
- [
-  "label",
-  "Payment error: "
- ],
- [
   "help",
   "BRC-31 authentication + BRC-29 payment client CLI."
  ],
@@ -394,5 +342,85 @@
  [
   "label",
   "a payment for this request"
+ ],
+ [
+  "label",
+  "{} sats to {}"
+ ],
+ [
+  "label",
+  "Payment {}: {} Saved payment: {}.{}"
+ ],
+ [
+  "label",
+  "Payment {}: {}. Saved payment: {}. {}"
+ ],
+ [
+  "label",
+  "payment {}"
+ ],
+ [
+  "error",
+  "Unsupported payment version: server={}, client={}"
+ ],
+ [
+  "error",
+  "x-bsv-payment-satoshis-required must be > 0, got {}"
+ ],
+ [
+  "label",
+  "{} sats"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {} Saved payment: {}.{} Command: {}"
+ ],
+ [
+  "label",
+  "Payment {}: a send starts only once the record says so on disk{}. {}.{}"
+ ],
+ [
+  "label",
+  "Payment {}: the door's answer is saved at {}; {}"
+ ],
+ [
+  "label",
+  "Payment {}: the quote window closed at {}, so it is not presented again. {} Saved payment: {}."
+ ],
+ [
+  "error",
+  "Invalid x-bsv-payment-satoshis-required value: {}"
+ ],
+ [
+  "error",
+  "Failed to derive payment public key: {}"
+ ],
+ [
+  "error",
+  "Failed to create payment transaction: {}"
+ ],
+ [
+  "command",
+  "retry-payment --sign-multipart {}|{} on this record (the {} switch: {}, {} or auto)"
+ ],
+ [
+  "label",
+  "payment {}; record closed"
+ ],
+ [
+  "label",
+  "Payment {}: could not save the record {}: {}. The record of what was asked stays at {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. Saved payment: {}."
+ ],
+ [
+  "label",
+  "BRC-31 auth + BRC-29 payment request: {} {}"
+ ],
+ [
+  "label",
+  "Payment error: {}"
  ]
 ]

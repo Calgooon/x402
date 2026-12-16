@@ -64,7 +64,7 @@ class MetaNetClientError(Exception):
 
 
 
-from lib.channels import _quoted, outside, outside_response, raw  # noqa: E402,F401
+from lib.channels import _quoted, fmt, own  # noqa: E402,F401
 
 def _never_connected(exc: BaseException) -> bool:
     """The connection was never made (refused, or no answer to the connect)."""
@@ -104,26 +104,26 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
     base = wallet_url()
     url = f"{base}/{method_name}"
     try:
-        resp = outside_response(requests.post(
+        resp = requests.post(
             url,
             headers=COMMON_HEADERS,
             json=params,
             timeout=timeout,
-        ))
+        )
     except requests.ConnectionError as e:
         raise MetaNetClientError(
-            f"Cannot connect to MetaNet Client at {base} (or the connection "
-            "dropped). Is the application running?",
+            fmt("Cannot connect to MetaNet Client at {} (or the connection dropped). Is the "
+                "application running?", own(base)),
             unreachable=_never_connected(e),
         ) from e
     except requests.Timeout as e:
         raise MetaNetClientError(
-            f"MetaNet Client request to /{method_name} timed out. "
-            "The wallet may be waiting for user approval."
+            fmt("MetaNet Client request to /{} timed out. The wallet may be waiting for user "
+                "approval.", own(method_name))
         ) from e
     except requests.RequestException as e:
         raise MetaNetClientError(
-            f"HTTP error calling MetaNet Client /{method_name}: {e}"
+            fmt("HTTP error calling MetaNet Client /{}: {}", own(method_name), e)
         ) from e
 
     # Parse the response body
@@ -131,23 +131,23 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
         data = resp.json()
     except (json.JSONDecodeError, ValueError) as e:
         raise MetaNetClientError(
-            f"MetaNet Client /{method_name} returned invalid JSON "
-            f"(HTTP {resp.status_code}): {_quoted(resp.text)}"
+            fmt("MetaNet Client /{} returned invalid JSON (HTTP {}): {}", own(method_name),
+                resp.status_code, _quoted(resp.text))
         ) from e
 
     # Check for error responses from the wallet
     if not resp.ok:
         error_msg = data.get("message") or data.get("error") or resp.text
         raise MetaNetClientError(
-            f"MetaNet Client /{method_name} returned HTTP {resp.status_code}: "
-            f"{_quoted(error_msg)}",
+            fmt("MetaNet Client /{} returned HTTP {}: {}", own(method_name), resp.status_code,
+                _quoted(error_msg)),
             answered=True,
         )
 
     # Some wallet errors come back as 200 with an error field
     if isinstance(data, dict) and data.get("error"):
         raise MetaNetClientError(
-            f"MetaNet Client /{method_name} error: {_quoted(data['error'])}",
+            fmt("MetaNet Client /{} error: {}", own(method_name), _quoted(data['error'])),
             answered=True,
         )
 
@@ -171,10 +171,10 @@ def get_identity_key() -> str:
     pubkey = result.get("publicKey")
     if not pubkey or not isinstance(pubkey, str):
         raise MetaNetClientError(
-            f"Unexpected getPublicKey response (missing 'publicKey'): {result}"
+            fmt("Unexpected getPublicKey response (missing 'publicKey'): {}", result)
         )
-    _identity_cache[base] = raw(pubkey)
-    return raw(pubkey)
+    _identity_cache[base] = pubkey
+    return pubkey
 
 
 def reset_identity_cache() -> None:
@@ -213,9 +213,9 @@ def get_public_key(
     pubkey = result.get("publicKey")
     if not pubkey or not isinstance(pubkey, str):
         raise MetaNetClientError(
-            f"Unexpected getPublicKey response (missing 'publicKey'): {result}"
+            fmt("Unexpected getPublicKey response (missing 'publicKey'): {}", result)
         )
-    return raw(pubkey)
+    return pubkey
 
 
 def create_signature(
@@ -251,12 +251,12 @@ def create_signature(
     sig_array = result.get("signature")
     if sig_array is None:
         raise MetaNetClientError(
-            f"Unexpected createSignature response (missing 'signature'): {result}"
+            fmt("Unexpected createSignature response (missing 'signature'): {}", result)
         )
     if not isinstance(sig_array, list):
         raise MetaNetClientError(
-            f"Unexpected createSignature response ('signature' is not an array): "
-            f"{type(sig_array)}"
+            fmt("Unexpected createSignature response ('signature' is not an array): {}",
+                own(str(type(sig_array))))
         )
 
     # Convert JSON number array back to bytes
@@ -314,9 +314,8 @@ def create_action(
 
     if "txid" not in result:
         raise MetaNetClientError(
-            f"Unexpected createAction response (missing 'txid'): {result}"
+            fmt("Unexpected createAction response (missing 'txid'): {}", result)
         )
-    result["txid"] = raw(result["txid"])        # named in paths and URLs: data
 
     # Convert tx from JSON number array to bytes. Some wallet builds
     # serialize the byte array as an object with numeric string keys
@@ -331,13 +330,13 @@ def create_action(
             )
         except (KeyError, ValueError, TypeError) as exc:
             raise MetaNetClientError(
-                f"Unexpected createAction response ('tx' object not "
-                f"convertible to bytes): {exc}"
+                fmt("Unexpected createAction response ('tx' object not convertible to bytes): {}",
+                    exc)
             )
     elif tx_array is not None:
         raise MetaNetClientError(
-            f"Unexpected createAction response ('tx' is not an array): "
-            f"{type(tx_array)}"
+            fmt("Unexpected createAction response ('tx' is not an array): {}",
+                own(str(type(tx_array))))
         )
 
     return result
@@ -377,14 +376,15 @@ def scan_actions_paying(locking_script: str, window: int = 50,
         left = give_up - time.monotonic()
         if left <= 0:
             raise MetaNetClientError(
-                f"the wallet's listing did not finish within {budget:g} seconds")
+                fmt("the wallet's listing did not finish within {} seconds",
+                    own(format(budget, 'g'))))
         return _call("listActions", params, timeout=min(30, left))
 
     head = ask({"labels": [], "limit": 1})
     total = head.get("totalActions")
     if not isinstance(total, int) or total < 0:
         raise MetaNetClientError(
-            f"Unexpected listActions response (missing 'totalActions'): {head}",
+            fmt("Unexpected listActions response (missing 'totalActions'): {}", head),
             answered=True,
         )
     depth = window
@@ -414,11 +414,11 @@ def scan_actions_paying(locking_script: str, window: int = 50,
         actions = result.get("actions")
         if not isinstance(actions, list):
             raise MetaNetClientError(
-                f"Unexpected listActions response (missing 'actions'): {result}",
+                fmt("Unexpected listActions response (missing 'actions'): {}", result),
                 answered=True,
             )
         found = [a for a in actions if isinstance(a, dict) and any(
-            str(raw(o.get("lockingScript", ""))).lower() == want
+            str(o.get("lockingScript", "")).lower() == want
             for o in a.get("outputs") or [] if isinstance(o, dict))]
         if found:
             return found, total, depth

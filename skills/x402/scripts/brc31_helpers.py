@@ -51,13 +51,13 @@ from lib.payment import paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
-from lib.channels import data, install, outside_response, say
+from lib.channels import data, install, own, say
 
 
 def discover(manifest_url):
     """Fetch an x402-info manifest from a URL. Returns parsed JSON or error."""
     try:
-        resp = outside_response(_requests.get(manifest_url, timeout=10))
+        resp = _requests.get(manifest_url, timeout=10)
         if resp.status_code == 200:
             info = resp.json()
             # Annotate with refund summary for display
@@ -96,7 +96,7 @@ def _pay_from_args():
 
 def _usage():
     for line in __doc__.splitlines():
-        say(line)
+        say("{}", own(line))
 
 
 def main():
@@ -183,7 +183,7 @@ def main():
             method, url, body, _ = _pay_args()
             notice = open_records_notice(method, url, body)
             for line in notice.splitlines():
-                say(line)
+                say("{}", own(line))        # a sentence from the registry (words)
             resp = _pay_from_args()
         result = {
             "status": resp.status_code,
@@ -268,7 +268,7 @@ def main():
         })
 
     else:
-        say(f"Unknown command: {cmd}")
+        say("Unknown command: {}", cmd)
         _usage()
         sys.exit(1)
 
