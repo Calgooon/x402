@@ -125,15 +125,16 @@ try:
          answer=out.get("error", out.get("status")))
 
     wallet("_pad", {"bytes": 9000})
-    for form, switch, expected, fallback in (
+    # One request per form: a second pay of the SAME request would resume its record.
+    for n, (form, switch, expected, fallback) in enumerate((
             ("media-type (switch off, the default)", None, "refused", False),
             ("whole (switch on, as 1.1.5's =1)", "1", 200, False),
-            ("auto (media-type, then whole once)", "auto", 200, True)):
+            ("auto (media-type, then whole once)", "auto", 200, True))):
         if switch:
             os.environ["X402_SIGN_MULTIPART_BOUNDARY"] = switch
         else:
             os.environ.pop("X402_SIGN_MULTIPART_BOUNDARY", None)
-        out = paid(door, '{"q":4}')
+        out = paid(door, '{"q":4,"form":%d}' % n)
         got = out.get("status") if out.get("status") == 200 else "refused"
         step(f"multipart {form}", [expected, 1, fallback],
              [got, out["createAction"], out.get("record", {}).get("signing_fallback_used")], **out)
