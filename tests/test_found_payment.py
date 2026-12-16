@@ -215,8 +215,9 @@ def test_found_after_the_quote_lapsed_says_one_sentence_and_pays_nothing_more(se
     path, record = _record()
     sentence, rest = words.split(" Record: ")
     assert sentence.count(". ") == 0 and sentence.endswith(".")
-    assert sentence.startswith(f"Your wallet made payment {made['txid']} of 5 sats to "
-                               "service.example.test, and it was not delivered")
+    assert sentence.startswith(f"Your wallet listed payment {made['txid']} of 5 sats to "
+                               "service.example.test as sent at ")
+    assert "; it was not delivered because the quote ran out" in sentence
     assert "the money is not lost" in sentence and "nothing to run again" in sentence
     assert "service.example.test's operator can take it in" in sentence
     assert rest == f"{path}."
@@ -275,7 +276,9 @@ def test_a_wrong_transaction_from_the_source_is_refused(server, net, monkeypatch
         payment.paid_request("POST", URL)
     words = str(exc.value)
     assert f"the transaction {beef.TX_SOURCE_HOST} gave was refused" in words
-    assert made["why"] in words and "nothing to run again" in words
+    # Inside the quote: the same payment can still be presented, so not "nothing to run".
+    assert made["why"] in words and "nothing to run again" not in words
+    assert "retry-payment on this record can still present it" in words
     _, record = _record()
     assert made["why"] in record["transaction_refused"] and "payment" not in record
     assert len(calls) == 1 and len(actions) == 1          # nothing presented, nothing paid again
@@ -304,7 +307,7 @@ def test_a_payment_the_wallet_did_not_broadcast_is_not_fetched(server, net, monk
     with pytest.raises(payment.PaymentError, match="holds payment " + "ab" * 32 + " for this "
                        "request but has not sent it") as exc:
         payment.paid_request("POST", URL)
-    assert "made payment" not in str(exc.value) and "nothing is paid yet" in str(exc.value)
+    assert "made payment" not in str(exc.value) and "no coins have left it" in str(exc.value)
     assert net.gets == [] and len(calls) == 1 and len(actions) == 1
 
 

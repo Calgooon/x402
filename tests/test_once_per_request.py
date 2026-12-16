@@ -123,7 +123,7 @@ def test_an_undelivered_payment_stops_pay_and_the_flag_buys_again(server, net, m
     with pytest.raises(payment.PaymentError) as exc:
         payment.paid_request("POST", URL)
     words = str(exc.value)
-    assert words.startswith(f"Your wallet made payment {made['txid']} of 5 sats")
+    assert words.startswith(f"Your wallet listed payment {made['txid']} of 5 sats")
     assert f"record is {path}" in words and "add --pay-again" in words
     assert len(actions) == 1 and len(calls) == 1   # no quote, no payment
 
@@ -161,7 +161,7 @@ def test_an_unsent_payment_after_its_quote_stops_with_its_own_words(server, net,
         payment.paid_request("POST", URL)
     words = str(exc.value)
     assert "holds payment " + "ab" * 32 in words and "has not sent it" in words
-    assert "nothing is paid yet" in words and "made payment" not in words
+    assert "no coins have left it" in words and "made payment" not in words
     assert len(actions) == 1 and len(calls) == 1
 
 

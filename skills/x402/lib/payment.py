@@ -33,6 +33,7 @@ import shlex
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 from email.utils import parsedate_to_datetime
 import re
 
@@ -117,7 +118,7 @@ PAID_ANSWERS = (
      "Stops. Says the door may already have taken an earlier send (most doors check the quote before the payment), so you may have paid; never pays again; names the door's status or owed route if an earlier answer gave one, else the operator",
      'kept as `expired-after-send`'),
     ('409, or `ERR_PAYMENT_REPLAYED` (x402agency.com doors: presented twice, or still being processed; reference: its wallet did not newly accept)',
-     'Stops. After a send whose answer was lost: says the door took the first send, so you have paid and the answer was lost, and what to do',
+     'Stops. Says the door will not take this send: an earlier send was taken or is still being processed (after a lost answer, it says that answer was lost), or the door\'s wallet did not accept it, so you may have paid; never pays again; says what to do',
      'kept as `replayed-unconfirmed`; `retry-payment` presents the same payment while the window is open'),
     ('Any 402 (signed or not)',
      'Stops. Never pays again; names the txid and the record',
@@ -969,19 +970,13 @@ def _what_to_do(record: dict) -> str:
 
 def _window_closed(record: dict, path: Path, reason: str) -> PaymentError:
     """The window closed with no final answer from the door. Never says 'unclaimed'."""
-    if record.get("sends", 0) > 0:
-        sent = ("The wallet made this payment and it was sent, so the door may have taken it. "
-                "No new payment was made, and none will be.")
-    else:
-        sent = ("The wallet made this payment, but it was never presented to the door: no send "
-                "started inside the window. The door holds no claim to it; its coins sit at the "
-                "door's derived key and come back only by the door's refund. No new payment was "
-                "made, and none will be.")
+    record.update(state="window-closed", terminal_at=time.time())
     message = (
         f"the quote window closed at {_when(record['expires_at'])} before the door gave a final "
-        f"answer; {_last_answer(record)}. {sent} Keep this file: it holds the txid, derivation "
-        f"prefix and suffix. {_what_to_do(record)}")
-    record.update(state="window-closed", terminal_at=time.time(), recovery_message=message)
+        f"answer; {_last_answer(record)}. {_money(record)}. No new payment was made, and none "
+        f"will be. Keep this file: it holds the txid, derivation prefix and suffix. "
+        f"{_what_to_do(record)}")
+    record["recovery_message"] = message
     unsaved = _save_or_name(record, path)
     error = PaymentError(f"Payment {record['txid']}: {reason}; {message} Saved payment: {path}.{unsaved}")
     log.error("%s", error)
@@ -990,16 +985,13 @@ def _window_closed(record: dict, path: Path, reason: str) -> PaymentError:
 
 def _expired_after_send(record: dict, path: Path, code=None, server_message=None) -> PaymentError:
     """ERR_QUOTE_EXPIRED to a payment presented before: the door may have taken it."""
-    message = (
-        "the door answered that the quote expired, but this payment had been presented to it "
-        "before, and the door may already have taken that earlier send: most doors check the "
-        "quote before they look at the payment, so a door that took the first send answers "
-        "exactly this. You may have paid. No new payment was made, and none will be: do not pay "
-        "again for this request. Keep this file: it holds the txid, derivation prefix and "
-        f"suffix. {_what_to_do(record)}")
     record.update(state="expired-after-send", terminal_at=time.time(),
-                  server_code=code, server_message=server_message,
-                  recovery_message=message)
+                  server_code=code, server_message=server_message)
+    message = (
+        f"{_money(record)}. No new payment was made, and none will be: do not pay again for "
+        "this request. Keep this file: it holds the txid, derivation prefix and suffix. "
+        f"{_what_to_do(record)}")
+    record["recovery_message"] = message
     unsaved = _save_or_name(record, path)
     error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.{unsaved}")
     log.error("%s", error)
@@ -1010,15 +1002,11 @@ def _expired_unclaimed(record: dict, path: Path, code=None, server_message=None)
     """ERR_QUOTE_EXPIRED to the FIRST send of a payment: the door took nothing."""
     if record.get("answer_lost") or record.get("sends", 0) > 1:
         return _expired_after_send(record, path, code, server_message)
-    message = (
-        "the door answered that the quote expired, so it did not take this payment; "
-        "the sats sit at the door's derived key and come back only by the door's refund: "
-        "keep this file and give the door's operator its txid, derivation prefix and suffix; "
-        "import returned refund data with import-refund."
-    )
     record.update(state="expired-unclaimed", terminal_at=time.time(),
-                  server_code=code, server_message=server_message,
-                  recovery_message=message)
+                  server_code=code, server_message=server_message)
+    message = (f"{_money(record)}: keep this file and give the door's operator its txid, "
+               "derivation prefix and suffix; import returned refund data with import-refund.")
+    record["recovery_message"] = message
     unsaved = _save_or_name(record, path)
     error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.{unsaved}")
     log.error("%s", error)
@@ -1026,24 +1014,11 @@ def _expired_unclaimed(record: dict, path: Path, code=None, server_message=None)
 
 
 def _replayed(record: dict, path: Path, status: int, code, server_message) -> PaymentError:
-    said = f"HTTP {status} {code or ''}".rstrip()
-    if record.get("answer_lost"):
-        message = (
-            f"the door answered {said}: it took the first send of this payment. You have paid; "
-            "the answer to that send was lost on the way back. No new payment was made, and none "
-            "will be. Keep this file: it holds the txid, derivation prefix and suffix. What to do: "
-            "if the door has a status or owed route for this request, ask it there; otherwise give "
-            "the door's operator this file's txid, derivation prefix and suffix."
-            + (f" {_door_routes_line(record)}" if record.get("door_routes") else ""))
-    else:
-        message = (
-            f"the door answered {said}: it will not take this payment on this send (an earlier "
-            "send of it was taken or is still being processed, or the door's wallet did not "
-            "accept it: the reference door's 409). No new payment was made, and none will be. "
-            "Keep this file: it holds the txid, derivation prefix and suffix the operator needs "
-            "to find the payment or refund it.")
     record.update(state="replayed-unconfirmed", terminal_at=time.time(), server_code=code,
-                  server_status=status, server_message=server_message, recovery_message=message)
+                  server_status=status, server_message=server_message)
+    message = (f"{_money(record)}. No new payment was made, and none will be. Keep this file: "
+               f"it holds the txid, derivation prefix and suffix. {_what_to_do(record)}")
+    record["recovery_message"] = message
     unsaved = _save_or_name(record, path)
     tail = f" {_retry_line(record, path)}" if _window_open(record) else ""
     error = PaymentError(f"Payment {record['txid']}: {message} Saved payment: {path}.{unsaved}{tail}")
@@ -1214,8 +1189,8 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         unsaved = _save_or_name(dict(record, **sending), path)
         if unsaved:
             message = (f"Payment {record['txid']}: not presented on this try: a send starts only "
-                       f"once the record says so on disk{unsaved}. Nothing was sent on this try. "
-                       f"{_retry_line(record, path)}")
+                       f"once the record says so on disk{unsaved}. Nothing was sent on this try."
+                       + (f" {_retry_line(record, path)}" if _window_open(record) else ""))
             log.error(message)
             raise PaymentError(message)
         record.update(sending)
@@ -1367,12 +1342,11 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         else:
             said = " ".join(str(x) for x in (code, server_message) if x)
             record.update(state="terminal-unresolved", terminal_at=time.time(),
-                          recovery_message=(
-                              f"The door answered signed HTTP {status}" + (f" ({said})" if said else "")
-                              + " and did not confirm delivery or refund; keep this file and give the "
-                              "door's operator its txid, derivation prefix and suffix."),
                           server_code=code, server_status=status,
                           server_message=server_message)
+            record["recovery_message"] = (
+                f"{_money(record)}. Keep this file and give the door's operator its txid, "
+                "derivation prefix and suffix.")
             note = _multipart_note(record, sign_whole) if status == 401 else ""
             error = _unresolved(record, path, f"returned signed HTTP {status}"
                                 + (f" ({said})" if said else "") + f"; no new payment created{note}")
@@ -1389,36 +1363,42 @@ def _send_pending(record: dict, path: Path, max_retries: int,
 
 # A listed action in one of these the wallet has sent: its coins are spent.
 _SPENT_STATUSES = {"completed", "unproven", "sending"}
+# Two looks beside the LISTS_* classes (see money_words): the script listed only
+# in failed actions, and a run that has not asked the wallet.
+LOOK_FAILED, LOOK_NOT = "only-failed", "not-looked"
 
 
-def _unsent_line(record: dict) -> str:
-    held = f"payment {record['txid']}" if valid_txid(record.get("txid")) else "an unsent payment"
-    return (f"your wallet holds {held} for this request but has not sent "
-            f"it (status {record.get('wallet_status')}): nothing is paid yet, and the coins it "
-            "would spend stay yours but are held by the wallet until it sends or aborts it; "
-            "the helper never presents a payment the wallet has not sent")
-
-
-def _wallet_lists(record: dict, window: int) -> tuple[str, str]:
-    """What the wallet lists now for the record's payee script, in one word, and
-    for the sentences how deep it read (or why it could not be asked).  The one
-    place an action's status is read; every reader of listActions comes here.
+def _wallet_lists(record: dict, window: int, keep: bool = True) -> tuple[str, str, str]:
+    """What the wallet lists now for the record's payee script: the class in
+    one word (LISTS_*), for the sentences how deep it read (or why it could
+    not be asked), and the look (one of LOOKS: LISTS_NOTHING split into
+    nothing listed and LOOK_FAILED).  The one place an action's status is
+    read; every reader of listActions comes here.  ``keep=False`` reads
+    without writing anything to the record (one that holds its transaction).
 
     LISTS_SENT or LISTS_UNSENT: such an action is listed, and becomes the
-    record's finding (its txid and status).  LISTS_NOTHING: no action, or only
-    failed ones (a failed action will never be sent).  LISTS_UNKNOWN: the
-    wallet could not be asked.  Neither of the last two changes a finding, and
-    a finding of a sent payment is never replaced by a later listing: its
-    coins are spent and the door may hold it, so a wallet that later lists it
-    failed, or a read that does not reach it, does not make it unpaid.
+    record's finding (its txid and status, and when: ``wallet_seen_at``).
+    LISTS_NOTHING: no action, or only failed ones (a failed action will
+    never be sent).  LISTS_UNKNOWN: the wallet could not be asked.
+
+    A finding of a sent payment is never replaced by a later listing: its
+    coins are spent and the door may hold it.  A later listing of it as
+    failed is kept beside it (``wallet_failed_at``), so the sentences say
+    both.  A finding of an UNSENT payment now listed only failed, or not at
+    all, gives way: its status becomes ``failed`` or ``gone`` (the wallet
+    dropped it and will never send it).
     """
+    if not keep:
+        record = {"locking_script": record.get("locking_script"),
+                  "wallet_total": record.get("wallet_total")}
     try:
         actions, total, depth = scan_actions_paying(
             record["locking_script"], window, record.get("wallet_total"))
     except Exception as exc:
         record.update(wallet_asked_at=time.time())
-        return LISTS_UNKNOWN, type(exc).__name__
-    record.update(wallet_asked_at=time.time())
+        return LISTS_UNKNOWN, type(exc).__name__, LISTS_UNKNOWN
+    now = time.time()
+    record.update(wallet_asked_at=now)
     record.setdefault("wallet_total", total)
     where = f"among the wallet's {depth} newest actions (read from both ends of its list)"
     classes = [_status_class(action.get("status", "unknown")) for action in actions]
@@ -1428,13 +1408,20 @@ def _wallet_lists(record: dict, window: int) -> tuple[str, str]:
                 action = actions[classes.index(listed)]
                 record.update(wallet_answer="found", txid=action.get("txid"),
                               wallet_status=action.get("status", "unknown"),
-                              wallet_actions=len(actions))
-            return listed, where
-    return LISTS_NOTHING, where
+                              wallet_actions=len(actions), wallet_seen_at=now)
+                record.pop("wallet_failed_at", None)
+            return listed, where, listed
+    look = LOOK_FAILED if actions else LISTS_NOTHING
+    if _found(record) == LISTS_SENT and look == LOOK_FAILED:
+        record.setdefault("wallet_failed_at", now)
+    elif _found(record) == LISTS_UNSENT:
+        record.update(wallet_status="failed" if actions else "gone", wallet_seen_at=now)
+    return LISTS_NOTHING, where, look
 
 
 def _found(record: dict):
-    """What the record's finding says the wallet listed: LISTS_SENT, LISTS_UNSENT, or None."""
+    """What the record's finding says the wallet listed: LISTS_SENT, LISTS_UNSENT,
+    LISTS_NOTHING (an unsent payment it later dropped), or None."""
     if record.get("wallet_answer") != "found":
         return None
     return _status_class(record.get("wallet_status"))
@@ -1443,35 +1430,19 @@ def _found(record: dict):
 def _ask_wallet(record: dict, answered: bool = False, window: int = WALLET_LOOKBACK) -> str:
     """Ask the wallet (listActions, matched by the payee script) what it did. Read-only.
 
-    Updates ``record`` and returns one line saying what is known.  A record
-    that already says ``found`` is never downgraded by a later miss.
+    Updates ``record`` and returns the look (one of LOOKS); the words are
+    ``_money(record, look)``.  A finding is kept as ``_wallet_lists`` says.
     """
-    listed, how = _wallet_lists(record, window)
+    listed, _, look = _wallet_lists(record, window)
+    if record.get("wallet_answer") == "found":
+        return look
     if listed == LISTS_UNKNOWN:
-        if record.get("wallet_answer") == "found":
-            return (f"the wallet could not be asked again ({how}); an earlier "
-                    f"lookup found payment {record.get('txid')} (status {record.get('wallet_status')})")
         record.update(wallet_answer="unavailable")
-        return (f"the wallet could not be asked what it did ({how}); "
-                "whether it made this payment is UNKNOWN; do not pay again for this request")
-    if listed == LISTS_NOTHING:
-        if record.get("wallet_answer") == "found":
-            return (f"an earlier lookup found payment {record.get('txid')} (status "
-                    f"{record.get('wallet_status')}); this lookup did not list it as sent or "
-                    f"held {how}, and the earlier finding stands")
-        if answered:
-            record.update(wallet_answer="none")
-            return f"no action pays this payment's script {how}: it made no payment"
+    elif answered:
+        record.update(wallet_answer="none")
+    else:
         record.update(wallet_answer="not-found-yet")
-        return (f"not found {how} YET; the wallet may still be completing it (an approval "
-                "prompt may be on screen). Do not pay again: approve or reject in the wallet, "
-                "then run retry-payment on this record")
-    if _found(record) == LISTS_UNSENT:
-        return _unsent_line(record)
-    return (f"the wallet made payment {record.get('txid')} (status {record.get('wallet_status')}; "
-            "its inputs are spent and the payment output pays the door's derived key), but its "
-            "answer was lost before the transaction reached the helper, so it was never "
-            "presented to the door")
+    return look
 
 
 # While a wallet may be showing its owner an approval sheet, the helper waits
@@ -1498,18 +1469,16 @@ def _say(record: dict, kind: str, line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-def _say_waiting(record: dict) -> None:
+def _say_waiting(record: dict, look: str = LOOK_NOT) -> None:
     """What the helper is waiting on, in words true of what it knows."""
     until = (f"this helper keeps looking until the quote ends at {_when(record['expires_at'])} "
              "and will not pay twice")
-    if record.get("wallet_answer") == "unavailable":
+    if look == LISTS_UNKNOWN and _found(record) is None:
         from lib.metanet import wallet_url
         _say(record, "unreachable", f"Your wallet at {wallet_url()} is unreachable (it dropped "
              f"or refused the connection); {until}.")
-    elif _found(record) == LISTS_UNSENT:
-        held = f"payment {record['txid']}" if valid_txid(record.get("txid")) else "a payment"
-        _say(record, "unsent", f"Your wallet holds {held} but has not sent it (status "
-             f"{record.get('wallet_status')}); {until}.")
+    elif look in (LISTS_UNSENT, LISTS_UNKNOWN) and _found(record) == LISTS_UNSENT:
+        _say(record, "unsent", f"{_money(record, look)}; {until}.")
     else:
         _say(record, "waiting", f"Waiting for your wallet (approve the payment if it asks): "
              f"{record.get('satoshis')} sats to {_host(record)}; {until}.")
@@ -1529,13 +1498,10 @@ def _host(record: dict) -> str:
     return urlparse(record.get("server") or record.get("url") or "").netloc or "the agent"
 
 
-def _undelivered(record: dict, path: Path, why: str) -> PaymentError:
-    """A payment the wallet made that this helper did not deliver: one plain sentence."""
-    host = _host(record)
-    sentence = (f"Your wallet made payment {record.get('txid')} of {record.get('satoshis')} sats "
-                f"to {host}, and it was not delivered because {why}; the money is not lost: "
-                f"{host}'s operator can take it in from this payment's record, and there is "
-                f"nothing to run again.")
+def _undelivered(record: dict, path: Path, why: str, look: str = LOOK_NOT) -> PaymentError:
+    """A payment the wallet listed as sent that this helper did not deliver: one sentence."""
+    record["undelivered_why"] = why
+    sentence = _money(record, look, why) + "."
     record["recovery_message"] = sentence
     # First in the file, so a reader cannot miss it; no state changes meaning.
     rest = {key: value for key, value in record.items() if key != "UNDELIVERED"}
@@ -1587,7 +1553,8 @@ def _present_payment(record: dict, intent_path: Path, payment: Payment,
     return _send_pending(record, path, max_attempts)
 
 
-def _present_found(record: dict, path: Path, max_attempts: int) -> requests.Response:
+def _present_found(record: dict, path: Path, max_attempts: int,
+                   look: str = LOOK_NOT) -> requests.Response:
     """Present the payment the wallet made and listed, whose answer never arrived.
 
     No BRC-100 call gives a listed action's bytes (see lib/beef.py), so they
@@ -1600,25 +1567,25 @@ def _present_found(record: dict, path: Path, max_attempts: int) -> requests.Resp
     txid = record["txid"]
     if not _window_open(record):
         raise _undelivered(record, path, f"the quote ran out at {_when(record['expires_at'])} "
-                           "before the wallet's answer reached this helper")
+                           "before the wallet's answer reached this helper", look)
     try:
         raw = fetch_beef(txid, record["expires_at"], FIND_INTERVAL)
     except BeefError as exc:
         record["transaction_refused"] = f"{TX_SOURCE_HOST}: {exc}"[:300]
         raise _undelivered(record, path, f"the answer {TX_SOURCE_HOST} gave was refused "
-                           f"({exc})") from None
+                           f"({exc})", look) from None
     if raw is None:
         raise _undelivered(record, path, f"its transaction could not be had from {TX_SOURCE_HOST} "
-                           f"before the quote ran out at {_when(record['expires_at'])}")
+                           f"before the quote ran out at {_when(record['expires_at'])}", look)
     try:
         atomic = atomic_payment(raw, txid, 0, record["locking_script"], record["satoshis"])
     except BeefError as exc:
         record["transaction_refused"] = f"{TX_SOURCE_HOST}: {exc}"[:300]
         raise _undelivered(record, path, f"the transaction {TX_SOURCE_HOST} gave was refused "
-                           f"({exc})") from None
+                           f"({exc})", look) from None
     if not _window_open(record):
         raise _undelivered(record, path, f"the quote ran out at {_when(record['expires_at'])} "
-                           "while its transaction was being fetched")
+                           "while its transaction was being fetched", look)
     payment = Payment({
         "derivationPrefix": record["derivationPrefix"],
         "derivationSuffix": record["derivationSuffix"],
@@ -1626,75 +1593,82 @@ def _present_found(record: dict, path: Path, max_attempts: int) -> requests.Resp
     })
     payment.txid = txid
     record["transaction_source"] = TX_SOURCE_HOST
-    log.info("Payment %s found in the wallet; presenting it (transaction from %s)",
+    log.info("Payment %s found in the wallet; its transaction from %s goes to the door now",
              txid, TX_SOURCE_HOST)
     return _present_payment(record, path, payment, max_attempts)
 
 
 def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
-                      finding: str | None = None, wait: bool = True) -> requests.Response:
+                      look: str | None = None, wait: bool = True) -> requests.Response:
     """A record holding no transaction: find the payment in the wallet and present it.
 
     Looks every FIND_INTERVAL seconds while the quote lives (``wait``),
     saying once that it is waiting.  A payment found inside the quote is
     presented, once; nothing here asks the wallet to pay.  ``cause`` is the
-    lost createAction answer when called from ``paid_request``.
+    lost createAction answer when called from ``paid_request``; ``look`` the
+    look its caller made.  Every sentence about the money is ``_money``'s,
+    from the latest look.
     """
-    if finding is None:
-        finding = _ask_wallet(record)
+    if look is None:
+        look = _ask_wallet(record)
     _save_or_name(record, path)
+    request = f"Request {record['request_id']}"
 
-    def sent() -> bool:
-        return _found(record) == LISTS_SENT
+    def settled() -> bool:
+        return _found(record) in (LISTS_SENT, LISTS_NOTHING)
 
-    while wait and not sent() and time.time() + FIND_INTERVAL < record["expires_at"]:
-        _say_waiting(record)
+    while wait and not settled() and time.time() + FIND_INTERVAL < record["expires_at"]:
+        _say_waiting(record, look)
         time.sleep(FIND_INTERVAL)
         before = (record.get("wallet_answer"), record.get("wallet_status"))
-        finding = _ask_wallet(record)
+        look = _ask_wallet(record)
         if (record.get("wallet_answer"), record.get("wallet_status")) != before:
             _save_or_name(record, path)
+    if _found(record) == LISTS_NOTHING and look in (LISTS_NOTHING, LOOK_FAILED):
+        # An unsent payment the wallet has dropped: it will never be sent.
+        said = _money(record, look)
+        _close_record(record, path, NO_PAYMENT_STATE)
+        raise PaymentError(f"{request}: {said}. The record is closed ({NO_PAYMENT_STATE}).")
     if cause is None and not _window_open(record):
         # The quote is over: what the record is now is earlier_answer's to say.
-        answer, why = earlier_answer(record, time.time(), lambda: _lists_now(record))
+        looked: list = []
+        answer, why = earlier_answer(record, time.time(), _lists_now_into(record, looked))
+        look = looked[0] if looked else look
         if why == "no-payment":
+            said = _money(record, look)
             _close_record(record, path, NO_PAYMENT_STATE)
-            raise PaymentError(f"Request {record['request_id']}: the wallet lists no payment "
-                               f"for it and its quote ended at {_when(record['expires_at'])}, "
-                               f"so the record is closed ({NO_PAYMENT_STATE}). Nothing was paid "
-                               "for it.")
+            raise PaymentError(f"{request}: {said}, so the record is closed "
+                               f"({NO_PAYMENT_STATE}).")
         _save_or_name(record, path)
         if answer == WAIT:
             raise PaymentError(
-                f"Request {record['request_id']}: the wallet lists no payment for it yet, but it "
-                "may still be asking you to approve it: reject it there, or wait until "
-                f"{_wait_until(record)} and run this again. Nothing was presented and nothing "
-                f"was paid. Record: {path}.")
+                f"{request}: {_money(record, look)}. Reject it there, or wait until "
+                f"{_wait_until(record)} and run this again. Nothing was presented by this run. "
+                f"Record: {path}.")
         if why in ("unsent", "unsent-unknown", "unknown"):
-            raise PaymentError(f"Request {record['request_id']}: {_stop_sentence(record, why, path)} "
+            raise PaymentError(f"{request}: {_stop_sentence(record, why, path, look)} "
                                f"Nothing was presented. Record: {path}.")
     if _found(record) == LISTS_SENT and valid_txid(record.get("txid")):
         # The txid is on disk before anything is fetched.
         _save_or_name(record, path)
-        _say(record, "found", f"The wallet's answer was lost; found payment {record['txid']}; "
-             "presenting it.")
-        return _present_found(record, path, max_attempts)
+        if _window_open(record) and look != LOOK_FAILED and not record.get("wallet_failed_at"):
+            _say(record, "found", _money(record, look) + ".")
+        return _present_found(record, path, max_attempts, look)
     if _found(record) == LISTS_UNSENT:
-        message = (f"Request {record['request_id']}: {_unsent_line(record)}. Nothing was "
-                   "presented, and the wallet will not be asked to pay again for this request.")
+        message = (f"{request}: {_money(record, look)}. Nothing was presented, and the wallet "
+                   "will not be asked to pay again for this request.")
         unsaved = _save_or_name(record, path)
         log.error("%s", message + unsaved)
         raise PaymentError(f"{message} Record: {path}.{unsaved}")
     if cause is not None:
         message = (f"Failed to create payment transaction: the wallet's answer was lost ({cause}); "
-                   f"{finding}. No second payment will be made for this request. The record of "
-                   f"what was asked ({_record_amount(record)}) is {path}. Ask the wallet again, "
-                   f"without paying: {_recovery_command(path, 'retry-payment')}")
+                   f"{_money(record, look)}. No second payment will be made for this request. "
+                   f"The record of what was asked ({_record_amount(record)}) is {path}. Ask the "
+                   f"wallet again, without paying: {_recovery_command(path, 'retry-payment')}")
     else:
-        message = (f"Request {record['request_id']}: {finding}. This record holds no "
-                   "transaction the wallet has shown, so there is nothing to present; nothing "
-                   "was or will be paid again for this request. If the wallet made the payment, "
-                   "the door's operator can take it in from this record.")
+        message = (f"{request}: {_money(record, look)}. This record holds no transaction the "
+                   "wallet has shown, so there is nothing to present, and this command will "
+                   "never pay for this request again.")
     record["recovery_message"] = message
     unsaved = _save_or_name(record, path)
     log.error("%s", message + unsaved)
@@ -1708,20 +1682,20 @@ def _after_wallet_error(record: dict, path: Path, exc: Exception,
     answered = bool(getattr(cause, "answered", False))
     record["wallet_call"] = ("refused" if answered else "unreachable"
                              if getattr(cause, "unreachable", False) else "no-answer")
-    finding = None
+    look = None
     if answered:
-        finding = _ask_wallet(record, answered)
+        look = _ask_wallet(record, answered)
         if record.get("wallet_answer") == "none":
             # The wallet refused and confirms it made nothing: nothing to recover.
             record["wallet_error"] = str(cause)[:300]
+            said = _money(record, look)
             _close_record(record, path, "wallet-refused")
-            raise PaymentError(f"Failed to create payment transaction: {cause}. "
-                               "The wallet refused and made no payment.")
+            raise PaymentError(f"Failed to create payment transaction: {cause}. {said}.")
     record.update(state="wallet-answer-lost", wallet_error=str(cause)[:300],
                   terminal_at=time.time())
     _save_or_name(record, path)
     # A wallet that answered with a refusal is not waited on; a lost answer is.
-    return _find_and_present(record, path, max_attempts, cause, finding, wait=not answered)
+    return _find_and_present(record, path, max_attempts, cause, look, wait=not answered)
 
 
 class _RecordLock:
@@ -1892,7 +1866,7 @@ def _status_class(status) -> str:
     nothing (failed: the wallet will never send it)."""
     if status in _SPENT_STATUSES:
         return LISTS_SENT
-    if status == "failed":
+    if status in ("failed", "gone"):    # "gone": an unsent finding the wallet dropped
         return LISTS_NOTHING
     return LISTS_UNSENT
 
@@ -1962,8 +1936,27 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
 
 def _lists_now(record: dict) -> str:
     """What the wallet lists now for the record's payee script, read as deep as it allows."""
+    return _wallet_lists(record, _scan_cap())[0]
+
+
+def _scan_cap() -> int:
     from lib.metanet import SCAN_CAP
-    return _wallet_lists(record, SCAN_CAP)[0]
+    return SCAN_CAP
+
+
+def _lists_now_into(record: dict, looked: list):
+    """``lists_now`` for earlier_answer that also keeps the look, for the words."""
+    def lists_now() -> str:
+        listed, _, look = _wallet_lists(record, _scan_cap())
+        looked.append(look)
+        return listed
+    return lists_now
+
+
+def _look(record: dict) -> str:
+    """One bounded read, before a money sentence is printed by a run that has
+    not asked the wallet: a record holding its transaction is not written to."""
+    return _wallet_lists(record, WALLET_LOOKBACK, keep="payment" not in record)[2]
 
 
 def _named(record: dict) -> str:
@@ -1975,37 +1968,293 @@ def _wait_until(record: dict) -> str:
     return _when(record["expires_at"] + SHEET_GRACE)
 
 
-def _stop_sentence(record: dict, why: str, path: Path) -> str:
-    """The record's one true sentence, for the reason ``earlier_answer`` gave."""
-    host, sats = _host(record), record.get("satoshis")
-    if why == "undelivered":
-        return record["UNDELIVERED"]
-    if why == "door-answered":
-        said = record.get("recovery_message") or (
-            f"The door did not take payment {record.get('txid')} ({record.get('state')}); keep "
-            "this file and give the door's operator its txid, derivation prefix and suffix.")
-        if (record.get("state") in ("terminal-unresolved", "replayed-unconfirmed")
-                and isinstance(record.get("expires_at"), (int, float)) and _window_open(record)):
+# ---------------------------------------------------------------------------
+# What the helper says about the buyer's money: one function, from what was
+# seen then (the record) and what is seen now (this run's look at the wallet)
+# ---------------------------------------------------------------------------
+
+# A look at the wallet, in the words of the money sentences: the four LISTS_*
+# values of _wallet_lists, with LISTS_NOTHING split in two (nothing listed at
+# all, or the script listed only in failed actions), and LOOK_NOT when this
+# run did not ask the wallet (LOOK_FAILED and LOOK_NOT are defined above).
+LOOKS = (LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LOOK_FAILED, LISTS_UNKNOWN, LOOK_NOT)
+# The clock, for a sentence: the quote is open; it ended less than SHEET_GRACE
+# ago; or longer ago.
+CLOCK_OPEN, CLOCK_GRACE, CLOCK_LATER = "open", "grace", "later"
+
+# The claims a money sentence can make, one tag each, attached beside the words
+# that make them (tests/test_money_words.py holds what each state allows).
+PAID = "paid"                      # the buyer has paid, as a fact
+MAYBE_PAID = "maybe_paid"          # it may have been paid: unknown, said as unknown
+NOT_PAID = "not_paid"              # nothing was paid, as a fact
+NOT_SENT_YET = "not_sent_yet"      # the wallet holds the payment and has not sent it
+WALLET_MADE = "wallet_made"        # the wallet made (or listed as sent) payment T
+SENT_TO_DOOR = "sent_to_door"      # this helper presented it to the door
+NEVER_SENT = "never_sent"          # this helper never presented it to the door
+COINS_HELD = "coins_held"          # the coins are held by the wallet
+COINS_FREE = "coins_free"          # the coins are the buyer's
+COINS_AT_DOOR = "coins_at_door"    # the coins sit at the door's derived key
+OPERATOR_CAN_TAKE = "operator_can_take"   # flat: the operator can take it in
+OPERATOR_IF = "operator_if"        # the operator can take it in, if the network has it
+NOTHING_TO_RUN = "nothing_to_run"  # there is nothing to run again
+ASKED_WALLET = "asked_wallet"      # says what the wallet lists now
+WALLET_UNKNOWN = "wallet_unknown"  # says the wallet could not be asked
+LAST_SEEN = "last_seen"            # a claim dated to an earlier look
+PRESENTING = "presenting"          # says the helper is presenting it now
+RETRY_OFFERED = "retry_offered"    # offers retry-payment for this same payment
+CLAIM_TAGS = (PAID, MAYBE_PAID, NOT_PAID, NOT_SENT_YET, WALLET_MADE, SENT_TO_DOOR, NEVER_SENT,
+              COINS_HELD, COINS_FREE, COINS_AT_DOOR, OPERATOR_CAN_TAKE, OPERATOR_IF,
+              NOTHING_TO_RUN, ASKED_WALLET, WALLET_UNKNOWN, LAST_SEEN, PRESENTING, RETRY_OFFERED)
+
+
+class History(NamedTuple):
+    """What the record says was seen and done, and nothing else.
+
+    ``kind``: ``made`` (the record holds the transaction the wallet answered
+    with); ``sent`` (no transaction; the wallet listed a sent payment);
+    ``unsent`` (it listed an unsent one); ``gone`` (it listed an unsent one
+    that a later look found failed or no longer listed); ``none`` (it has
+    shown nothing).  ``seen_at`` is when the finding (or its going) was seen;
+    ``failed_at`` when a sent finding was later listed failed.  ``door`` is
+    the door's final word on a made payment (``expired``, ``expired-after``,
+    ``replayed``, ``replayed-lost``, ``unresolved``) and ``said`` its words.
+    """
+    kind: str
+    txid: str = ""
+    status: str | None = None
+    seen_at: float | None = None
+    failed_at: float | None = None
+    call: str = "no-answer"
+    sends: int = 0
+    door: str | None = None
+    said: str = ""
+    sats: object = None
+    host: str = "the agent"
+    expires_at: float = 0.0
+
+
+class Said(NamedTuple):
+    text: str
+    tags: frozenset
+
+
+def _history(record: dict) -> History:
+    """The record's history, for money_words."""
+    status = record.get("wallet_status")
+    if "payment" in record:
+        kind, door, state = "made", None, record.get("state")
+        if state in ("expired-unclaimed", "expired-after-send"):
+            door = ("expired-after" if state == "expired-after-send" or record.get("answer_lost")
+                    or record.get("sends", 0) > 1 else "expired")
+        elif state == "replayed-unconfirmed":
+            door = "replayed-lost" if record.get("answer_lost") else "replayed"
+        elif state == "terminal-unresolved":
+            door = "unresolved"
+    else:
+        door = None
+        kind = {LISTS_SENT: "sent", LISTS_UNSENT: "unsent", LISTS_NOTHING: "gone",
+                None: "none"}[_found(record)]
+    said = " ".join(str(x) for x in (record.get("server_status"), record.get("server_code"),
+                                      record.get("server_message")) if x)
+    expires_at = record.get("expires_at")
+    return History(
+        kind=kind, txid=record["txid"] if valid_txid(record.get("txid")) else "",
+        status=status, seen_at=record.get("wallet_seen_at"),
+        failed_at=record.get("wallet_failed_at"), call=_wallet_call(record),
+        sends=record.get("sends", 0) or 0, door=door,
+        said=f"HTTP {said}" if said else "", sats=record.get("satoshis"), host=_host(record),
+        expires_at=expires_at if isinstance(expires_at, (int, float)) else 0.0)
+
+
+def _clock(expires_at: float, now: float) -> str:
+    if now < expires_at:
+        return CLOCK_OPEN
+    return CLOCK_GRACE if now - expires_at < SHEET_GRACE else CLOCK_LATER
+
+
+def money_words(h: History, look: str, clock: str, why: str | None = None) -> Said:
+    """Every sentence the helper prints about the buyer's money comes from here.
+
+    Its only inputs: the history ``h`` (what the wallet was seen to list
+    before, and what this helper did), the present ``look`` (one of LOOKS)
+    and the ``clock``.  ``why`` (a payment found sent and not delivered: the
+    reason) is words for the reader and changes no claim.  A fact is said
+    only if those inputs entail it; each part carries the tags of what it
+    claims (tests/test_money_words.py checks them against a table of what
+    each state allows).
+    """
+    parts: list[tuple[str, tuple]] = []
+
+    def say(text: str, *tags: str) -> None:
+        parts.append((text, tags))
+
+    payment_t = f"payment {h.txid}" if h.txid else "a payment"
+    amount = f"{h.sats} sats to {h.host}"
+    seen = f" at {_when(h.seen_at)}" if h.seen_at else ""
+    until = f"until {_when(h.expires_at)}"
+    asked = look in (LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LOOK_FAILED)
+    # Listed failed now, or before and not listed sent since: never a flat claim.
+    failed_now = look == LOOK_FAILED or (h.failed_at is not None and look != LISTS_SENT)
+    now_note = ("" if asked else " (the wallet could not be asked now)" if look == LISTS_UNKNOWN
+                else " (the wallet was not asked again by this run)")
+    now_tags = ((ASKED_WALLET,) if asked else (WALLET_UNKNOWN, LAST_SEEN)
+                if look == LISTS_UNKNOWN else (LAST_SEEN,))
+
+    def failed_clause(listed: str) -> None:
+        if look == LOOK_FAILED:
+            when = "now lists it as failed"
+        elif look == LISTS_UNSENT and h.failed_at is None:
+            when = f"now lists it as not sent (status {h.status})"
+        else:
+            when = f"listed it as failed at {_when(h.failed_at)}" + (
+                "; this look does not list it as sent" if asked else now_note)
+        coins = "" if look == LISTS_UNSENT else " and your coins are yours"
+        say(f"{listed}, and your wallet {when}: if the network never took it, nothing was "
+            f"paid{coins}; if it did, {h.host}'s operator can take it in from this payment's "
+            "record", MAYBE_PAID, OPERATOR_IF, *now_tags)
+
+    if h.kind == "made":
+        made = f"Your wallet made {payment_t} of {amount}"
+        if h.door is None:
+            if h.sends > 0:
+                made += f", and it was sent, so {h.host} may have taken it"
+                tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
+            elif clock == CLOCK_OPEN:
+                made += f", and it has not been presented to {h.host} yet"
+                tags = (WALLET_MADE, NEVER_SENT)
+            else:
+                made += (f", and it was never sent to {h.host}: no send started inside its "
+                         "quote, so the door holds no claim to it")
+                tags = (WALLET_MADE, NEVER_SENT)
+        elif h.door == "expired":
+            made += (f"; {h.host} answered that the quote expired, so it did not take this "
+                     "payment")
+            tags = (WALLET_MADE, SENT_TO_DOOR)
+        elif h.door == "expired-after":
+            made += (f"; {h.host} answered that the quote expired, but this payment had been "
+                     f"presented to it before, and {h.host} may already have taken that earlier "
+                     "send (most doors check the quote before they look at the payment). You "
+                     "may have paid")
+            tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
+        elif h.door in ("replayed", "replayed-lost"):
+            lost = (" (the answer to an earlier send was lost on the way back)"
+                    if h.door == "replayed-lost" else "")
+            made += (f"; {h.host} answered {h.said or 'HTTP 409'}: it will not take this payment "
+                     f"on this send: an earlier send of it was taken or is still being "
+                     f"processed{lost}, or the door's wallet did not accept it. You may have paid")
+            tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
+        else:
+            made += (f"; {h.host} answered signed {h.said or 'HTTP'} and did not confirm "
+                     f"delivery or refund, so it may have taken it")
+            tags = (WALLET_MADE, SENT_TO_DOOR, MAYBE_PAID)
+        if failed_now:
+            failed_clause(made)
+        else:
+            say(made, *tags)
+            if h.door == "expired" or (h.door is None and h.sends == 0
+                                       and clock != CLOCK_OPEN):
+                say("its coins sit at the door's derived key and come back only by the door's "
+                    f"refund, and {h.host}'s operator can take it in from this payment's record",
+                    COINS_AT_DOOR, OPERATOR_CAN_TAKE)
+    elif h.kind == "sent":
+        listed = f"Your wallet listed {payment_t} of {amount} as sent{seen}"
+        if failed_now or look == LISTS_UNSENT:
+            failed_clause(listed)
+            if clock == CLOCK_OPEN and h.txid:
+                say(f"while the quote is open ({until}) this helper looks for it at the public "
+                    "source and presents it if the network has it", RETRY_OFFERED)
+        elif why is None and clock == CLOCK_OPEN and h.txid:
+            say(f"The wallet's answer was lost; found {payment_t}; presenting it", WALLET_MADE,
+                PRESENTING)
+        else:
+            if look == LISTS_NOTHING:
+                listed += "; this look did not list it as sent or held"
+            say(listed + now_note, WALLET_MADE, *now_tags)
+            if why is not None:
+                say(f"it was not delivered because {why}")
+            elif clock == CLOCK_OPEN:
+                say("it has not been presented: no transaction for it could be had", NEVER_SENT)
+            say(f"the money is not lost: {h.host}'s operator can take it in from this payment's "
+                "record", COINS_AT_DOOR, OPERATOR_CAN_TAKE)
+            if clock == CLOCK_OPEN and h.txid:
+                say(f"while the quote is open ({until}) retry-payment on this record can still "
+                    "present it, never a new one", RETRY_OFFERED)
+            elif clock != CLOCK_OPEN:
+                say("there is nothing to run again", NOTHING_TO_RUN)
+    elif h.kind == "unsent":
+        held = f"payment {h.txid}" if h.txid else "an unsent payment"
+        if look == LISTS_UNSENT:
+            say(f"Your wallet holds {held} for this request but has not sent it (status "
+                f"{h.status}): no coins have left it, and the coins it would spend stay yours but "
+                "are held by the wallet until it sends or aborts it; the helper never presents "
+                "a payment the wallet has not sent", NOT_SENT_YET, COINS_HELD, ASKED_WALLET)
+        else:
+            held = f"payment {h.txid}" if h.txid else "a payment"
+            now = ("it could not be asked now" if look == LISTS_UNKNOWN
+                   else "it was not asked again by this run")
+            say(f"Your wallet held {held} for this request, not sent (status {h.status}), when "
+                f"last seen{seen}; {now}, so whether it has since been sent is unknown: do not "
+                "pay again until it can be asked", MAYBE_PAID, *now_tags)
+    elif h.kind == "gone":
+        how = "as failed" if h.status == "failed" else "no longer"
+        if asked:
+            say(f"Your wallet held an unsent payment for this request and no longer holds it "
+                f"(it lists it {'as failed' if look == LOOK_FAILED else 'nowhere'}): nothing was "
+                "paid, and your coins are yours", NOT_PAID, COINS_FREE, ASKED_WALLET)
+        else:
+            say(f"Your wallet held an unsent payment for this request and listed it {how}"
+                f"{seen}{now_note}: as last seen, nothing had been paid by it, and a payment a "
+                "wallet has dropped is never sent later", NOT_PAID, COINS_FREE, *now_tags)
+    else:
+        failed_note = (" (it lists one only as failed, which it will never send)"
+                       if look == LOOK_FAILED else "")
+        if asked and h.call == "refused":
+            say(f"The wallet refused and made no payment{failed_note}", NOT_PAID, ASKED_WALLET)
+        elif asked and clock == CLOCK_OPEN:
+            say(f"your wallet lists no payment for this request yet{failed_note}; it may still "
+                "be completing it (an approval prompt may be on screen): nothing is paid until it "
+                "lists one", NOT_PAID, ASKED_WALLET)
+        elif asked and clock == CLOCK_GRACE and h.call == "no-answer":
+            say(f"your wallet lists no payment for this request yet{failed_note}, but it may "
+                "still be asking you to approve it: nothing has been paid", NOT_PAID, ASKED_WALLET)
+        elif asked:
+            say(f"your wallet lists no payment for this request{failed_note} and its quote ended "
+                f"at {_when(h.expires_at)}: nothing was paid for it", NOT_PAID, ASKED_WALLET)
+        elif look == LISTS_UNKNOWN:
+            sheet = (": it may still be asking you to approve one"
+                     if h.call == "no-answer" and clock != CLOCK_LATER else "")
+            say("your wallet could not be asked what it did, so whether it made a payment for "
+                f"this request is UNKNOWN{sheet}; do not pay again for this request",
+                MAYBE_PAID, WALLET_UNKNOWN)
+        else:
+            say("your wallet has shown no payment for this request (it was not asked again by "
+                "this run), so whether it made one is not known here", MAYBE_PAID, LAST_SEEN)
+    text = "; ".join(part for part, _ in parts)
+    return Said(text, frozenset(tag for _, tags in parts for tag in tags))
+
+
+def _money(record: dict, look: str = LOOK_NOT, why: str | None = None,
+           now: float | None = None) -> str:
+    """money_words for a record, at ``now``: the one way a site gets a money sentence."""
+    h = _history(record)
+    return money_words(h, look, _clock(h.expires_at, time.time() if now is None else now),
+                       why).text
+
+def _stop_sentence(record: dict, why: str, path: Path, look: str = LOOK_NOT) -> str:
+    """The record's sentence, for the reason ``earlier_answer`` gave: ``_money``'s,
+    from the record and the look."""
+    said = _money(record, look, record.get("undelivered_why") if why == "undelivered" else
+                  f"its quote ended at {_when(record['expires_at'])}" if why == "found-sent"
+                  else None)
+    said = said[:1].upper() + said[1:] + "."
+    if "payment" in record:
+        said += " Keep this file: it holds the txid, derivation prefix and suffix."
+        if why == "door-answered" and record.get("state") in (
+                "terminal-unresolved", "replayed-unconfirmed") and _window_open(record):
             said += f" {_retry_line(record, path)}"
-        return said
-    if why == "sent-unsettled":
-        return (f"Your wallet made {_named(record)} of {sats} sats to {host}, and it was sent, so "
-                f"{host} may have taken it; no answer settled it before its quote ended. Keep this "
-                f"file: it holds the txid, derivation prefix and suffix. {_what_to_do(record)}")
-    if why in ("never-sent", "found-sent"):
-        return (f"Your wallet made {_named(record)} of {sats} sats to {host}, and it was never "
-                f"sent to {host}; the money is not lost: {host}'s operator can take it in from "
-                "this payment's record.")
-    if why == "unsent":
-        line = _unsent_line(record)
-        return line[0].upper() + line[1:] + "."
-    if why == "unsent-unknown":
-        return (f"Your wallet last listed {_named(record)} for this request as not sent (status "
-                f"{record.get('wallet_status')}) and could not be asked again now; nothing is paid "
-                "unless it sends it.")
-    return ("Whether your wallet made the payment for this request is unknown: its createAction "
-            "call ended with no answer and the wallet could not be asked now. Run the same command "
-            "again once the wallet answers: it will look again.")
+        elif why != "door-answered" or record.get("state") != "replayed-unconfirmed":
+            said += f" {_what_to_do(record)}"
+    return said
 
 
 def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
@@ -2023,13 +2272,16 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
                     continue
                 raise PaymentError(
                     f"Another run of this helper is working on this request now (record {path}); "
-                    "this one made no payment. Let that run finish. To buy this request again on "
+                    "this run paid nothing. Let that run finish. To buy this request again on "
                     "purpose, add --pay-again.")
             try:                                # read again under the lock
                 path, record = _current_record(path, record)
             except PaymentError:
                 continue                        # closed or gone meanwhile
-            answer, why = earlier_answer(record, time.time(), lambda: _lists_now(record))
+            looked: list = []
+            answer, why = earlier_answer(record, time.time(), _lists_now_into(record, looked))
+            # A stop prints a sentence about the money: from a look made now.
+            look = looked[0] if looked else _look(record) if answer == STOP else LOOK_NOT
             if why == "no-payment":
                 _close_record(record, path, NO_PAYMENT_STATE)
                 continue
@@ -2039,8 +2291,10 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
                 record["bought_again_at"] = time.time()
                 _save_or_name(record, path)
                 continue
-            if why == "found-sent" and valid_txid(record.get("txid")):
-                _undelivered(record, path, f"its quote ended at {_when(record['expires_at'])}")
+            if why in ("found-sent", "undelivered") and valid_txid(record.get("txid")):
+                # The record's sentence is written again from this look.
+                _undelivered(record, path, record.get("undelivered_why") or
+                             f"its quote ended at {_when(record['expires_at'])}", look)
                 why = "undelivered"
             else:
                 _save_or_name(record, path)     # what the wallet listed, kept
@@ -2048,14 +2302,14 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
             return path
         if answer == WAIT:
             raise PaymentError(
-                f"The wallet may still be asking you to approve an earlier payment for this "
-                f"request ({_record_amount(record)}; record {path}): reject it there, or wait "
-                f"until {_wait_until(record)}. This run made no payment. To buy this request "
-                "again on purpose, add --pay-again.")
+                f"An earlier record for this request ({_record_amount(record)}; record {path}) "
+                f"is not settled: {_money(record, look)}. If the wallet asks, reject it there, "
+                f"or wait until {_wait_until(record)}. This run paid nothing. To buy this "
+                "request again on purpose, add --pay-again.")
         raise PaymentError(
-            f"{_stop_sentence(record, why, path)} This request was not paid again: the earlier "
-            f"payment's record is {path}. To buy it again on purpose, knowing the earlier payment "
-            "is not coming back by this command, add --pay-again.")
+            f"{_stop_sentence(record, why, path, look)} This run did not pay for this request "
+            f"again: the earlier record is {path}. To buy it again on purpose, knowing this "
+            "command will not settle that record, add --pay-again.")
     return None
 
 
@@ -2096,8 +2350,8 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
     with _RecordLock(record.get("request_id") or path.stem) as held:
         if not held:
             raise PaymentError(f"Another run of this helper is working on this payment now "
-                               f"(record {path}); nothing was presented by this one, and nothing "
-                               "was paid. Let that run finish.")
+                               f"(record {path}); this run presented nothing and paid nothing. "
+                               "Let that run finish.")
         # Read again under the lock: the other run may have moved or closed it.
         path, record = _current_record(path, record)
         return _retry_locked(path, record, signing, sign_whole)
@@ -2119,7 +2373,7 @@ def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
                     return entry, found
                 raise PaymentError(f"Record {path} has been closed ({found.get('state')}) at "
                                    f"{entry}: nothing to present and nothing to pay.")
-    raise PaymentError(f"Record {path} is gone: nothing was presented and nothing was paid.")
+    raise PaymentError(f"Record {path} is gone: this run presented nothing and paid nothing.")
 
 
 def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Response:
@@ -2133,12 +2387,12 @@ def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Res
             f"Payment {record['txid']}: response already saved at {path}; "
             f"import its refund by hand: {_recovery_command(path, 'import-refund')}")
     if not _window_open(record):
-        message = record.get("recovery_message") or (
-            "the quote window has closed; no new payment was made. Keep this file and give "
-            "the door's operator its txid, derivation prefix and suffix.")
+        why = ("door-answered" if record.get("state") in STOPPED_STATES else
+               "sent-unsettled" if record.get("sends", 0) > 0 else "never-sent")
         raise PaymentError(f"Payment {record['txid']}: the quote window closed at "
                            f"{_when(record['expires_at'])}, so it is not presented again. "
-                           f"{message} Saved payment: {path}.")
+                           f"{_stop_sentence(record, why, path, _look(record))} "
+                           f"Saved payment: {path}.")
     if signing is None:
         if sign_whole is None:
             signing = multipart_signing_state()
@@ -2228,7 +2482,7 @@ def paid_request(
         json.dumps([identity, *key]).encode("utf-8")).hexdigest())
     if not request_lock.acquire(REQUEST_LOCK_WAIT):
         raise PaymentError(f"Another run of this helper has been starting a payment for this same "
-                           f"request for {REQUEST_LOCK_WAIT} seconds; this one made no payment. "
+                           f"request for {REQUEST_LOCK_WAIT} seconds; this run paid nothing. "
                            "Let that run finish.")
     try:
         resume = _guard(key, identity, pay_again)

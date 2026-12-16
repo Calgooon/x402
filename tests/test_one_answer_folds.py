@@ -185,7 +185,8 @@ def test_neon_fix1_no_new_payment_for_15_minutes_after_a_call_with_no_answer(ser
         with pytest.raises(payment.PaymentError) as wait:
             payment.paid_request("POST", URL)
         words = str(wait.value)
-        assert "may still be asking you to approve an earlier payment for this request" in words
+        assert "An earlier record for this request" in words
+        assert "may still be asking you to approve it" in words
         assert payment._when(record["expires_at"] + GRACE) in words
         assert "add --pay-again" in words and len(actions) == 1 and len(calls) == 1
     now[0] = record["expires_at"] + GRACE

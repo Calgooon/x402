@@ -215,7 +215,10 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
     for key in ("derivationPrefix", "derivationSuffix", "satoshis", "server", "request_id", "locking_script"):
         assert record[key]
     assert str(path) in str(error)
-    assert ("nothing to run again" if listed else "No second payment") in str(error)
+    # Found sent and not delivered: "nothing to run again" once the quote has
+    # ended, or the retry line in its last seconds (the source is asked until then).
+    assert (("nothing to run again" in str(error) or "can still present it" in str(error))
+            if listed else "No second payment" in str(error))
     if listed:
         assert record["txid"] == "ab" * 32 and record["wallet_status"] == "completed"
         assert ("ab" * 32) in str(error)

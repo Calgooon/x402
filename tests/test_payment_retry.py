@@ -130,9 +130,10 @@ def test_lost_then_already_claimed(server):
     assert TXID in str(exc.value)
     assert "No new payment was made" in str(exc.value)
     # S5: after a lost answer, a 409 says the plain thing.
-    assert "it took the first send of this payment. You have paid" in str(exc.value)
-    assert "the answer to that send was lost" in str(exc.value)
-    assert "status or owed route" in str(exc.value) and "operator" in str(exc.value)
+    # A 409 does not prove the door took it (its wallet may have refused it): "may".
+    assert "You may have paid" in str(exc.value) and "You have paid" not in str(exc.value)
+    assert "the answer to an earlier send was lost" in str(exc.value)
+    assert "operator" in str(exc.value)
     assert len(actions) == 1 and len(calls) == 3 and sleeps == [2]
     # 1.1.5: a replay answer KEEPS the record (1.1.4 deleted it).
     saved = json.loads((payment.PENDING_DIR / f"{TXID}.json").read_text())
@@ -537,7 +538,7 @@ def test_unconfirmed_response_keeps_terminal_record(server, status, code):
     assert saved["server_message"] == "unconfirmed"
     # After the window, retry-payment refuses (S2: inside it, it presents again).
     now[0] = saved["expires_at"] + 1
-    with pytest.raises(payment.PaymentError, match="keep this file"):
+    with pytest.raises(payment.PaymentError, match="(?i)keep this file"):
         payment.retry_payment(path)
     assert len(actions) == 1 and len(calls) == 2
 
