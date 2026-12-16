@@ -9,6 +9,7 @@ an explicit ``public_base`` override instead.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -115,7 +116,9 @@ def do_upload(
         separators=(",", ":"),
     )
     try:
-        resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again)
+        # Another file of the same size is another request: the key carries its sha256.
+        resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
+                            request_tag="file-sha256:" + hashlib.sha256(data).hexdigest())
     except PaymentError as exc:
         raise UploadError(f"/upload payment stopped: {exc}") from exc
 

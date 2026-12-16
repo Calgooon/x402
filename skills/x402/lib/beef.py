@@ -37,10 +37,17 @@ class BeefError(ValueError):
     """The bytes are not this payment's transaction in a usable bundle."""
 
 
+# Checking a bundle's merkle proofs may take at most this many double SHA-256
+# hashes in all; a bundle that needs more is refused as a bad bundle.  A real
+# payment's ancestry needs a few thousand (about one per level per transaction).
+MAX_PROOF_HASHES = 100_000
+
+
 class _Reader:
     def __init__(self, data: bytes):
         self.data = data
         self.pos = 0
+        self.hashes = 0                                 # proof hashes spent on this bundle
 
     def take(self, n: int) -> bytes:
         if n < 0 or self.pos + n > len(self.data):
@@ -122,19 +129,29 @@ def _read_bump(r: _Reader) -> tuple[bytes, set]:
             level[offset] = None if flags & 1 else r.take(32)
         levels.append(level)
 
+    known: dict = {}
+
+    def hash2(left: bytes, right: bytes) -> bytes:
+        r.hashes += 1
+        if r.hashes > MAX_PROOF_HASHES:
+            raise BeefError(f"the bundle's merkle proofs need more than {MAX_PROOF_HASHES} hashes")
+        return _hash2(left, right)
+
     def node(at: int, offset: int):
-        """(found, hash) at this level: given, or computed from the level below."""
+        """(found, hash) at this level: given, or computed once from the level below."""
         if offset in levels[at]:
             return True, levels[at][offset]
         if at == 0:
             return False, None
-        found, left = node(at - 1, offset * 2)
-        if not found or left is None:
-            return False, None
-        found, right = node(at - 1, offset * 2 + 1)
-        if not found:
-            return False, None
-        return True, _hash2(left, left if right is None else right)
+        if (at, offset) not in known:
+            found, left = node(at - 1, offset * 2)
+            if found and left is not None:
+                found, right = node(at - 1, offset * 2 + 1)
+            else:
+                found = False
+            known[at, offset] = ((True, hash2(left, left if right is None else right))
+                                 if found else (False, None))
+        return known[at, offset]
 
     roots = set()
     for offset, leaf in levels[0].items():
@@ -149,7 +166,7 @@ def _read_bump(r: _Reader) -> tuple[bytes, set]:
                     break                               # a block of one transaction
                 raise BeefError("a merkle proof lacks a hash its path needs")
             other = work if other is None else other
-            work = _hash2(work, other) if sibling & 1 else _hash2(other, work)
+            work = hash2(work, other) if sibling & 1 else hash2(other, work)
         roots.add(work)
     if len(roots) > 1:
         raise BeefError("a merkle proof's paths do not compute to one root")

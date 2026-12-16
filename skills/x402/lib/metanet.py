@@ -51,13 +51,31 @@ class MetaNetClientError(Exception):
 
     ``answered`` is True only when the wallet sent back an answer (an HTTP
     error status or an error body): it refused, so nothing was done.  When
-    it is False the answer was lost (no connection, a timeout, a dropped
-    connection, an unreadable body) and the wallet may have acted.
+    it is False the answer was lost (a timeout, a dropped connection, an
+    unreadable body) and the wallet may have acted, unless ``unreachable``
+    is True: the connection was never made, so the wallet never got the call.
     """
 
-    def __init__(self, message: str, answered: bool = False):
+    def __init__(self, message: str, answered: bool = False, unreachable: bool = False):
         super().__init__(message)
         self.answered = answered
+        self.unreachable = unreachable
+
+
+def _never_connected(exc: BaseException) -> bool:
+    """The connection was never made (refused, or no answer to the connect)."""
+    from urllib3.exceptions import ConnectTimeoutError
+    seen = exc
+    for _ in range(4):
+        if isinstance(seen, (requests.ConnectTimeout, ConnectTimeoutError, ConnectionRefusedError)):
+            return True
+        inner = getattr(seen, "reason", None)
+        if inner is None and getattr(seen, "args", None) and isinstance(seen.args[0], BaseException):
+            inner = seen.args[0]
+        if inner is None or inner is seen:
+            return False
+        seen = inner
+    return False
 
 
 def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
@@ -91,7 +109,8 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
     except requests.ConnectionError as e:
         raise MetaNetClientError(
             f"Cannot connect to MetaNet Client at {base} (or the connection "
-            "dropped). Is the application running?"
+            "dropped). Is the application running?",
+            unreachable=_never_connected(e),
         ) from e
     except requests.Timeout as e:
         raise MetaNetClientError(

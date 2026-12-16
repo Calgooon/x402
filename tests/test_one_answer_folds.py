@@ -1,0 +1,361 @@
+"""The two reads of f7ae09d, folded: each fix has a test named for it that
+fails on f7ae09d, and each probe the first read kept is a test that passes.
+
+No real wallet or network is touched; the clock is the fixture's.
+"""
+from __future__ import annotations
+import base64
+import json
+import threading
+import time as real_time
+
+import pytest
+import requests
+
+import test_payment_retry
+from conftest import KEY_A, FakeResponse
+from lib import beef, payment
+from test_found_payment import OK, _found_after, _make, _payment_bundle, _record, _wallet
+from test_payment_retry import URL, server  # noqa: F401  (fixture)
+
+
+def _killed(now, params):
+    raise KeyboardInterrupt                    # the agent's tool killed the helper mid-wait
+
+
+def _then_pays(monkeypatch, first):
+    """createAction: ``first`` once, then a real payment each later call."""
+    used = []
+
+    def create(now, params):
+        if not used:
+            used.append(1)
+            return first(now, params)
+        txid, bundle, _, _ = _payment_bundle(params["outputs"][0]["lockingScript"])
+        monkeypatch.setattr(test_payment_retry, "TXID", txid)
+        return FakeResponse(body={"txid": txid, "tx": list(bundle)})
+    return create
+
+
+def _pending(name: str, record: dict):
+    payment.PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    path = payment.PENDING_DIR / name
+    path.write_text(json.dumps(record))
+    return path
+
+
+def _paid_record(now, **members):
+    """A record of POST URL with no body, holding a transaction, from this wallet."""
+    record = {"request_id": "77" * 16, "url": URL, "method": "POST", "identity_key": KEY_A,
+              "server": "https://service.example.test", "satoshis": 5, "txid": "ab" * 32,
+              "payment": {"transaction": "AQID"}, "state": "presenting", "expires_at": now - 1,
+              "created_at": now - 400, "headers": {}, "body": None,
+              "derivationPrefix": "p", "derivationSuffix": "s",
+              "locking_script": "76a914" + "22" * 20 + "88ac"}
+    record.update(members)
+    return record
+
+
+# --- the first read (review2) ---
+
+def test_review2_fix1_an_unsent_payment_the_wallet_dropped_no_longer_blocks(server, net,
+                                                                             monkeypatch):
+    """Its probe: the sheet is open (listed unsigned, txid ''), pay is killed, the quote
+    ends, the owner rejects (no longer listed): the request is no longer blocked."""
+    outcomes, actions, calls, _, now, _ = server
+    listed = {"on": True}
+
+    def listing(now, acts):
+        if not listed["on"] or not acts:
+            return 0, []
+        script = acts[0]["outputs"][0]["lockingScript"]
+        return 1, [{"txid": "", "status": "unsigned", "outputs": [{"lockingScript": script}]}]
+
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, _killed), listing)
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    now[0] += 400
+    with pytest.raises(payment.PaymentError) as stop:       # the sheet is still open: stop
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    assert "holds an unsent payment for this request" in words
+    assert "payment  " not in words and "payment for this request but" in words
+    listed["on"] = False                                    # the owner rejected it
+    now[0] += 60
+    calls.clear()
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 2
+    states = sorted(json.loads(closed.read_text())["state"]
+                    for closed in (payment.PENDING_DIR.parent / "closed").glob("*.json"))
+    assert states == ["delivered", payment.NO_PAYMENT_STATE]
+
+
+def test_review2_fix2_pay_again_buys_while_the_first_is_in_flight(server, net, monkeypatch,
+                                                                  capsys):
+    """Its probe: the first run is alive (it holds its record's lock)."""
+    outcomes, actions, calls, _, now, _ = server
+    made = {}
+    build = _make(monkeypatch, net, made)
+
+    def killed(now, params):
+        build(params["outputs"][0]["lockingScript"])
+        raise KeyboardInterrupt
+
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, killed), lambda now, a: (0, []))
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    path, record = _record()
+    with payment._RecordLock(record["request_id"]) as held:
+        assert held
+        with pytest.raises(payment.PaymentError) as plain:
+            payment.paid_request("POST", URL)
+        assert "Another run of this helper" in str(plain.value)
+        assert "add --pay-again" in str(plain.value)
+        calls.clear()
+        outcomes.append(OK)
+        assert payment.paid_request("POST", URL, pay_again=True).status_code == 200
+    assert len(actions) == 2
+    assert "bought_again_at" not in json.loads(path.read_text())   # never written unlocked
+
+
+def test_review2_resume_line_says_how_to_buy_again(server, net, monkeypatch, capsys):
+    outcomes, actions, calls, _, _, _ = server
+    made = {}
+    build = _make(monkeypatch, net, made)
+
+    def killed(now, params):
+        build(params["outputs"][0]["lockingScript"])
+        raise KeyboardInterrupt
+
+    _wallet(monkeypatch, server, killed, _found_after(0, made))
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    err = capsys.readouterr().err
+    assert "Resuming payment" in err and "To buy this request again on purpose, add --pay-again" in err
+
+
+@pytest.mark.parametrize("k", [8, 10, 11])
+def test_review2_proof_cost_is_linear(k):
+    """Its probe: a level 0 of 2**k leaves and no upper levels (was 4.5 s at 2,048)."""
+    n = 1 << k
+
+    def level(entries):
+        out = bytearray()
+        out += bytes([len(entries)]) if len(entries) < 0xfd else b"\xfd" + len(entries).to_bytes(2, "little")
+        for off, flags, h in entries:
+            out += bytes([off]) if off < 0xfd else b"\xfd" + off.to_bytes(2, "little")
+            out += bytes([flags]) + (b"" if flags & 1 else h)
+        return bytes(out)
+
+    leaves = [(i, 2, i.to_bytes(32, "little")) for i in range(n)]
+    data = b"\x01" + bytes([k]) + level(leaves) + b"".join(level([]) for _ in range(k - 1))
+    start = real_time.perf_counter()
+    reader = beef._Reader(data)
+    beef._read_bump(reader)
+    assert real_time.perf_counter() - start < 0.5
+    assert reader.hashes < 2 * n * (k + 1)
+
+
+def test_review2_a_proof_over_the_hash_bound_is_a_bad_bundle(monkeypatch):
+    assert beef.MAX_PROOF_HASHES == 100_000
+    monkeypatch.setattr(beef, "MAX_PROOF_HASHES", 10)
+    leaves = b"".join(bytes([i, 2]) + bytes([i]) * 32 for i in range(16))
+    data = b"\x01\x04" + bytes([16]) + leaves + b"\x00\x00\x00"
+    with pytest.raises(beef.BeefError, match="more than 10 hashes"):
+        beef._read_bump(beef._Reader(data))
+
+
+# --- the second read (neon2) ---
+
+def test_neon_fix1_no_new_payment_for_15_minutes_after_a_call_with_no_answer(server, net,
+                                                                             monkeypatch):
+    """A killed run, nothing listed: a sheet may be open, so pay waits until 15 minutes
+    after the quote's end (it said "nothing" and paid again the moment the quote ended)."""
+    outcomes, actions, calls, _, now, _ = server
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, _killed), lambda now, a: (0, []))
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL)
+    path, record = _record()
+    GRACE = 900                                             # 15 minutes
+    for at in (1, GRACE - 1):
+        now[0] = record["expires_at"] + at
+        with pytest.raises(payment.PaymentError) as wait:
+            payment.paid_request("POST", URL)
+        words = str(wait.value)
+        assert "may still be asking you to approve an earlier payment for this request" in words
+        assert payment._when(record["expires_at"] + GRACE) in words
+        assert "add --pay-again" in words and len(actions) == 1 and len(calls) == 1
+    now[0] = record["expires_at"] + GRACE
+    calls.clear()
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 2
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_neon_fix2_a_saved_refund_does_not_block(server, net, monkeypatch, imported):
+    outcomes, actions, calls, _, now, _ = server
+    _pending("ab" * 32 + ".json", _paid_record(
+        now[0], sends=1, refund_imported=imported,
+        response={"status": 200, "headers": {}, "body": base64.b64encode(b"{}").decode()}))
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 1                                # a new purchase, not blocked
+
+
+def test_neon_fix3_two_runs_started_together_make_one_payment(server, net, monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+    quoted, go_on, approve = threading.Event(), threading.Event(), threading.Event()
+    real_request = requests.request
+
+    def request(*args, **kwargs):
+        if threading.current_thread().name == "first" and not quoted.is_set():
+            quoted.set()
+            go_on.wait(5)                                   # the first run, mid-quote
+        return real_request(*args, **kwargs)
+
+    monkeypatch.setattr(requests, "request", request)
+
+    def create(now, params):
+        approve.wait(5)                                     # the first run, at the wallet
+        txid, bundle, _, _ = _payment_bundle(params["outputs"][0]["lockingScript"])
+        monkeypatch.setattr(test_payment_retry, "TXID", txid)
+        return FakeResponse(body={"txid": txid, "tx": list(bundle)})
+
+    _wallet(monkeypatch, server, create, lambda now, a: (0, []))
+    outcomes.append(OK)
+    result = {}
+    first = threading.Thread(name="first", daemon=True, target=lambda: result.update(
+        status=payment.paid_request("POST", URL).status_code))
+    first.start()
+    assert quoted.wait(5)
+    threading.Timer(0.3, go_on.set).start()                 # the first goes on while the second waits
+    with pytest.raises(payment.PaymentError, match="Another run of this helper"):
+        payment.paid_request("POST", URL)                    # started in the same second
+    assert len(actions) == 1 and len(calls) == 1
+    approve.set()
+    first.join(10)
+    assert result == {"status": 200} and len(actions) == 1
+
+
+def test_neon_fix4_pay_again_buys_while_an_undelivered_quote_is_open(server, net, monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+    made = {}
+    build = _make(monkeypatch, net, made)
+
+    def lost(now, params):
+        build(params["outputs"][0]["lockingScript"])
+        raise requests.ReadTimeout("lost")
+
+    monkeypatch.setattr(beef, "MAX_BEEF_TEXT", 10)          # the source's bundle is refused
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, lost), _found_after(0, made))
+    with pytest.raises(payment.PaymentError, match="larger than 10 bytes"):
+        payment.paid_request("POST", URL)
+    path, record = _record()
+    assert record["UNDELIVERED"] and payment._window_open(record)
+    assert str(path) not in payment.open_records_notice()
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    assert str(stop.value).startswith(record["UNDELIVERED"]) and len(actions) == 1
+    calls.clear()
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL, pay_again=True).status_code == 200
+    assert len(actions) == 2
+
+
+# --- item 3 of the brief ---
+
+def test_a_sent_payment_whose_outcome_is_unknown_says_the_door_may_have_taken_it(server, net,
+                                                                                 monkeypatch):
+    outcomes, actions, calls, _, now, _ = server
+    _pending("ab" * 32 + ".json", _paid_record(now[0], sends=1))    # killed mid-send
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL)
+    words = str(stop.value)
+    assert "may have taken it" in words and "not delivered" not in words
+    assert len(actions) == 0 and len(calls) == 0
+
+
+def test_the_notice_skips_bought_again_and_undelivered_records(server):
+    _, _, _, _, now, _ = server
+    base = {"state": "wallet-answer-lost", "url": "https://other.test/x", "satoshis": 3,
+            "server": "https://other.test", "expires_at": now[0] - 86400}
+    listed = _pending("a.json", dict(base))
+    bought = _pending("b.json", dict(base, bought_again_at=now[0]))
+    told = _pending("c.json", dict(base, UNDELIVERED="told", wallet_answer="found",
+                                   txid="ab" * 32, wallet_status="unproven"))
+    told_open = _pending("d.json", dict(base, UNDELIVERED="told", expires_at=now[0] + 100))
+    notice = payment.open_records_notice()
+    assert str(listed) in notice
+    for hidden in (bought, told, told_open):
+        assert str(hidden) not in notice
+
+
+def test_a_body_rebuilt_in_another_key_order_is_the_same_request(server, net, monkeypatch,
+                                                                 capsys):
+    outcomes, actions, calls, _, _, _ = server
+    made = {}
+    build = _make(monkeypatch, net, made)
+
+    def killed(now, params):
+        build(params["outputs"][0]["lockingScript"])
+        raise KeyboardInterrupt
+
+    _wallet(monkeypatch, server, killed, _found_after(0, made))
+    with pytest.raises(KeyboardInterrupt):
+        payment.paid_request("POST", URL, body='{"a": 1, "b": {"c": [2, {"e": 1, "d": 0}]}}')
+    _, record = _record()
+    assert base64.b64decode(record["body"]) == b'{"a":1,"b":{"c":[2,{"e":1,"d":0}]}}'
+    outcomes.append(OK)
+    response = payment.paid_request("POST", URL, body='{"b": {"c": [2, {"d": 0, "e": 1}]}, "a": 1}')
+    assert response.status_code == 200 and len(actions) == 1
+    assert "Resuming payment" in capsys.readouterr().err
+    # The bytes sent are the first run's, untouched.
+    assert calls[-1][1] == b'{"a":1,"b":{"c":[2,{"e":1,"d":0}]}}'
+
+
+def test_another_file_of_the_same_size_is_another_request(tmp_path, monkeypatch):
+    from lib import upload
+    seen = []
+
+    def paid(method, url, body=None, pay_again=False, request_tag=None):
+        seen.append(payment.request_key(method, url, payment.request_digest(body, request_tag)))
+        raise payment.PaymentError("stop here")
+
+    monkeypatch.setattr(upload, "paid_request", paid)
+    monkeypatch.setattr(upload.registry, "resolve", lambda server: "https://storage.test")
+    for name, data in (("a.txt", b"one"), ("b.txt", b"two"), ("c.txt", b"one")):
+        (tmp_path / name).write_bytes(data)
+        with pytest.raises(upload.UploadError):
+            upload.do_upload(str(tmp_path / name), "bsv-storage")
+    assert seen[0] != seen[1] and seen[0] == seen[2]
+
+
+def test_an_unreachable_wallet_is_not_waited_on_after_the_quote(server, net, monkeypatch):
+    """A call whose connection was never made leaves no sheet: no 15-minute wait."""
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+    outcomes, actions, calls, _, now, _ = server
+
+    def refused(now, params):
+        raise requests.ConnectionError(MaxRetryError(None, "/createAction",
+                                                     NewConnectionError(None, "refused")))
+
+    _wallet(monkeypatch, server, _then_pays(monkeypatch, refused), lambda now, a: (0, []))
+    with pytest.raises(payment.PaymentError):
+        payment.paid_request("POST", URL)
+    path, record = _record()
+    assert record["wallet_call"] == "unreachable"
+    now[0] = record["expires_at"] + 1
+    calls.clear()
+    outcomes.append(OK)
+    assert payment.paid_request("POST", URL).status_code == 200
+    assert len(actions) == 2
+
+
+def test_a_dropped_connection_is_no_answer():
+    from lib import metanet
+    assert not metanet._never_connected(requests.ConnectionError("connection reset"))
+    assert metanet._never_connected(requests.ConnectTimeout("connect timed out"))

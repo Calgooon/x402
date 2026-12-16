@@ -219,7 +219,8 @@ def test_a_dead_quote_with_nothing_listed_is_closed_and_pay_goes_on(server, net,
     with pytest.raises(KeyboardInterrupt):
         payment.paid_request("POST", URL)
     path, _ = _record()
-    now[0] += 400
+    # Its call ended with no answer: for 15 minutes after the quote a sheet may be open.
+    now[0] += 300 + payment.SHEET_GRACE + 1
     calls.clear()
     outcomes.append(OK)
     assert payment.paid_request("POST", URL).status_code == 200
@@ -429,7 +430,11 @@ def test_retry_payment_closes_a_dead_record_the_wallet_lists_nothing_for(server,
     with pytest.raises(KeyboardInterrupt):
         payment.paid_request("POST", URL)
     path, _ = _record()
-    now[0] += 400
+    now[0] += 400                                  # inside the 15 minutes: it waits
+    with pytest.raises(payment.PaymentError, match="may still be asking you to approve"):
+        payment.retry_payment(path)
+    assert path.exists()
+    now[0] += payment.SHEET_GRACE
     with pytest.raises(payment.PaymentError, match="closed \\(no-payment-found\\)"):
         payment.retry_payment(path)
     assert not path.exists() and (payment.PENDING_DIR.parent / "closed" / path.name).exists()
