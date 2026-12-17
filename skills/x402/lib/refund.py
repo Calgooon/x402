@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import sys
 import time
 from lib.channels import fmt, own, say
@@ -32,11 +33,15 @@ def parse_refund(response_body):
     refund = response_body.get("refund") or response_body.get("excessRefund")
     if not refund or not isinstance(refund, dict):
         return None
-    if refund.get("already_refunded"):
-        log.info("Refund already issued: txid=%s", refund.get("txid"))
-        return None
     required = ["transaction", "derivationPrefix", "derivationSuffix",
                 "senderIdentityKey", "satoshis", "txid"]
+    if refund.get("already_refunded"):
+        # A door may replay a paid refund's whole receipt on later polls: it is
+        # imported unless this helper already took that refund in.  The txid alone
+        # (1.1.8's shape) imports nothing.
+        if any(k not in refund for k in required) or refund_taken(refund["txid"]):
+            log.info("Refund already issued: txid=%s", refund.get("txid"))
+            return None
     missing = [k for k in required if k not in refund]
     if missing:
         log.warning("Incomplete refund data, missing: %s", missing)
@@ -69,7 +74,44 @@ def process_refund(refund):
         description=f"Refund: {refund.satoshis} sats (txid: {refund.txid[:16]}...)",
     )
     log.info("Refund result: accepted=%s", result.get("accepted"))
+    if result.get("accepted", False):
+        _mark_taken(refund.txid)
     return result
+
+
+def _taken_dir():
+    """Where this helper notes each refund txid its wallet took in: one empty file each,
+    so a receipt a door replays later is not imported again."""
+    from lib import payment
+    return payment.PENDING_DIR.parent / "refunds"
+
+
+def refund_taken(txid) -> bool:
+    """This helper's wallet already took in refund ``txid`` (noted when it did, or a
+    saved refund record imported by hand)."""
+    from lib import payment
+    if not payment.valid_txid(txid):
+        return False
+    try:
+        if (_taken_dir() / txid.lower()).exists():
+            return True
+        import json
+        saved = payment.PENDING_DIR / f"refund-{txid}.json"
+        return saved.is_file() and bool(json.loads(saved.read_text()).get("refund_imported"))
+    except (OSError, ValueError):
+        return False
+
+
+def _mark_taken(txid) -> None:
+    from lib import payment
+    if not payment.valid_txid(txid):
+        return
+    folder = _taken_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.close(os.open(folder / txid.lower(), os.O_CREAT | os.O_WRONLY, 0o600))
+    except OSError:
+        pass        # unnoted: a later replay is offered to the wallet again, which merges it
 
 
 def import_served_refund(response):
