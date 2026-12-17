@@ -998,7 +998,12 @@ def _final_routes(record: dict, *answers) -> None:
 # How a paid answer whose first copy did not arrive was got: the one field the
 # payment's outcome object carries (``recovered``), and the line said beside it.
 PRESENTED_AGAIN, DOOR_KEPT_COPY = "presented_again", "door_kept_copy"
-RECOVERED_FORMS = {PRESENTED_AGAIN: "recovered_again", DOOR_KEPT_COPY: "recovered_kept"}
+# DOOR_ASKED: a job given back, or a delivered job's one read, got by asking the door;
+# its outcome word is DOOR_KEPT_COPY's (the field's words are fixed), its line its own.
+DOOR_ASKED = "door_asked"
+RECOVERED_FORMS = {PRESENTED_AGAIN: "recovered_again", DOOR_KEPT_COPY: "recovered_kept",
+                   DOOR_ASKED: "recovered_asked"}
+RECOVERED_WORD = {DOOR_ASKED: DOOR_KEPT_COPY}
 
 
 def _say_recovered(response, how: str | None) -> None:
@@ -1006,7 +1011,7 @@ def _say_recovered(response, how: str | None) -> None:
     in the payment's outcome object.  An ordinary answer (``how`` None) neither."""
     if how is None or not isinstance(getattr(response, "payment_state", None), dict):
         return
-    response.payment_state["recovered"] = how
+    response.payment_state["recovered"] = RECOVERED_WORD.get(how, how)
     say("{}.", words(HELPER, RECOVERED_FORMS[how]))
 
 
@@ -1160,8 +1165,6 @@ def import_refund(path: str | Path) -> dict:
     record = json.loads(path.read_text())
     if record.get("identity_key") and record["identity_key"] != get_identity_key():
         raise PaymentError("Use the wallet identity that created this payment to import its refund.")
-    if record.get("refund_imported"):
-        return {"accepted": True, "already_imported": True}
     if not isinstance(record.get("response"), dict):
         raise PaymentError(fmt("{}.", words(HELPER, "no_saved_answer", (
             own(path), checked(record.get("state"), RECORD_STATES)))))
@@ -1172,6 +1175,8 @@ def import_refund(path: str | Path) -> dict:
     if not result.get("accepted", False):
         raise PaymentError(fmt("{}; the saved answer is kept.",
                                words(WALLET, 'refund_refused', time.time())))
+    if record.get("refund_imported"):
+        return {**result, "already_imported": True}     # asked again; the file says so
     # Preserve the delivered response after import, but mark it as complete.
     record["refund_imported"] = True
     _save_pending(record, path)
@@ -2623,6 +2628,9 @@ MONEY_CLAUSES = {
                                         "door's kept copy of it, got by asking the door what "
                                         "happened to the payment, and no second payment was "
                                         "made"),
+        "recovered_asked": lambda h, x: ("the first answer did not arrive; this answer came "
+                                         "from asking the door what happened to the payment, "
+                                         "and no second payment was made"),
         "asked_door": lambda h, x: (fmt("this helper asked {} what happened to it {} and made no "
                                         "new payment request", h.host, _times(x))),
     },

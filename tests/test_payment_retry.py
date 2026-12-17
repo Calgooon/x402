@@ -344,8 +344,8 @@ def test_failed_refund_preserves_response_and_manual_import(server, monkeypatch,
     monkeypatch.setattr(sys, "argv", argv[1:])
     helper().main()
     assert json.loads(capsys.readouterr().out)["accepted"] is True
-    assert payment.import_refund(path)["already_imported"] is True
-    assert len(imports) == 1 and imports[0].transaction == body[field]["transaction"]
+    assert payment.import_refund(path)["already_imported"] is True      # the wallet is asked again
+    assert len(imports) == 2 and imports[0].transaction == body[field]["transaction"]
     assert json.loads(path.read_text())["refund_imported"] is True
     assert len(actions) == 1 and len(calls) == 2
 

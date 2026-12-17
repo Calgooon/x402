@@ -509,7 +509,7 @@
  ],
  [
   "table",
-  "Returns the kept answer as the paid answer, with the status the door kept (any below 400; the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`, and one not paid when asked is kept in the record (`door_routes`) and in the `refund` result (`processed: false`, `owed_url`)"
+  "Returns the kept answer as the paid answer, with the status the door kept (any below 400; the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` (paid there, now or before, the link is not kept), and one not paid when asked is kept in the record (`door_routes`) and in the `refund` result (`processed: false`, `owed_url`)"
  ],
  [
   "table",

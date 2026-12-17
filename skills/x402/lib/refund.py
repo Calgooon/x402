@@ -59,17 +59,18 @@ def parse_refund(response_body):
 TAKEN_BEFORE = {"accepted": True, "taken_before": True}
 
 
-def process_refund(refund, ask_always: bool = False):
+def process_refund(refund, *, ask_always: bool = False):
     """Internalize a refund transaction into the client's wallet.
 
     THE one way a receipt reaches the wallet, by every path (a paid answer's refund,
     a poll's, an owed link's, the status route's).  A refund this wallet identity
-    already took in (``refund_taken``) is not asked again: ``TAKEN_BEFORE``.  Only
-    ``import-refund`` passes ``ask_always``: a wallet restored from a backup can take
-    a refund in again."""
-    if not ask_always and refund_taken(refund.txid):
-        log.info("Refund txid=%s was taken in before: the wallet is not asked again",
-                 refund.txid[:16])
+    already took in (``refund_taken``, under the name ``receipt_name`` reads from the
+    transaction itself) is not asked again: ``TAKEN_BEFORE``.  A receipt with no such
+    name is always asked, and noted never.  Only ``import-refund`` passes
+    ``ask_always``: a wallet restored from a backup can take a refund in again."""
+    name = receipt_name(refund)
+    if not ask_always and name is not None and refund_taken(name):
+        log.info("Refund txid=%s was taken in before: the wallet is not asked again", name[:16])
         return dict(TAKEN_BEFORE)
     tx_bytes = base64.b64decode(refund.transaction)
     log.info("Internalizing refund: %d sats, txid=%s", refund.satoshis, refund.txid[:16])
@@ -87,9 +88,27 @@ def process_refund(refund, ask_always: bool = False):
         description=f"Refund: {refund.satoshis} sats (txid: {refund.txid[:16]}...)",
     )
     log.info("Refund result: accepted=%s", result.get("accepted"))
-    if result.get("accepted", False):
-        _mark_taken(refund.txid)
+    if result.get("accepted", False) and name is not None:
+        _mark_taken(name)
     return result
+
+
+def receipt_name(refund) -> str | None:
+    """The name a receipt's note is kept under: the id of the transaction it carries, read
+    from the bytes (the Atomic BEEF subject, present in the bundle and hashed from its
+    own bytes), never the door's ``txid`` field alone.  None, and the wallet is always
+    asked, when the transaction cannot be read or its id is not the receipt's ``txid``
+    (so an honest receipt's name is its ``txid``, as notes written before were named)."""
+    from lib.beef import BeefError, parse_beef
+    try:
+        bundle = parse_beef(base64.b64decode(refund.transaction, validate=True))
+    except (BeefError, ValueError, TypeError):
+        return None
+    subject = bundle["atomic"]
+    if subject is None or not any(tx["txid"] == subject and tx["raw"] is not None
+                                  for tx in bundle["txs"]):
+        return None
+    return subject if str(refund.txid).lower() == subject else None
 
 
 def _identity() -> str | None:
@@ -114,7 +133,8 @@ def _taken_dir(identity: str):
 
 def refund_taken(txid) -> bool:
     """This wallet identity already took in refund ``txid`` (noted when it did, or a
-    saved refund record of this identity imported by hand).  An identity that cannot
+    saved refund record of this identity imported by hand).  ``txid`` is a receipt's
+    ``receipt_name``: the id its transaction's own bytes give.  An identity that cannot
     be read has taken nothing in: no refund is skipped on a guess."""
     from lib import payment
     identity = _identity()
@@ -128,9 +148,15 @@ def refund_taken(txid) -> bool:
         if not saved.is_file():
             return False
         record = json.loads(saved.read_text())
-        return (isinstance(record, dict) and record.get("identity_key") == identity
-                and bool(record.get("refund_imported")))
-    except (OSError, ValueError):
+        if not (isinstance(record, dict) and record.get("identity_key") == identity
+                and record.get("refund_imported")):
+            return False
+        # The file is named by a door's txid: it counts only when the refund it holds
+        # is that same transaction.
+        body = json.loads(base64.b64decode(record["response"]["body"]))
+        held = parse_refund(body) if isinstance(body, dict) else None
+        return held is not None and receipt_name(held) == txid.lower()
+    except (OSError, ValueError, TypeError, KeyError):
         return False
 
 
@@ -148,14 +174,15 @@ def _mark_taken(txid) -> None:
         pass        # unnoted: a later replay is offered to the wallet again, which merges it
 
 
-def import_served_refund(response):
+def import_served_refund(response, *, taken: bool = False):
     """Import a refund carried in any SIGNED served body (issue #8).
 
     A door marks a deferred refund delivered once it has served it (for
     example on a ``/status`` poll), so whichever command read that body must
     import it, ``auth`` as well as ``pay``.  Returns ``None`` when the body
     carries no importable refund, else a summary dict.  An unsigned body is
-    never trusted with a refund.
+    never trusted with a refund.  ``taken``: a refund this wallet identity took in
+    before answers ``TAKEN_BEFORE`` (not None), so the caller can tell it from no refund.
     """
     if getattr(response, "signature_verdict", None) != "signed":
         return None
@@ -171,7 +198,7 @@ def import_served_refund(response):
     try:
         result = process_refund(refund)
         if result.get("taken_before"):
-            return None
+            return dict(TAKEN_BEFORE) if taken else None
         if result.get("accepted", False):
             return {"processed": True, "accepted": True,
                     "satoshis": refund.satoshis, "txid": refund.txid}
