@@ -265,42 +265,58 @@ def test_served_and_not_kept_closes_and_pays_again_only_on_the_flag(door):
     assert len(door.actions) == 1 and _closed(door)[0]["state"] == "served-not-kept"
 
 
-def test_a_delivered_job_reads_its_answer_from_the_poll_link(door):
-    door.status.append(answer(200, {"txid": TXID, "state": "served", "kept_at": 1,
-                                    "answer_kept": False, "poll_url": "/status/job1",
-                                    "detail": "delivered by the job"}))
-    door.polls.append(answer(200, {"status": "done", "result": {"video": "v"}}))
+JOB = {"txid": TXID, "state": "job", "job_id": "job1", "poll_url": "/status/job1"}
+POLL = SERVER + "/status/job1"
+DELIVERED_JOB = {"txid": TXID, "state": "served", "kept_at": 1, "answer_kept": False,
+                 "poll_url": "/status/job1",
+                 "detail": "delivered by the job; its poll link holds the answer"}
+
+
+def test_a_delivered_job_reads_its_answer_from_the_poll_link_once(door):
+    """One read; a 2xx is the answer, whatever words its body uses."""
+    door.status.append(answer(200, DELIVERED_JOB))
+    door.polls.append(answer(200, {"status": "processing", "result": {"video": "v"}}))
     result = _pay(door)
-    assert json.loads(result.text) == {"status": "done", "result": {"video": "v"}}
-    assert _closed(door)[0]["state"] == "delivered"
+    assert json.loads(result.text) == {"status": "processing", "result": {"video": "v"}}
+    assert len(door.asked(POLL)) == 1 and _closed(door)[0]["state"] == "delivered"
 
 
-def test_a_job_is_polled_until_its_result_and_the_poll_s_refund_is_imported(door):
-    door.status.append(answer(200, {"txid": TXID, "state": "job", "job_id": "job1",
-                                    "poll_url": "/status/job1"}, headers={"Retry-After": "10"}))
-    door.polls.extend([
-        answer(200, {"status": "processing", "job_id": "job1"}, headers={"Retry-After": "7"}),
-        answer(202, {"status": "queued"}),
-        answer(200, {"status": "failed", "refund": RECEIPT}),
-    ])
-    result = _pay(door)
-    assert len(door.asked(SERVER + "/status/job1")) == 3 and 7 in door.sleeps
-    assert len(door.imports) == 1 and result.refund_result["accepted"] is True
-    assert len(door.asked()) == 1 and _closed(door)[0]["state"] == "refunded"
-    assert len(door.actions) == 1
-
-
-def test_a_job_whose_poll_link_answers_404_stops_with_the_operator_and_no_loop(door, capsys):
-    door.status.append(answer(200, {"txid": TXID, "state": "job", "job_id": "job1",
-                                    "poll_url": "/status/job1"}))
-    door.polls.append(answer(404, {"code": "NOT_FOUND"}))
+@pytest.mark.parametrize("polled", [answer(404, {"code": "NOT_FOUND"}),
+                                    answer(503, {"retryable": True}),
+                                    answer(200, {"result": "x"}, signed=False)],
+                         ids=["404", "503", "unsigned"])
+def test_a_delivered_job_whose_poll_link_gives_no_answer_is_served_not_kept_with_its_link(
+        door, polled):
+    door.status.append(answer(200, DELIVERED_JOB))
+    door.polls.append(polled)
     with pytest.raises(payment.PaymentError) as stop:
         _pay(door)
-    assert len(door.asked(SERVER + "/status/job1")) == 1
-    err = capsys.readouterr().err
-    assert "the job's record is gone" in err and TXID in str(stop.value)
-    assert "operator" in str(stop.value)
-    assert len(door.actions) == 1 and len(_open(door)) == 1
+    text = str(stop.value)
+    assert "keeps no copy of the answer" in text and f"auth GET {POLL}" in text
+    assert len(door.asked(POLL)) == 1 and len(door.asked()) == 1
+    assert len(door.actions) == 1 and _closed(door)[0]["state"] == "served-not-kept"
+
+
+def test_a_job_gives_back_its_acceptance_and_reads_its_poll_link_zero_times(door, capsys):
+    """`job` is what the lost answer was: the job's acceptance, the paid answer; the
+    record closes as a paid job acceptance closes; the helper does not read the job."""
+    door.status.append(answer(200, JOB, headers={"Retry-After": "10"}))
+    result = _pay(door)
+    assert result.status_code == 200
+    assert json.loads(result.text) == {"state": "job", "job_id": "job1", "poll_url": POLL}
+    assert [r for r in door.requests if "/status/" in r[1]] == []        # zero poll requests
+    assert len(door.asked()) == 1 and 10 not in door.sleeps
+    assert f"auth GET {POLL}" in capsys.readouterr().err
+    assert _open(door) == [] and _closed(door)[0]["state"] == "delivered"
+    assert _closed(door)[0]["door_status"]["state"] == "job" and len(door.actions) == 1
+
+
+def test_a_job_with_no_poll_link_gives_back_its_acceptance(door):
+    door.status.append(answer(200, {"txid": TXID, "state": "job", "job_id": "job1"}))
+    result = _pay(door)
+    assert json.loads(result.text) == {"state": "job", "job_id": "job1"}
+    assert [r for r in door.requests if r[1] not in (URL, ROUTE)] == []
+    assert _closed(door)[0]["state"] == "delivered"
 
 
 def test_unconfirmed_presents_the_same_payment_again_while_the_quote_is_open(door):
@@ -452,6 +468,129 @@ def test_another_wallet_identity_asks_nothing(door, use_wallet):
     finally:
         payment_status.status_route = original
     assert door.asked() == []
+
+
+def test_a_refund_beside_a_job_is_imported_and_the_job_is_not_read(door):
+    door.status.append(answer(200, dict(JOB, refund=RECEIPT)))
+    result = _pay(door)
+    assert len(door.imports) == 1 and result.refund_result["accepted"] is True
+    assert json.loads(result.text) == {"state": "job", "job_id": "job1", "poll_url": POLL}
+    assert [r for r in door.requests if "/status/" in r[1]] == [] and _open(door) == []
+
+
+def test_a_refund_beside_a_job_the_wallet_refuses_keeps_the_record_with_its_command(
+        door, monkeypatch):
+    original = requests.post
+
+    def post(url, **kwargs):
+        if url.endswith("/internalizeAction"):
+            return FakeResponse(body={"accepted": False})
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(requests, "post", post)
+    door.status.append(answer(200, dict(JOB, refund=RECEIPT)))
+    result = _pay(door)
+    assert result.refund_result["accepted"] is False
+    assert "import-refund" in result.refund_result["command"]
+    (record,) = _open(door)
+    assert "response" in record and _closed(door) == []
+
+
+def test_the_same_refund_in_the_kept_answer_and_beside_it_is_imported_once(door):
+    kept = {"status": 200, "body": dict(KEPT, refund=RECEIPT)}
+    door.status.append(answer(200, dict(SERVED, answer=kept, refund=RECEIPT)))
+    result = _pay(door)
+    assert len(door.imports) == 1 and result.refund_result["accepted"] is True
+    assert _open(door) == [] and len(_closed(door)) == 1
+
+
+def test_two_refunds_in_the_kept_answer_and_beside_it_are_each_imported(door):
+    other = dict(RECEIPT, txid="ef" * 32)
+    kept = {"status": 200, "body": dict(KEPT, refund=other)}
+    door.status.append(answer(200, dict(SERVED, answer=kept, refund=RECEIPT)))
+    _pay(door)
+    assert len(door.imports) == 2
+
+
+# A record a first run left open: the bounds ran out, or the run stopped (1.1.8's stop
+# at a door that did not yet name the route).  A later `pay` asks the door first.
+def _left_open(door, how):
+    if how == "bounds ran out":
+        door.status.extend([answer(503, {"txid": TXID, "state": "owed", "retryable": True},
+                                   headers={"Retry-After": "600"})] * 30)
+    else:
+        door.manifest = None
+    with pytest.raises(payment.PaymentError):
+        _pay(door)
+    (record,) = _open(door)
+    door.now[0] = record["expires_at"] + 3600
+    door.status[:] = []
+    door.manifest = {"capabilities": {"paymentStatus": "/payments/{txid}"}}
+    return len(door.asked()), len([r for r in door.requests if r[1] == URL])
+
+
+def _pay_later(door):
+    return payment.paid_request("POST", URL, body='{"input": "hello"}')
+
+
+@pytest.mark.parametrize("how", ["bounds ran out", "first run stopped"])
+def test_a_record_left_open_is_asked_about_again_by_a_later_pay(door, how):
+    asked, sends = _left_open(door, how)
+    door.status.append(answer(200, SERVED))
+    result = _pay_later(door)
+    assert json.loads(result.text) == KEPT and len(door.asked()) == asked + 1
+    assert len([r for r in door.requests if r[1] == URL]) == sends     # no quote, no send
+    assert len(door.actions) == 1 and _open(door) == []
+    assert _closed(door)[0]["state"] == "delivered"
+
+
+@pytest.mark.parametrize("how", ["bounds ran out", "first run stopped"])
+def test_a_later_pay_says_the_operator_only_after_not_known_twice(door, how, capsys):
+    asked, sends = _left_open(door, how)
+    door.status.extend([answer(404, NOT_KNOWN), answer(404, NOT_KNOWN)])
+    with pytest.raises(payment.PaymentError) as stop:
+        _pay_later(door)
+    assert len(door.asked()) == asked + 2 and "does not know" in capsys.readouterr().err
+    assert "An earlier record for this request is not settled" in str(stop.value)
+    assert "operator" in str(stop.value)
+    assert len(door.actions) == 1 and len(_open(door)) == 1
+
+
+def test_a_later_pay_at_a_door_with_no_route_says_the_operator_without_asking(door):
+    asked, _ = _left_open(door, "bounds ran out")
+    door.manifest = None
+    with pytest.raises(payment.PaymentError) as stop:
+        _pay_later(door)
+    assert "An earlier record for this request is not settled" in str(stop.value)
+    assert len(door.asked()) == asked and len(door.actions) == 1
+
+
+def test_a_later_pay_whose_bounds_run_out_again_names_retry_payment_not_the_operator(door):
+    asked, _ = _left_open(door, "bounds ran out")
+    door.status.extend([answer(503, {"txid": TXID, "state": "owed", "retryable": True})] * 30)
+    with pytest.raises(payment.PaymentError) as stop:
+        _pay_later(door)
+    text = str(stop.value)
+    assert "retry-payment" in text and "never makes a new payment" in text
+    assert "An earlier record" not in text
+    assert len(door.asked()) == asked + payment_status.BOUNDS.questions
+    assert len(door.actions) == 1 and len(_open(door)) == 1
+
+
+def test_a_later_pay_on_purpose_asks_nothing(door):
+    asked, _ = _left_open(door, "bounds ran out")
+    door.paid.append(answer(200, {"ok": True}))       # this fake quotes once: a free answer
+    result = payment.paid_request("POST", URL, body='{"input": "hello"}', pay_again=True)
+    assert json.loads(result.text) == {"ok": True} and len(door.asked()) == asked
+
+
+@pytest.mark.parametrize("how", ["bounds ran out", "first run stopped"])
+def test_retry_payment_on_a_record_left_open_asks_the_door_again(door, how):
+    asked, sends = _left_open(door, how)
+    door.status.append(answer(200, SERVED))
+    result = payment.retry_payment(payment.PENDING_DIR / f"{TXID}.json")
+    assert json.loads(result.text) == KEPT and len(door.asked()) == asked + 1
+    assert len([r for r in door.requests if r[1] == URL]) == sends and len(door.actions) == 1
 
 
 # --- 3. What a door should never answer ----------------------------------------------------
