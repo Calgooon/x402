@@ -426,5 +426,89 @@
  [
   "label",
   "Payment error: {}"
+ ],
+ [
+  "key",
+  "/payments/{txid}"
+ ],
+ [
+  "table",
+  "Returns the kept answer as the paid answer (the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`"
+ ],
+ [
+  "table",
+  "closed as `delivered` (or `refunded`, with a refund)"
+ ],
+ [
+  "table",
+  "Says the door served this payment and keeps no copy of the answer, with its `detail`; for a job the door delivered, reads the answer from its `poll_url` first. Pays again only on `--pay-again`"
+ ],
+ [
+  "table",
+  "Reads its `poll_url` as a job's poll is read: a pending job is read again after `Retry-After`; the job's result and any refund in it are the answer. A poll link that answers 404 (the job's record is gone) stops: the operator's case, with the txid"
+ ],
+ [
+  "table",
+  "Presents the SAME payment again while the quote is open, then asks again"
+ ],
+ [
+  "key",
+  "`refunded`"
+ ],
+ [
+  "table",
+  "Imports `refund` (the receipt); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt"
+ ],
+ [
+  "table",
+  "closed as `refunded`; if the wallet does not take the refund in, kept open with an `import-refund` command"
+ ],
+ [
+  "table",
+  "Says the door did not credit this payment and took nothing; `pay` makes a new payment"
+ ],
+ [
+  "table",
+  "closed as `not-credited`"
+ ],
+ [
+  "table",
+  "Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 says it. Never leads to a new payment"
+ ],
+ [
+  "table",
+  "Stops at once and quotes the door; never pays, never closes"
+ ],
+ [
+  "table",
+  "Stops with the last answer and the `retry-payment` command that asks again later"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. {}. Saved payment: {}.{}"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. Record: {}."
+ ],
+ [
+  "key",
+  "not-credited"
+ ],
+ [
+  "label",
+  "Payment {}: {} Record: {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. Saved: {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}. Saved: {}."
+ ],
+ [
+  "table",
+  "No signed answer (none, unsigned, or signed by a key other than the door's that was paid)"
  ]
 ]

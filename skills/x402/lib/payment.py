@@ -706,6 +706,8 @@ CLOSED_KEEPS = (
     "undelivered_detail", "undelivered_at", "bought_again_at",
     # A newer reason a found payment was not presented, beside the first.
     "undelivered_later_why", "undelivered_later_detail",
+    # What the door answered when asked what happened to the payment (1.1.9).
+    "door_status",
 )
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made) and a saved
@@ -1259,8 +1261,15 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                                  "message": server_message}
         _keep_door_routes(record, parsed)
         if 400 <= status < 500 and code == "ERR_QUOTE_EXPIRED":
+            if record.get("answer_lost") or record.get("sends", 0) > 1:
+                asked = _ask_door(record, path)
+                if asked is not None:
+                    return asked
             raise _expired_unclaimed(record, path, code, server_message)
         if status == 409 or (400 <= status < 500 and code == "ERR_PAYMENT_REPLAYED"):
+            asked = _ask_door(record, path)
+            if asked is not None:
+                return asked
             raise _replayed(record, path, status, code, server_message)
         if status == 402:
             raise _unresolved(record, path, fmt("the door answered HTTP 402; {}",
@@ -1285,75 +1294,144 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             free_retry = True
             retry_after = _retry_after(response)
             continue
-        # Keep a journal when a refund cannot be imported, so it can be recovered.
-        from lib.refund import parse_refund, process_refund
-        refund = parse_refund(parsed) if isinstance(parsed, dict) else None
-        if refund:
-            try:
-                result = process_refund(refund)
-                if not result.get("accepted", False):
-                    raise PaymentError(words(WALLET, "refund_refused", time.time()))
-                response.refund_result = {
-                    "processed": True, "accepted": True,
-                    "satoshis": refund.satoshis, "txid": refund.txid,
-                }
-            except Exception as exc:
-                record["response"] = {
-                    "status": status, "headers": dict(response.headers),
-                    "body": base64.b64encode(response.content).decode("ascii"),
-                }
-                record["terminal_at"] = time.time()
-                command = _recovery_command(path, "import-refund")
-                error = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
-                try:
-                    _save_pending(record, path)
-                except OSError as save_exc:
-                    # The refund exists only in this answer: print the refund
-                    # (not the record) so it can still be imported.
-                    # JSON-escaped (every control and non-ASCII character an escape, every
-                    # string in JSON's quotes): shown whole, so it can be imported by hand.
-                    say("{}", words(HELPER, "refund_unsaved", (own(path), save_exc, own(json.dumps({
-                              "transaction": refund.transaction,
-                              "derivationPrefix": refund.derivation_prefix,
-                              "derivationSuffix": refund.derivation_suffix,
-                              "senderIdentityKey": refund.sender_identity_key,
-                              "satoshis": refund.satoshis, "txid": refund.txid})))))
-                    error = fmt("{}; the record could not be written to {}; {}", error, own(path),
-                                words(HELPER, "refund_printed", cap=False))
-                    command = None
-                response.refund_result = {
-                    "processed": False, "accepted": False, "error": str(error),
-                    "path": str(path), "command": str(command) if command else None,
-                }
-                if command is None:     # the file at path is the record from before the send
-                    log.error("Payment %s: %s; %s", _txid(record["txid"]), error,
-                              words(HELPER, "refund_keep", cap=False))
-                else:
-                    log.error("Payment %s: %s. Saved response: %s. Import by hand: %s",
-                              _txid(record["txid"]), error, own(path), command)
-                _state(response, record, path, error)
-                return response
-        if status == 200 or refund:
-            state = "refunded" if refund else "delivered"
-            closed = _close_record(record, path, state, status)
-            _state(response, record, closed or path, fmt("payment {}; record closed", own(state)))
-        else:
-            said = " ".join(str(x) for x in (code, server_message) if x)
-            record.update(state="terminal-unresolved", terminal_at=time.time(),
-                          server_code=code, server_status=status,
-                          server_message=server_message)
-            record["recovery_message"] = _stop_sentence(record, path)
-            note = _multipart_note(record, sign_whole) if status == 401 else own("")
-            error = _unresolved(record, path, fmt(
-                "the door answered signed HTTP {}{}; {}{}", status,
-                fmt(" {}", _quoted(said)) if said else own(""),
-                words(HELPER, "no_new", cap=False), note))
-            _save_or_name(record, path)
-            _state(response, record, path, str(error))
-        return response
+        return _answer(record, path, response, status, parsed, code, server_message, sign_whole)
+    if record.get("sends", 0) >= 1:
+        asked = _ask_door(record, path)
+        if asked is not None:
+            return asked
     raise _unresolved(record, path, (fmt("the sends ran out: {}", last_error)
                                      if _window_open(record) else fmt("sends ended ({})",
                                                                       last_error)))
+
+
+def _ask_door(record: dict, path: Path):
+    """A paid call ended with no signed final answer: at a door whose manifest names
+    ``capabilities.paymentStatus``, ask it what happened to this payment
+    (lib/payment_status.py).  None: nothing was settled, and 1.1.8's stop follows."""
+    from lib import payment_status
+    return payment_status.settle(record, path)
+
+
+def _present_again(record: dict, path: Path):
+    """One more send of the SAME payment while its quote is open (the door's
+    ``unconfirmed``), counted on disk before it starts as every send is.  A signed
+    200, or a signed body carrying a refund, settles as 1.1.8 settles it; any other
+    answer, or none, is None and the door is asked again.  Never asks the door
+    itself, never calls createAction."""
+    if not _window_open(record):
+        return None
+    sending = {"sends": record.get("sends", 0) + 1}
+    if _save_or_name(dict(record, **sending), path):
+        return None
+    record.update(sending)
+    body = base64.b64decode(record["body"]) if record["body"] is not None else None
+    sign_whole = bool(record.get("sign_whole_multipart_content_type", False))
+    try:
+        response = authenticated_request(
+            method=record["method"], url=record["url"], headers=dict(record["headers"]),
+            body=body, timeout=_paid_timeout(), _deadline=record["expires_at"],
+            sign_whole_multipart_content_type=sign_whole, _paid=True)
+    except QuoteWindowClosed as exc:
+        if not getattr(exc, "after_send", False):
+            record["sends"] -= 1                # nothing was sent on this try
+        return None
+    except Exception:
+        record["answer_lost"] = True
+        return None
+    signed = bool(response.content) and getattr(response, "signature_verdict", None) == "signed"
+    if not signed or 300 <= response.status_code < 400:
+        return None
+    try:
+        parsed = response.json()
+    except ValueError:
+        parsed = None
+    code = parsed.get("code") if isinstance(parsed, dict) else None
+    server_message = (parsed.get("message", parsed.get("description"))
+                      if isinstance(parsed, dict) else None)
+    record["last_answer"] = {"status": response.status_code, "signed": True, "code": code,
+                             "message": server_message}
+    from lib.refund import parse_refund
+    if response.status_code == 200 or (isinstance(parsed, dict) and parse_refund(parsed)):
+        return _answer(record, path, response, response.status_code, parsed, code,
+                       server_message, sign_whole, ask=False)
+    return None
+
+
+def _answer(record: dict, path: Path, response, status: int, parsed, code, server_message,
+            sign_whole: bool, ask: bool = True) -> requests.Response:
+    """A signed answer that is not a retry: a refund it carries is imported; a 200 or
+    an imported refund closes the record; anything else stops (``terminal-unresolved``),
+    after asking the door at a 5xx when ``ask``."""
+    # Keep a journal when a refund cannot be imported, so it can be recovered.
+    from lib.refund import parse_refund, process_refund
+    refund = parse_refund(parsed) if isinstance(parsed, dict) else None
+    if refund:
+        try:
+            result = process_refund(refund)
+            if not result.get("accepted", False):
+                raise PaymentError(words(WALLET, "refund_refused", time.time()))
+            response.refund_result = {
+                "processed": True, "accepted": True,
+                "satoshis": refund.satoshis, "txid": refund.txid,
+            }
+        except Exception as exc:
+            record["response"] = {
+                "status": status, "headers": dict(response.headers),
+                "body": base64.b64encode(response.content).decode("ascii"),
+            }
+            record["terminal_at"] = time.time()
+            command = _recovery_command(path, "import-refund")
+            error = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
+            try:
+                _save_pending(record, path)
+            except OSError as save_exc:
+                # The refund exists only in this answer: print the refund
+                # (not the record) so it can still be imported.
+                # JSON-escaped (every control and non-ASCII character an escape, every
+                # string in JSON's quotes): shown whole, so it can be imported by hand.
+                say("{}", words(HELPER, "refund_unsaved", (own(path), save_exc, own(json.dumps({
+                          "transaction": refund.transaction,
+                          "derivationPrefix": refund.derivation_prefix,
+                          "derivationSuffix": refund.derivation_suffix,
+                          "senderIdentityKey": refund.sender_identity_key,
+                          "satoshis": refund.satoshis, "txid": refund.txid})))))
+                error = fmt("{}; the record could not be written to {}; {}", error, own(path),
+                            words(HELPER, "refund_printed", cap=False))
+                command = None
+            response.refund_result = {
+                "processed": False, "accepted": False, "error": str(error),
+                "path": str(path), "command": str(command) if command else None,
+            }
+            if command is None:     # the file at path is the record from before the send
+                log.error("Payment %s: %s; %s", _txid(record["txid"]), error,
+                          words(HELPER, "refund_keep", cap=False))
+            else:
+                log.error("Payment %s: %s. Saved response: %s. Import by hand: %s",
+                          _txid(record["txid"]), error, own(path), command)
+            _state(response, record, path, error)
+            return response
+    if ask and status >= 500 and not refund:
+        asked = _ask_door(record, path)
+        if asked is not None:
+            return asked
+    if status == 200 or refund:
+        state = "refunded" if refund else "delivered"
+        closed = _close_record(record, path, state, status)
+        _state(response, record, closed or path, fmt("payment {}; record closed", own(state)))
+    else:
+        said = " ".join(str(x) for x in (code, server_message) if x)
+        record.update(state="terminal-unresolved", terminal_at=time.time(),
+                      server_code=code, server_status=status,
+                      server_message=server_message)
+        record["recovery_message"] = _stop_sentence(record, path)
+        note = _multipart_note(record, sign_whole) if status == 401 else own("")
+        error = _unresolved(record, path, fmt(
+            "the door answered signed HTTP {}{}; {}{}", status,
+            fmt(" {}", _quoted(said)) if said else own(""),
+            words(HELPER, "no_new", cap=False), note))
+        _save_or_name(record, path)
+        _state(response, record, path, str(error))
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -1916,9 +1994,13 @@ SHEET_GRACE = 900
 LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LISTS_UNKNOWN = "sent", "unsent", "nothing", "cannot-ask"
 # States a record is closed in; a record in pending/ holding one is a leftover.
 SERVED_STATES = ("delivered", "refunded", "wallet-refused", NO_PAYMENT_STATE)
+# Closed on the door's own word, asked after a paid call (lib/payment_status.py):
+# it served the payment and keeps no copy of the answer; it credited nothing.
+STATUS_CLOSED_STATES = ("served-not-kept", "not-credited")
 # Every state this helper writes in a record; a record file handed to retry-payment may
 # say anything, and a state outside these is quoted.
-RECORD_STATES = (*OPEN_STATES, *STOPPED_STATES, *SERVED_STATES, "refund-not-imported")
+RECORD_STATES = (*OPEN_STATES, *STOPPED_STATES, *SERVED_STATES, *STATUS_CLOSED_STATES,
+                 "refund-not-imported")
 # The forms of a request id (os.urandom hex) and a derivation suffix (base64) it draws.
 HEX = re.compile("[0-9a-f]+")
 BASE64 = re.compile("[A-Za-z0-9+/]+={0,2}")
@@ -2270,6 +2352,29 @@ MONEY_CLAUSES = {
         # A site's: x is (the door's host, status, its words, when).
         "upload": lambda h, x: (fmt("{} answered /upload with HTTP {} ({}): {}", x[0], x[1],
                                     _at(x[3]), _quoted(x[2]))),
+        # The door's answers to "what happened to this payment" (lib/payment_status.py).
+        # x is (the door's words, when).
+        "status_said": lambda h, x: (fmt("{} answered what happened to {} ({}): {}", h.host,
+                                         _t(h), _at(x[1]), _quoted(x[0]))),
+        "status_unread": lambda h, x: (fmt("{} answered what happened to {} in a form this "
+                                           "helper does not read ({}): {}", h.host, _t(h),
+                                           _at(x[1]), _quoted(x[0]))),
+        "served_unkept": lambda h, x: (fmt("{} answered that it served {} and keeps no copy of "
+                                           "the answer ({}): {}", h.host, _t(h), _at(x[1]),
+                                           _quoted(x[0]))),
+        "refunded_unkept": lambda h, x: (fmt("{} answered that it refunded {} and no longer "
+                                             "keeps the receipt ({})", h.host, _t(h), _at(x[1]))),
+        "not_credited": lambda h, x: (fmt("{} answered that it did not credit {} and took "
+                                          "nothing ({}): {}", h.host, _t(h), _at(x[1]),
+                                          _quoted(x[0]))),
+        "not_known": lambda h, x: (fmt("{} answered twice, a minute apart, that it does not know "
+                                       "{} (last {})", h.host, _t(h), _at(x[1]))),
+        "job_gone": lambda h, x: (fmt("{} answered that {} started a job, and the job's poll link"
+                                      " {} answered HTTP 404, so the job's record is gone ({})",
+                                      h.host, _t(h), x[0], _at(x[1]))),
+        "owed_open": lambda h, x: (fmt("{} answered that a refund for {} is owed at {} and did "
+                                       "not settle it when asked ({})", h.host, _t(h), x[0],
+                                       _at(x[1]))),
     },
     SOURCE: {
         "not_had": lambda h, x: (fmt("the public source {} did not have its transaction (asked "
@@ -2352,6 +2457,8 @@ MONEY_CLAUSES = {
             "(media type only, and whole, boundary included); the door took neither"),
         "multipart_form": lambda h, x: (fmt("this payment went in a multipart body whose content "
                                             "type was signed {}", x)),
+        "asked_door": lambda h, x: (fmt("this helper asked {} what happened to it {} and made no "
+                                        "new payment request", h.host, _times(x))),
     },
     NEXT: {
         "resume": lambda h, x: (fmt("until {}, `pay` and `retry-payment` take up this same record "
@@ -2396,6 +2503,11 @@ MONEY_CLAUSES = {
                                         "record, or set {} and run retry-payment on it", x[0], x[1],
                                         x[2])),
         "read_record": lambda h, x: fmt("read the record at {} before paying again", x),
+        "ask_later": lambda h, x: (fmt("do not pay again: {} has not given its final word on it; "
+                                       "this command asks it again later and never makes a new "
+                                       "payment: {}", h.host, x)),
+        "buy_again": lambda h, x: ("the record is closed; to buy this request again on purpose, "
+                                   "run `pay` with --pay-again"),
     },
     COND: {
         "network": lambda h, x: (fmt("if the network has {}, {}'s operator can take it in or "
@@ -2678,6 +2790,11 @@ def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Res
                 own(path),
                 words(NEXT, "import_cmd", _recovery_command(path, "import-refund"), cap=False)))
     if not _window_open(record):
+        if record.get("sends", 0) >= 1:
+            # It was presented: a door that answers what happened to it is asked.
+            asked = _ask_door(record, path)
+            if asked is not None:
+                return asked
         raise PaymentError(fmt("Payment {}: the quote window closed at {}, so it is not presented "
                                "again. {} Saved payment: {}.", _txid(record["txid"]),
                                _when(record["expires_at"]),

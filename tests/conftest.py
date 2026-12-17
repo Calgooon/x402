@@ -10,7 +10,33 @@ import json
 import os
 import sys
 
+import socket
+
 import pytest
+
+# No test reaches a socket: every connect is refused and counted, and a run with
+# any connect fails (the count is printed at the end).  No wallet, no door, no
+# public source is ever reached from the suite.
+CONNECTS = []
+
+
+def _refuse(self, address, *args, **kwargs):
+    CONNECTS.append(address)
+    raise ConnectionRefusedError(f"tests reach no socket (tried {address!r})")
+
+
+def pytest_configure(config):
+    socket.socket.connect = _refuse
+    socket.socket.connect_ex = _refuse
+
+
+def pytest_terminal_summary(terminalreporter):
+    terminalreporter.write_line(f"socket connections attempted: {len(CONNECTS)}")
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if CONNECTS:
+        session.exitstatus = 1
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills", "x402"))
 
