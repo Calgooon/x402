@@ -31,7 +31,24 @@ DEFAULT_STORAGE_SERVER = "bsv-storage"
 
 
 class UploadError(Exception):
-    """Raised when any step of the UHRP upload fails."""
+    """Raised when any step of the UHRP upload fails.  ``refund_links``: the links the
+    paid /upload's record keeps (claim_id, owed_url), as on `pay`'s stop."""
+    refund_links = None
+
+
+def _carried(error: UploadError, ending) -> UploadError:
+    """``error`` ends as `pay` ends (README, "Every ending"): the refund links the paid
+    /upload's ending carries (a stop's or an answer's) on the data channel, and in the
+    message."""
+    links = getattr(ending, "refund_links", None)
+    if links:
+        error.refund_links = links
+        said = str(error)
+        line = payment._door_routes_line({"door_routes": links})
+        if str(line) not in said:
+            said = said.rstrip()
+            error.args = (fmt("{}{} {}", own(said), own(payment._stop_mark(said)), line),)
+    return error
 
 
 def _guess_content_type(path: str) -> str:
@@ -140,8 +157,17 @@ def do_upload(
         resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
                             request_tag="file-sha256:" + hashlib.sha256(data).hexdigest())
     except PaymentError as exc:
-        raise UploadError(fmt("/upload stopped: {}", exc)) from exc
+        raise _carried(UploadError(fmt("/upload stopped: {}", exc)), exc) from exc
+    try:
+        return _after_paid(resp, data, file_size, content_type, base, server, retention_minutes,
+                           public_base, verify)
+    except UploadError as exc:
+        raise _carried(exc, resp)
 
+
+def _after_paid(resp, data: bytes, file_size: int, content_type: str, base: str, server: str,
+                retention_minutes: int, public_base: str | None, verify: bool) -> dict:
+    """What follows /upload's answer: every ending carries its refund links (_carried)."""
     state = getattr(resp, "payment_state", None) or {}
     record = state.get("record")
     if resp.status_code != 200 and record:
@@ -162,10 +188,12 @@ def do_upload(
     except Exception as exc:
         raise UploadError(fmt("/upload returned non-JSON: {}", payment._quoted(resp.text))) from exc
 
-    upload_url = j.get("uploadURL")
+    upload_url = j.get("uploadURL") if isinstance(j, dict) else None
     if not upload_url:
-        raise UploadError(fmt("/upload response missing uploadURL: {}",
-                              payment._quoted(json.dumps(j))))
+        missing = fmt("/upload response missing uploadURL: {}", payment._quoted(json.dumps(j)))
+        if record:              # the payment was presented and answered: what to do follows it
+            raise UploadError(_after_payment(missing, Path(record)))
+        raise UploadError(missing)
     required_headers = j.get("requiredHeaders") or {}
     amount = j.get("amount")
     object_key = _object_key(upload_url)
@@ -213,4 +241,10 @@ def do_upload(
             result["verified"] = False
             result["verifyError"] = str(exc)
 
+    # As `pay`'s answer: a refund taken in or saved beside it, and the links its record keeps.
+    if getattr(resp, "refund_result", None):
+        result["refund"] = resp.refund_result
+    if getattr(resp, "refund_links", None):
+        result["refund_links"] = resp.refund_links
+        result["message"] = state.get("message")
     return result

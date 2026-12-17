@@ -63,22 +63,30 @@ def _with(body: dict, owed: str) -> dict:
     return dict(body, refund_owed=OWED) if owed != "none" else body
 
 
+def _plain(door) -> bool:
+    """A plain run of the command's request (no flag): True when it stopped."""
+    from lib.upload import UploadError
+    try:
+        door.plain()
+    except (payment.PaymentError, UploadError):
+        return True
+    return False
+
+
 def _first_unkept(door, owed):
-    """A first `pay` the door answers served, no answer kept (the record closes)."""
+    """A first run the door answers served, no answer kept (the record closes)."""
     door.paid.append(answer(409, {"code": "ERR_PAYMENT_REPLAYED"}))
     door.status.append(answer(200, _with(UNKEPT, owed)))
     door.owed.append(answer(200, {"settled": True, "refund": RECEIPT}) if owed == "paid"
                      else UNSETTLED)
-    with pytest.raises(payment.PaymentError):
-        payment.paid_request("POST", URL, body=BODY)
+    assert _plain(door)
 
 
 def _first_open(door, owed):
-    """A first `pay` whose questions run out: the record is left open."""
+    """A first run whose questions run out: the record is left open."""
     door.paid.append(answer(409, {"code": "ERR_PAYMENT_REPLAYED"}))
     door.status.extend([answer(503, _with(OWED_503, owed), headers=SLOW)] * 30)
-    with pytest.raises(payment.PaymentError):
-        payment.paid_request("POST", URL, body=BODY)
+    assert _plain(door)
     door.status[:] = []
     door.owed[:] = []
 
@@ -158,6 +166,72 @@ EXPECTED = {
 OWED_VARIANTS = ("none", "paid", "unpaid")
 
 
+# EVERY command of both scripts, by whether it can reach a payment.  A command that can
+# is in the table (COMMANDS below runs every ending it can have); one that cannot says
+# why.  A command added later and named in neither fails test_every_command_is_named.
+PAYING = ("pay", "retry-payment", "upload")
+NOT_PAYING = {
+    "list": "reads the registry",
+    "identity": "asks the wallet its identity key",
+    "discover": "reads a door's manifest",
+    "handshake": "opens a session",
+    "session": "lists or clears sessions",
+    "auth": "an authenticated request with no payment (imports a refund a door serves)",
+    "import-refund": "imports a saved refund: money comes in, none goes out",
+    "execute-action": "a wallet action the caller confirmed, with no door and no record: "
+                      "it has no ending with a record",
+}
+# What reaching a payment looks like in a command's code.
+PAYS = ("paid_request", "retry_payment", "do_upload", "_pay_from_args")
+# brc31_helpers.py's `upload` and `retry-payment` paths, `cli.py upload`: the endings each
+# can have.  `retry-payment` is not run through the guard (that is `pay`'s look at earlier
+# records), so its rows are STATUS_ANSWERS' rows.
+GUARD_ROWS = {row for row, spec in ROWS.items() if "first" in spec}
+# Where `upload` ends otherwise than `pay`: a job's acceptance is not an upload's answer
+# (no link to PUT the file to), so nothing is returned and the stop says the payment was
+# delivered, as 1.1.8 says of any paid /upload answer it cannot use: (exit, answered,
+# record, next).  Every other row ends as `pay` does.
+UPLOAD = {"job": (1, False, "closed delivered", "pays")}
+
+
+def _commands():
+    """Every command of both scripts, read from their dispatch."""
+    import ast
+    from pathlib import Path
+    root = Path(payment.__file__).resolve().parents[1]
+    cli_tree = ast.parse((root / "cli.py").read_text())
+    found = {"cli": {}, "helpers": {}}
+    funcs = {n.name: ast.get_source_segment((root / "cli.py").read_text(), n)
+             for n in ast.walk(cli_tree) if isinstance(n, ast.FunctionDef)}
+    for node in ast.walk(cli_tree):
+        if isinstance(node, ast.Dict) and node.keys and all(
+                isinstance(k, ast.Constant) for k in node.keys) and any(
+                k.value == "pay" for k in node.keys):
+            for key, value in zip(node.keys, node.values):
+                found["cli"][key.value] = funcs[value.id]
+    text = (root / "scripts" / "brc31_helpers.py").read_text()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare) and getattr(
+                node.test.left, "id", None) == "cmd":
+            (right,) = node.test.comparators
+            names = [right.value] if isinstance(right, ast.Constant) else [
+                e.value for e in right.elts]
+            branch = "\n".join(ast.get_source_segment(text, b) for b in node.body)
+            for name in names:
+                found["helpers"][name] = branch
+    return found
+
+
+def test_every_command_is_named_and_every_one_that_can_pay_is_in_the_table():
+    """A command that can reach a payment, added later and not in the table, fails."""
+    for script, commands in _commands().items():
+        assert set(commands) <= set(PAYING) | set(NOT_PAYING), script
+        for name, code in commands.items():
+            pays = any(word in code for word in PAYS)
+            assert pays == (name in PAYING), (script, name)
+    assert {command for _, _, _, command in CASES} == set(PAYING)
+
+
 def test_every_ending_of_the_code_has_a_row():
     """A new row of STATUS_ANSWERS (an ending added later) with no row here fails."""
     assert set(EXPECTED) == set(ROWS)
@@ -189,14 +263,16 @@ def _ending(entry: str, code: int, out: str, err: str) -> dict:
     for doc in docs:
         links.update(doc.get("refund_links") or {})
         links.update((doc.get("payment") or {}).get("refund_links") or {})
+    uploaded = any(d.get("status") == "success" and "publicURL" in d for d in docs)
     if entry == "helpers":
         (doc,) = docs
-        answered = "error" not in doc and doc.get("status", 999) < 400
+        answered = uploaded or ("error" not in doc and doc.get("status", 999) < 400)
         message = doc.get("message") or (doc.get("payment") or {}).get("message") or ""
     else:
         said = re.search(r"Response: (\d+) signed", err)
-        answered = bool(said) and int(said.group(1)) < 400
-        message = err + "".join(str((d.get("payment") or {}).get("message", "")) for d in docs)
+        answered = uploaded or (bool(said) and int(said.group(1)) < 400)
+        message = err + "".join(str((d.get("payment") or {}).get("message", "")) +
+                                str(d.get("message", "")) for d in docs)
     return {"exit": code, "answered": answered, "links": links, "message": message}
 
 
@@ -212,42 +288,93 @@ def _record():
 
 
 def _next_plain_pay(door) -> str:
-    """A plain `pay` of the same request, run next: does it pay?"""
+    """A plain run of the same request (`pay`, or `upload` for an upload), run next: does
+    it pay?"""
     before = len(door.actions)
     door.quotes = 1
     door.txids.append("34" * 32)
     door.paid.append(answer(200, {"ok": "bought again"}))
     door.status[:] = [answer(503, OWED_503, headers=SLOW)] * 30
-    try:
-        payment.paid_request("POST", URL, body=BODY)
-    except payment.PaymentError:
-        pass
+    if not hasattr(door, "plain"):
+        door.plain = lambda: payment.paid_request("POST", URL, body=BODY)
+    _plain(door)
     return "pays" if len(door.actions) > before else "no payment"
 
 
-CASES = [(row, owed, entry) for row in ROWS for owed in OWED_VARIANTS
-         for entry in ("helpers", "cli")]
+UPLOADED = {"uploadURL": "https://storage.example.test/bucket/cdn/id1", "requiredHeaders": {},
+            "amount": 5}
 
 
-@pytest.mark.parametrize("row,owed,entry", CASES)
+class _AsUpload(list):
+    """A queue of the door's answers, as a storage door gives them: a paid answer (and a
+    kept one) is an upload's answer, its link to PUT the file to."""
+
+    def pop(self, index=-1):
+        status, body, signed, extra = super().pop(index)
+        if isinstance(body, dict) and status == 200 and "ok" in body:
+            body = UPLOADED
+        elif isinstance(body, dict) and isinstance(body.get("answer"), dict):
+            body = dict(body, answer={"body": UPLOADED, "status": 200})
+        return status, body, signed, extra
+
+
+def _as_command(command, door, monkeypatch, tmp_path) -> list:
+    """Set the door up for ``command``: its plain run, and the argv it is run with."""
+    if command == "upload":
+        import requests
+        import test_payment_status
+        from conftest import FakeResponse
+        from lib import upload
+        monkeypatch.setattr(test_payment_status, "URL", SERVER + "/upload")
+        door.paid, door.status = _AsUpload(door.paid), _AsUpload(door.status)
+        monkeypatch.setattr(requests, "put", lambda url, **kw: FakeResponse(200))
+        stored = tmp_path / "stored.txt"
+        stored.write_bytes(b"hello")
+        door.plain = lambda: upload.do_upload(str(stored), SERVER, verify=False)
+        return ["upload", str(stored), SERVER]
+    door.plain = lambda: payment.paid_request("POST", URL, body=BODY)
+    if command == "retry-payment":
+        return ["retry-payment", str(payment.PENDING_DIR / f"{TXID}.json")]
+    return ["pay", "POST", URL, BODY]
+
+
+def _first_retry(door, owed):
+    """The record a `pay` left open, after its quote: `retry-payment` asks the door."""
+    _first_open(door, owed)
+    (record,) = [r for r in _open(None) if r.get("txid") == TXID]
+    door.now[0] = record["expires_at"] + 3600
+
+
+# `retry-payment` after the quote presents nothing and marks nothing: the record stays
+# open as it was, and a plain `pay` stops on it.
+RETRY = {"unconfirmed": OPEN, "not_known twice": OPEN, "route absent": OPEN}
+CASES = [(row, owed, entry, command) for command in PAYING for row in ROWS
+         if not (command == "retry-payment" and row in GUARD_ROWS)
+         for owed in OWED_VARIANTS for entry in ("helpers", "cli")]
+
+
+@pytest.mark.parametrize("row,owed,entry,command", CASES)
 def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase(
-        door, monkeypatch, capsys, row, owed, entry):
+        door, monkeypatch, capsys, tmp_path, row, owed, entry, command):
     spec = ROWS[row]
-    if "first" in spec:
+    argv = _as_command(command, door, monkeypatch, tmp_path)
+    if command == "retry-payment":
+        _first_retry(door, owed)
+    elif "first" in spec:
         spec["first"](door, owed)
-    else:
+    if "first" not in spec or command == "retry-payment":
         door.paid.append(answer(409, {"code": "ERR_PAYMENT_REPLAYED"}))
     door.paid.extend(spec.get("paid", []))
     door.status.extend(spec["status"](owed))
     door.owed.append(answer(200, {"settled": True, "refund": RECEIPT}) if owed == "paid"
                      else UNSETTLED)
     capsys.readouterr()
-    code = _main(monkeypatch, entry, "pay", "POST", URL, BODY)
+    code = _main(monkeypatch, entry, *argv)
     captured = capsys.readouterr()
     seen = _ending(entry, code, captured.out, captured.err)
     where, kept = _record()
     then = _next_plain_pay(door)
-    facts = (row, owed, entry, seen["exit"], seen["answered"], where, then)
+    facts = (command, row, owed, entry, seen["exit"], seen["answered"], where, then)
     # RULE 2: never a non-zero exit after the answer when a plain `pay` next would pay.
     assert not (seen["exit"] != 0 and seen["answered"] and then == "pays"), facts
     # RULE 1: a refund link the record keeps is on stdout, in the one field, and in the
@@ -255,11 +382,14 @@ def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase
     for key, value in kept.items():
         assert seen["links"].get(key) == value, facts
         assert value in seen["message"], facts
+    # The routes line starts as its own sentence.
+    assert not re.search(r"[^.!?\s]\s+The door named this request", seen["message"]), facts
     # And a non-zero exit only where the next plain `pay` stops, or nothing was taken,
     # or it was refunded.
-    if seen["exit"] != 0 and then == "pays":
+    if seen["exit"] != 0 and then == "pays" and row not in {"upload": UPLOAD}.get(command, {}):
         assert where in ("closed not-credited", "closed refunded"), facts
-    assert (seen["exit"], seen["answered"], where, then) == EXPECTED[row], facts
+    expected = {"upload": UPLOAD, "retry-payment": RETRY}.get(command, {}).get(row, EXPECTED[row])
+    assert (seen["exit"], seen["answered"], where, then) == expected, facts
 
 
 # --- the same two rules on `retry-payment`, and on a refund the wallet refuses ---------
@@ -371,3 +501,18 @@ def test_a_closed_served_not_kept_record_is_pruned_at_30_days_by_the_next_pay(do
     door.now[0] += payment.CLOSED_RETENTION_SECONDS + 1
     assert _next_plain_pay(door) == "pays"
     assert [r for r in _closed(None) if r.get("txid") == TXID] == []
+
+
+@pytest.mark.parametrize("entry", ["helpers", "cli"])
+def test_retry_payment_on_another_identity_s_record_names_none_of_its_links(
+        door, monkeypatch, capsys, use_wallet, entry):
+    door.paid.append(answer(409, {"code": "ERR_PAYMENT_REPLAYED"}))
+    door.status.extend([answer(503, dict(OWED_503, owed_url=OWED_LINK), headers=SLOW)] * 30)
+    with pytest.raises(payment.PaymentError):
+        payment.paid_request("POST", URL, body=BODY)
+    use_wallet("http://localhost:3322")
+    capsys.readouterr()
+    code = _main(monkeypatch, entry, "retry-payment", str(payment.PENDING_DIR / f"{TXID}.json"))
+    captured = capsys.readouterr()
+    assert code == 1 and "wallet identity that created this payment" in captured.err + captured.out
+    assert OWED_LINK not in captured.out + captured.err and door.asked() != []
