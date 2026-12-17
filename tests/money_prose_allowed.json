@@ -433,15 +433,7 @@
  ],
  [
   "table",
-  "Returns the kept answer as the paid answer (the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`"
- ],
- [
-  "table",
   "closed as `delivered` (or `refunded`, with a refund)"
- ],
- [
-  "table",
-  "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 2xx is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`"
  ],
  [
   "table",
@@ -449,15 +441,7 @@
  ],
  [
   "table",
-  "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`"
- ],
- [
-  "table",
   "closed as a paid job acceptance closes (`delivered`); if the wallet does not take a refund in, kept open with an `import-refund` command"
- ],
- [
-  "table",
-  "Presents the SAME payment again while the quote is open, then asks again"
  ],
  [
   "key",
@@ -488,12 +472,8 @@
   "Stops at once and quotes the door; never pays, never closes"
  ],
  [
-  "table",
-  "Stops with the last answer and the `retry-payment` command that asks again later"
- ],
- [
   "label",
-  "Payment {}: {}. {}. {}. Saved payment: {}.{}"
+  "Payment {}: {}. {}. {}. Saved payment: {}.{}{}"
  ],
  [
   "label",
@@ -509,14 +489,42 @@
  ],
  [
   "label",
-  "Payment {}: {}. {}. Saved: {}."
+  "Payment {}: {}. {}. Saved: {}.{}"
  ],
  [
   "label",
-  "Payment {}: {}. Saved: {}."
+  "Payment {}: {}. Saved: {}.{}"
  ],
  [
   "table",
   "No signed answer (none, unsigned, or signed by a key other than the door's that was paid)"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. {}. Record: {}."
+ ],
+ [
+  "table",
+  "Presents the SAME payment again while the quote is open, then asks again. After the quote, with an `owed_url`: asks that link once (not the route again); a refund paid there is imported"
+ ],
+ [
+  "table",
+  "Returns the kept answer as the paid answer, with the status the door kept (any below 400; the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`, and one not paid when asked is kept in the record (`door_routes`) and in the `refund` result (`processed: false`, `owed_url`)"
+ ],
+ [
+  "table",
+  "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Needs a non-empty `job_id`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` as `served` does"
+ ],
+ [
+  "table",
+  "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, and asks for no quote"
+ ],
+ [
+  "table",
+  "Stops with the last answer, the `retry-payment` command that asks again later, and any route or refund link the door named"
+ ],
+ [
+  "table",
+  "closed if that send is answered, or as `refunded` when the owed link's refund is imported; kept open otherwise, the stop naming the link"
  ]
 ]
