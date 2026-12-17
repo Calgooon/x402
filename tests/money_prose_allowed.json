@@ -57,11 +57,11 @@
  ],
  [
   "table",
-  "Imports the refund into the wallet, then as 200 below"
+  "Imports the refund into the wallet (one this wallet identity already took in is not asked again), then as 200 below"
  ],
  [
   "table",
-  "closed; if the wallet does not accept the refund, kept open with an `import-refund` command and the command exits non-zero"
+  "closed; if the wallet does not accept the refund, kept open with an `import-refund` command, and the command exits non-zero unless it returned the answer beside it"
  ],
  [
   "table",
@@ -426,5 +426,109 @@
  [
   "label",
   "Payment error: {}"
+ ],
+ [
+  "key",
+  "/payments/{txid}"
+ ],
+ [
+  "table",
+  "closed as `delivered` (or `refunded`, with a refund)"
+ ],
+ [
+  "table",
+  "closed as `served-not-kept` (`delivered` on the link's answer); if the wallet does not take a refund beside it in, kept open as `served-not-kept` with an `import-refund` command, and a plain `pay` stops on it the same way, with no time limit, until that refund is imported or `--pay-again` buys the request again"
+ ],
+ [
+  "table",
+  "closed as a paid job acceptance closes (`delivered`); if the wallet does not take a refund in, kept open with an `import-refund` command"
+ ],
+ [
+  "key",
+  "`refunded`"
+ ],
+ [
+  "table",
+  "Imports `refund` (the receipt; one this wallet identity already took in is not asked again); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt"
+ ],
+ [
+  "table",
+  "closed as `refunded`; if the wallet does not take the refund in, kept open with an `import-refund` command"
+ ],
+ [
+  "table",
+  "Says the door did not credit this payment and took nothing; `pay` makes a new payment"
+ ],
+ [
+  "table",
+  "closed as `not-credited`"
+ ],
+ [
+  "table",
+  "Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 says it. Never leads to a new payment"
+ ],
+ [
+  "table",
+  "Stops at once and quotes the door; never pays, never closes"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. {}. Saved payment: {}.{}"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. Record: {}."
+ ],
+ [
+  "key",
+  "not-credited"
+ ],
+ [
+  "label",
+  "Payment {}: {} Record: {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. {}. Saved: {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}. Saved: {}."
+ ],
+ [
+  "table",
+  "No signed answer (none, unsigned, or signed by a key other than the door's that was paid)"
+ ],
+ [
+  "label",
+  "Payment {}: {}. {}. {}. Record: {}."
+ ],
+ [
+  "table",
+  "Presents the SAME payment again while the quote is open, then asks again. After the quote, with an `owed_url`: asks that link once (not the route again); a refund paid there is imported"
+ ],
+ [
+  "table",
+  "Returns the kept answer as the paid answer, with the status the door kept (any below 400; the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` (paid there, now or before, the link is not kept), and one not paid when asked is kept in the record (`door_routes`) and in the `refund` result (`processed: false`, `owed_url`)"
+ ],
+ [
+  "table",
+  "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Needs a non-empty `job_id`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` as `served` does"
+ ],
+ [
+  "table",
+  "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, and asks for no quote; that stop lasts as long as the closed record is kept (30 days, then pruned)"
+ ],
+ [
+  "table",
+  "Stops with the last answer, the `retry-payment` command that asks again later, and any route or refund link the door named"
+ ],
+ [
+  "table",
+  "closed if that send is answered, or as `refunded` when the owed link's refund is imported; kept open otherwise, the stop naming the link"
+ ],
+ [
+  "log",
+  "Refund txid=%s was taken in before: the wallet is not asked again"
  ]
 ]

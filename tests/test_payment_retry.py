@@ -244,7 +244,7 @@ def test_signed_refund_internalized_once(server, monkeypatch):
         "transaction": "AQID", "derivationPrefix": "refund-prefix", "derivationSuffix": "refund-suffix",
         "senderIdentityKey": SERVER_KEY, "satoshis": 5, "txid": "34" * 32}}, True)])
     imports = []
-    monkeypatch.setattr(refund, "process_refund", lambda info: imports.append(info) or {"accepted": True})
+    monkeypatch.setattr(refund, "process_refund", lambda info, **_: imports.append(info) or {"accepted": True})
     response = payment.paid_request("POST", URL)
     assert response.status_code == 500 and len(imports) == 1
     assert not (payment.PENDING_DIR / f"{TXID}.json").exists()
@@ -306,7 +306,7 @@ def test_helper_does_not_import_refund_twice(server, monkeypatch, capsys):
         "transaction": "AQID", "derivationPrefix": "refund-prefix", "derivationSuffix": "refund-suffix",
         "senderIdentityKey": SERVER_KEY, "satoshis": 5, "txid": "34" * 32}}, True))
     imports = []
-    monkeypatch.setattr(refund, "process_refund", lambda info: imports.append(info) or {"accepted": True})
+    monkeypatch.setattr(refund, "process_refund", lambda info, **_: imports.append(info) or {"accepted": True})
     monkeypatch.setattr(sys, "argv", ["helper", "pay", "POST", URL])
     helper().main()
     result = json.loads(capsys.readouterr().out)
@@ -338,14 +338,14 @@ def test_failed_refund_preserves_response_and_manual_import(server, monkeypatch,
     with pytest.raises(payment.PaymentError, match="the door's answer is saved at"):
         payment.retry_payment(path)
     imports = []
-    monkeypatch.setattr(refund, "process_refund", lambda info: imports.append(info) or {"accepted": True})
+    monkeypatch.setattr(refund, "process_refund", lambda info, **_: imports.append(info) or {"accepted": True})
     argv = shlex.split(response.refund_result["command"])
     assert argv[2:] == ["import-refund", str(path)]
     monkeypatch.setattr(sys, "argv", argv[1:])
     helper().main()
     assert json.loads(capsys.readouterr().out)["accepted"] is True
-    assert payment.import_refund(path)["already_imported"] is True
-    assert len(imports) == 1 and imports[0].transaction == body[field]["transaction"]
+    assert payment.import_refund(path)["already_imported"] is True      # the wallet is asked again
+    assert len(imports) == 2 and imports[0].transaction == body[field]["transaction"]
     assert json.loads(path.read_text())["refund_imported"] is True
     assert len(actions) == 1 and len(calls) == 2
 

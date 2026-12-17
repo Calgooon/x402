@@ -25,12 +25,13 @@ TXID = "ab" * 32
 STOPPED = ("terminal-unresolved", "replayed-unconfirmed", "expired-unclaimed",
            "expired-after-send", "window-closed")
 SERVED = ("delivered", "refunded", "wallet-refused", "no-payment-found")
+UNKEPT = "served-not-kept"          # closed on the door's word: served, no copy of the answer
 
 # --- the axes: every value the helper can write, and the clock, and the wallet now ---
 
 AXES = {
     # None: a record written before records had a state (1.1.4).
-    "state": (None, "creating", "wallet-answer-lost", "presenting", *STOPPED, *SERVED),
+    "state": (None, "creating", "wallet-answer-lost", "presenting", *STOPPED, *SERVED, UNKEPT),
     "payment": (False, True),
     # What the wallet last listed: (wallet_answer, wallet_status, txid as listed).
     "wallet": (None, ("not-found-yet",), ("unavailable",), ("none",),
@@ -70,16 +71,17 @@ IMPOSSIBLE = [
      lambda f: not f["payment"] and f["state"] in (None, "presenting", *STOPPED)),
     ("a closed state in pending/: _close_record writes it only into closed/ (a failed write "
      "deletes the pending file); a record carrying one is IGNORE through closed_at, below",
-     lambda f: f["state"] in SERVED and not f["closed"]),
+     lambda f: f["state"] in (*SERVED, UNKEPT) and not f["closed"]),
     ("a transaction with a wallet answer other than a sent payment with its txid: only a "
      "found, sent payment with a txid is presented (_find_and_present)",
      lambda f: f["payment"] and f["wallet"] is not None
      and not (_listed(f) == "sent" and f["wallet"][2] == TXID)),
     ("sends, or a saved refund, on a record with no transaction: both are written by "
      "_send_pending only (refund.py's own record of a served refund, refund-not-imported, is "
-     "a row: LEGACY below)",
+     "a row: LEGACY below; a closed served-not-kept record keeps its sends, not its "
+     "transaction: its own family below)",
      lambda f: not f["payment"] and (f["sends"] or f["refund"])
-     and f["state"] != "refund-not-imported"),
+     and f["state"] not in ("refund-not-imported", UNKEPT)),
     ("a saved refund with no send, or outside presenting: it is saved from a door's answer "
      "to a send, while the record is presenting, and retry-payment refuses such a record "
      "(a record with no state is 1.1.4's, which counted no sends: a row)",
@@ -100,7 +102,13 @@ IMPOSSIBLE = [
      lambda f: f["state"] is None and (f["wallet"] is not None or f["call"] is not None
                                        or f["undelivered"])),
     ("a closed_at with a state that is not a closed state: _close_record sets both at once",
-     lambda f: f["closed"] and f["state"] not in SERVED),
+     lambda f: f["closed"] and f["state"] not in (*SERVED, UNKEPT)),
+    ("served-not-kept with anything but its closed record's members: _close_record keeps no "
+     "transaction, wallet look, call, saved refund or UNDELIVERED for it, and it is written "
+     "only for a record that was presented",
+     lambda f: f["state"] == UNKEPT and (f["payment"] or f["wallet"] is not None
+                                         or f["call"] is not None or f["refund"] is not None
+                                         or f["undelivered"] or not f["sends"])),
 ]
 
 # --- the table, written by hand from the rule; the first row that matches answers ---
@@ -119,6 +127,9 @@ def _no_answer(f):
 
 
 TABLE = [
+    ("Closed as `served-not-kept` (the door served the payment and keeps no copy of the "
+     "answer), not bought again on purpose", STOP,
+     lambda f: f["state"] == UNKEPT and not f["bought_again"]),
     ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
      lambda f: f["closed"] or f["bought_again"]),
     ("Served: a saved refund (imported or not)", IGNORE,
@@ -167,7 +178,7 @@ TABLE = [
      "and the wallet cannot be asked now", STOP,
      lambda f: True),
 ]
-CLOSES = TABLE[12][0]          # the row whose record is closed as no-payment-found
+CLOSES = TABLE[13][0]          # the row whose record is closed as no-payment-found
 
 
 def _expected(f):

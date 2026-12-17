@@ -14,7 +14,7 @@ import sys
 import pytest
 import requests
 
-from conftest import SERVER_KEY, FakeResponse
+from conftest import SERVER_KEY, FakeResponse, atomic_tx
 from lib import payment
 from test_helper_gaps import helper
 from test_payment_retry import SENDS, TXID, URL, server  # noqa: F401  (fixture)
@@ -318,8 +318,8 @@ def test_s5_first_send_409_without_a_lost_answer_is_not_called_paid(server):
 
 # --- Claim 4: refunds, the 413 after a payment, the CLI's output ---
 
-REFUND = {"transaction": "AQID", "derivationPrefix": "rp", "derivationSuffix": "rs",
-          "senderIdentityKey": SERVER_KEY, "satoshis": 7, "txid": "56" * 32}
+REFUND = {"transaction": atomic_tx(b"seven")[0], "derivationPrefix": "rp", "derivationSuffix": "rs",
+          "senderIdentityKey": SERVER_KEY, "satoshis": 7, "txid": atomic_tx(b"seven")[1]}
 
 
 @pytest.mark.parametrize("failure", ["rejected", "exception"])
@@ -348,9 +348,9 @@ def test_claim4_served_refund_not_accepted_is_saved_with_a_command(server, monke
     path = payment.PENDING_DIR / f"refund-{REFUND['txid']}.json"
     assert path.exists() and stat.S_IMODE(path.stat().st_mode) == 0o600
     imported = []
-    monkeypatch.setattr(refund_mod, "process_refund", lambda info: imported.append(info) or {"accepted": True})
+    monkeypatch.setattr(refund_mod, "process_refund", lambda info, **_: imported.append(info) or {"accepted": True})
     assert payment.import_refund(path)["accepted"] is True
-    assert imported[0].transaction == "AQID"
+    assert imported[0].transaction == REFUND["transaction"]
 
 
 def test_claim4_cli_auth_exits_nonzero_on_an_unimported_refund(net, monkeypatch, tmp_path):

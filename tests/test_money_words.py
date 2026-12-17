@@ -229,10 +229,17 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "another_run", "another_starting", "another_presenting", "save_failed",
               "quote_expired", "no_header", "refund_printed", "wallet_holds", "pay_again",
               "retry_by_hand", "import_cmd", "read_record", "undelivered", "boundary", "unsaved",
-              "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "multipart_both",
+              "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "no_saved_answer",
+              "multipart_both",
               "multipart_form", "both_forms", "refund_refused", "import_saved_cmd", "check_open",
               "one_form", "other_form", "not_askable", "timed_out", "refund_not_saved", "import_waiting",
-              "refund_keep"}
+              "refund_keep",
+              # The door's answers to "what happened to this payment" (lib/payment_status.py).
+              "status_said", "status_unread", "served_unkept", "refunded_unkept", "not_credited",
+              "not_known", "owed_open", "asked_door", "ask_later", "buy_again",
+              "read_job", "served_unkept_on", "status_wait", "another_asking",
+              # How a paid answer whose first copy did not arrive was got (_say_recovered).
+              "recovered_again", "recovered_kept", "recovered_asked"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)

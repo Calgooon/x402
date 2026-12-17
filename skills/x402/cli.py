@@ -314,13 +314,27 @@ def print_payment_outcome(resp) -> int:
         outcome["payment"] = resp.payment_state
     if getattr(resp, "refund_result", None):
         outcome["refund"] = resp.refund_result
+    if getattr(resp, "refund_links", None):
+        outcome["refund_links"] = resp.refund_links
     if outcome:
         data(outcome)
     refund = outcome.get("refund")
-    if refund and not refund.get("accepted"):
+    if refund and refund.get("accepted") is False:
         print_err("{}", _import_saved(refund))
-        return 1
+        # Beside an answer returned the exit is 0: a retry would buy it again.
+        from lib.payment import answer_held
+        return 0 if answer_held(resp) else 1
     return 0
+
+
+def print_stop(exc, payment: bool = False) -> None:
+    """A stop: its message on stderr; a refund link its record keeps, on stdout too."""
+    if payment:
+        print_err("Payment error: {}", exc)
+    else:
+        print_err("{}", exc)
+    if getattr(exc, "refund_links", None):
+        data({"refund_links": exc.refund_links})
 
 
 def print_open_records(method=None, url=None, body=None) -> None:
@@ -368,7 +382,7 @@ def cmd_pay(args):
             pay_again=args.pay_again,
         )
     except PaymentError as e:
-        print_err("Payment error: {}", e)
+        print_stop(e, payment=True)
         return 1
     except AuthRequestError as e:
         print_err("{}", e)
@@ -397,7 +411,7 @@ def cmd_retry_payment(args):
         else:
             response = retry_payment(args.file, sign_whole=True if args.sign_multipart_whole else None)
     except (PaymentError, OSError, ValueError) as exc:
-        print_err("{}", exc)
+        print_stop(exc)
         return 1
     print_response(response)
     failed = print_payment_outcome(response)
@@ -417,12 +431,15 @@ def cmd_upload(args):
             pay_again=args.pay_again,
         )
     except UploadError as e:
-        print_err("{}", e)
+        print_stop(e)
         return 1
 
     data(result)
     if result.get("publicURL"):
         say("Public URL: {}", result["publicURL"])
+    refund = result.get("refund")
+    if refund and refund.get("accepted") is False:
+        print_err("{}", _import_saved(refund))   # beside the upload's answer, the exit is 0
     return 0
 
 
