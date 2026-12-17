@@ -22,6 +22,7 @@ Protocol:
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import base64
@@ -129,7 +130,7 @@ PAID_ANSWERS = (
      'kept, with those fields'),
     ('A signed body carrying `refund` or `excessRefund`',
      'Imports the refund into the wallet, then as 200 below',
-     'closed; if the wallet does not accept the refund, kept open with an `import-refund` command and the command exits non-zero'),
+     'closed; if the wallet does not accept the refund, kept open with an `import-refund` command, and the command exits non-zero unless it returned the answer beside it'),
     ('Signed 200',
      'Returns the answer',
      'closed: moved to `~/.x402/closed/` without the request body, headers or payment transaction, kept 30 days'),
@@ -665,6 +666,7 @@ def _save_pending(record: dict, path: Path | None = None) -> Path:
         if not valid_txid(record.get("txid")):
             raise OSError("a record is named by a 64-hex txid only")
         path = PENDING_DIR / (record["txid"] + ".json")
+    _noted(record)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".payment-")
     try:
         with os.fdopen(fd, "w") as stream:
@@ -955,6 +957,12 @@ def _last_answer(record: dict) -> str:
 # again (nano-banana's journal 202, veo, kling, claude, the owed routes).
 DOOR_ROUTE_KEYS = ("prediction_id", "job_id", "request_id", "claim_id",
                    "poll_url", "status_url", "owed_url")
+# Of those, the ones that say where a refund owed to the buyer is (README, "Every
+# ending"): on stdout as ``refund_links`` at every ending whose record keeps one.
+REFUND_ROUTE_KEYS = ("claim_id", "owed_url")
+# How much of each the record keeps, and the mark on a copy cut short.
+ROUTE_KEPT = 300
+CUT_MARK = " (cut at 300 characters)"
 
 
 def _keep_door_routes(record: dict, parsed) -> None:
@@ -966,12 +974,81 @@ def _keep_door_routes(record: dict, parsed) -> None:
     for key in DOOR_ROUTE_KEYS:
         value = parsed.get(key)
         if isinstance(value, (str, int)) and str(value).strip():
-            value = str(value)[:300]
+            cut = len(str(value)) > ROUTE_KEPT
+            value = str(value)[:ROUTE_KEPT]
             if key.endswith("_url"):
                 value = urljoin(record.get("url") or "", value)
-            routes[key] = value
+            # A copy cut short says so (and, with a space in it, is no link to follow):
+            # every link is asked whole, from the door's own answer, never from here.
+            routes[key] = value + CUT_MARK if cut else value
     if routes:
         record["door_routes"] = routes
+
+
+def refund_links(record: dict | None) -> dict:
+    """The refund links a record keeps (its ``door_routes`` of REFUND_ROUTE_KEYS)."""
+    routes = (record or {}).get("door_routes") or {}
+    return {key: routes[key] for key in REFUND_ROUTE_KEYS if key in routes}
+
+
+# The payment record the running `pay` or `retry-payment` last wrote or read: the one
+# its ending is about (``_ending``).
+_ENDING_RECORD: list = [None]
+
+
+def _noted(record: dict) -> dict:
+    """A payment record written or read now (a copy: what it holds at this moment)."""
+    if isinstance(record, dict) and "request_id" in record:
+        _ENDING_RECORD[0] = dict(record)
+    return record
+
+
+def _ending(entry):
+    """THE one place every ending of `pay` and `retry-payment` passes (README, "Every
+    ending").  When the record the run ended on keeps a refund link, the answer or the
+    stop carries it as ``refund_links`` (the entry points print it on stdout), and its
+    message carries 1.1.8's routes line; so does every ending of a record the door's
+    status route answered.  No ending adds them for itself."""
+    @functools.wraps(entry)
+    def run(*args, **kwargs):
+        _ENDING_RECORD[0] = None
+        try:
+            response = entry(*args, **kwargs)
+        except PaymentError as stop:
+            _carry(stop, _ENDING_RECORD[0])
+            raise
+        _carry(response, _ENDING_RECORD[0])
+        return response
+    return run
+
+
+def _carry(ending, record: dict | None) -> None:
+    links = refund_links(record)
+    if record is None or getattr(ending, "refund_links", None) is not None:
+        return
+    if links:
+        ending.refund_links = links
+    line = _door_routes_line(record) if links or (
+        record.get("door_status") and record.get("door_routes")) else own("")
+    if not line:
+        return
+    if isinstance(ending, PaymentError):
+        said = ending.args[0] if len(ending.args) == 1 else str(ending)
+        if str(line) not in str(said):
+            ending.args = (fmt("{} {}", said if isinstance(said, own) else own(str(said)),
+                               line),)
+    elif isinstance(getattr(ending, "payment_state", None), dict):
+        said = ending.payment_state.get("message") or ""
+        if str(line) not in said:
+            ending.payment_state["message"] = str(fmt("{} {}", own(said), line)).strip()
+
+
+def answer_held(response) -> bool:
+    """The buyer holds the paid answer (or a job's acceptance): signed, below 400.  An
+    ending that returned it exits 0 whatever is owed or waits beside it (README, "Every
+    ending"): a non-zero exit would invite a caller to buy it again."""
+    return (getattr(response, "signature_verdict", None) == "signed"
+            and response.status_code < 400)
 
 
 def _door_routes_line(record: dict) -> str:
@@ -1050,6 +1127,9 @@ def import_refund(path: str | Path) -> dict:
         raise PaymentError("Use the wallet identity that created this payment to import its refund.")
     if record.get("refund_imported"):
         return {"accepted": True, "already_imported": True}
+    if not isinstance(record.get("response"), dict):
+        raise PaymentError(fmt("{}.", words(HELPER, "no_saved_answer", (
+            own(path), checked(record.get("state"), RECORD_STATES)))))
     refund = parse_refund(json.loads(base64.b64decode(record["response"]["body"])))
     if refund is None:
         raise PaymentError(fmt("{}.", words(HELPER, 'no_refund')))
@@ -2480,6 +2560,8 @@ MONEY_CLAUSES = {
         "refund_txid_bad": lambda h, x: ("the refund's txid is not 64 hex, so this helper did not "
                                          "save it"),
         "no_refund": lambda h, x: "the saved answer holds no refund to import",
+        "no_saved_answer": lambda h, x: (fmt("record {} ({}) holds no saved answer, so it has no"
+                                             " refund to import", x[0], x[1])),
         "multipart_both": lambda h, x: (
             "this payment went in a multipart body and was presented signed in both forms "
             "(media type only, and whole, boundary included); the door took neither"),
@@ -2711,6 +2793,9 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
             looked: list = []
             answer, why = earlier_answer(record, time.time(), _lists_now_into(record, looked))
             if why == "served-unkept" and not pay_again:
+                if "response" in record and not record.get("refund_imported"):
+                    _say(record, "refund", fmt("{}.", words(NEXT, "import_waiting", (
+                        own(path), _recovery_command(path, "import-refund")))))
                 h = _history(record)
                 raise PaymentError(fmt("Payment {}: {}. {}. {}. Record: {}.", _txid(record["txid"]),
                                        words(DOOR, "served_unkept_on", _when(
@@ -2753,9 +2838,11 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
             fmt("An earlier record for this request is not settled ({}). {} Record: {}. {}. {}.",
                 _record_amount(record), _stop_sentence(record, path, look), own(path),
                 words(HELPER, 'no_request'), words(NEXT, 'pay_again')))
+    _ENDING_RECORD[0] = None                    # no earlier record is this run's ending
     return None
 
 
+@_ending
 def retry_payment(path: str | Path, sign_whole: bool | None = None,
                   signing: str | None = None) -> requests.Response:
     """Present a saved payment again, without making a payment.
@@ -2783,7 +2870,7 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
         signing = state
     path = Path(path).expanduser()
     if path.is_file():
-        record = json.loads(path.read_text())
+        record = _noted(json.loads(path.read_text()))
     else:                                   # renamed by its txid, or closed, since printed
         path, record = _current_record(path, {"request_id": path.stem})
     if record.get("closed_at") is not None:
@@ -2803,7 +2890,7 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
 def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
     """The record as it is on disk now: renamed by its txid, or closed, since it was read."""
     if path.is_file():
-        return path, json.loads(path.read_text())
+        return path, _noted(json.loads(path.read_text()))
     request_id = record.get("request_id")
     for folder in (PENDING_DIR, _closed_dir()):
         for entry in sorted(folder.glob("*.json")) if folder.is_dir() else ():
@@ -2813,7 +2900,8 @@ def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
                 continue
             if isinstance(found, dict) and request_id and found.get("request_id") == request_id:
                 if folder == PENDING_DIR:
-                    return entry, found
+                    return entry, _noted(found)
+                _noted(found)
                 raise PaymentError(fmt("Record {} has been closed ({}) at {}: nothing to present. "
                                        "{}",
                                        path, checked(found.get("state"), RECORD_STATES), own(entry),
@@ -2884,6 +2972,7 @@ def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Res
                          other_form=other_form, fallback=fallback)
 
 
+@_ending
 def paid_request(
     method: str,
     url: str,
@@ -2930,6 +3019,10 @@ def paid_request(
     key = request_key(method, url, digest)
     identity = get_identity_key()
     _ensure_dirs()
+    try:
+        prune_closed()                          # every run: before the guard reads closed/
+    except Exception:
+        pass
     # One run at a time from the guard until its record is on disk.
     request_lock = _RecordLock("request-" + hashlib.sha256(
         json.dumps([identity, *key]).encode("utf-8")).hexdigest())
@@ -2979,10 +3072,6 @@ def _quote_and_pay(method, url, headers, body, digest, max_payment_attempts, req
     parsed_url = urlparse(url)
     server_base = f"{parsed_url.scheme}://{parsed_url.netloc}"
     session = get_or_create_session(server_base)
-    try:
-        prune_closed()
-    except Exception:
-        pass
     if time.time() >= expires_at:
         raise PaymentError(fmt("{}.", words(HELPER, 'quote_expired')))
 
