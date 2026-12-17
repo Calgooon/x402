@@ -624,8 +624,13 @@ def build_multipart_body(
 
 
 def _recovery_command(path: Path, command: str) -> str:
+    return _helper_command(command, str(path))
+
+
+def _helper_command(*args: str) -> str:
+    """A command line of this helper, every argument shell-quoted."""
     helper = Path(__file__).resolve().parents[1] / "scripts" / "brc31_helpers.py"
-    return own(shlex.join([sys.executable, str(helper), command, str(path)]))
+    return own(shlex.join([sys.executable, str(helper), *args]))
 
 
 def _closed_dir() -> Path:
@@ -2369,9 +2374,6 @@ MONEY_CLAUSES = {
                                           _quoted(x[0]))),
         "not_known": lambda h, x: (fmt("{} answered twice, a minute apart, that it does not know "
                                        "{} (last {})", h.host, _t(h), _at(x[1]))),
-        "job_gone": lambda h, x: (fmt("{} answered that {} started a job, and the job's poll link"
-                                      " {} answered HTTP 404, so the job's record is gone ({})",
-                                      h.host, _t(h), x[0], _at(x[1]))),
         "owed_open": lambda h, x: (fmt("{} answered that a refund for {} is owed at {} and did "
                                        "not settle it when asked ({})", h.host, _t(h), x[0],
                                        _at(x[1]))),
@@ -2508,6 +2510,8 @@ MONEY_CLAUSES = {
                                        "payment: {}", h.host, x)),
         "buy_again": lambda h, x: ("the record is closed; to buy this request again on purpose, "
                                    "run `pay` with --pay-again"),
+        "read_job": lambda h, x: fmt("the job's result, and any refund it carries, are read with {}",
+                                     x),
     },
     COND: {
         "network": lambda h, x: (fmt("if the network has {}, {}'s operator can take it in or "
@@ -2657,10 +2661,11 @@ def _stop_sentence(record: dict, path: Path, look: str = LOOK_NOT) -> str:
     return said
 
 
-def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
+def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Response | None:
     """Every earlier record of this request, newest first, through ``earlier_answer``.
 
-    Called under the request's lock.  Returns the record to resume, or None
+    Called under the request's lock.  Returns the record to resume, the paid
+    answer the door gave for a stopped record it was asked about again, or None
     to go on to a new quote; raises when an earlier record waits or stops.
     ``pay_again`` resumes nothing: it marks every record that would resume,
     wait or stop (``bought_again_at``) and goes on.
@@ -2679,6 +2684,12 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | None:
                 continue                        # closed or gone meanwhile
             looked: list = []
             answer, why = earlier_answer(record, time.time(), _lists_now_into(record, looked))
+            if answer == STOP and not pay_again:
+                # A presented payment left open: a door that answers what happened to it
+                # is asked again before anything is said; None is 1.1.8's stop below.
+                asked = _ask_door(record, path)
+                if asked is not None:
+                    return asked
             # A stop prints a sentence about the money: from a look made now.
             look = (looked[0] if looked else _look(record) if answer == STOP and not pay_again
                     else LOOK_NOT)
@@ -2893,6 +2904,8 @@ def paid_request(
                                words(HELPER, 'another_starting', REQUEST_LOCK_WAIT)))
     try:
         resume = _guard(key, identity, pay_again)
+        if isinstance(resume, requests.Response):
+            return resume                       # the door's answer for an earlier record
         if resume is not None:
             request_lock.release()
             say("{}. {}.", words(HELPER, "resuming", own(resume)), words(NEXT, "pay_again"))

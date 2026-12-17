@@ -441,11 +441,19 @@
  ],
  [
   "table",
-  "Says the door served this payment and keeps no copy of the answer, with its `detail`; for a job the door delivered, reads the answer from its `poll_url` first. Pays again only on `--pay-again`"
+  "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 2xx is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`"
  ],
  [
   "table",
-  "Reads its `poll_url` as a job's poll is read: a pending job is read again after `Retry-After`; the job's result and any refund in it are the answer. A poll link that answers 404 (the job's record is gone) stops: the operator's case, with the txid"
+  "closed as `served-not-kept` (`delivered` on the link's answer)"
+ ],
+ [
+  "table",
+  "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`"
+ ],
+ [
+  "table",
+  "closed as a paid job acceptance closes (`delivered`); if the wallet does not take a refund in, kept open with an `import-refund` command"
  ],
  [
   "table",

@@ -235,7 +235,8 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "refund_keep",
               # The door's answers to "what happened to this payment" (lib/payment_status.py).
               "status_said", "status_unread", "served_unkept", "refunded_unkept", "not_credited",
-              "not_known", "job_gone", "owed_open", "asked_door", "ask_later", "buy_again"}
+              "not_known", "owed_open", "asked_door", "ask_later", "buy_again",
+              "read_job"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
