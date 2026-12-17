@@ -93,8 +93,9 @@ STATUS_ANSWERS = (
      "closed if that send is answered, or as `refunded` when the owed link's refund is "
      "imported; kept open otherwise, the stop naming the link"),
     ("`refunded`",
-     "Imports `refund` (the receipt); with `receipt_kept: false`, says the door refunded this"
-     " payment and no longer keeps the receipt",
+     "Imports `refund` (the receipt; one this wallet identity already took in is not asked "
+     "again); with `receipt_kept: false`, says the door refunded this payment and no longer "
+     "keeps the receipt",
      "closed as `refunded`; if the wallet does not take the refund in, kept open with an "
      "`import-refund` command"),
     ("`owed` (503), `refund_pending: true`, or `unavailable` (503)",
@@ -277,12 +278,15 @@ def receipt(value):
                       value["senderIdentityKey"], sats, value["txid"])
 
 
-def _take_refund(record: dict, path: Path, said: _Said, refund) -> dict:
+def _take_refund(record: dict, path: Path, said: _Said, refund) -> dict | None:
     """Import a route's receipt.  Refused or failed: the route's answer is saved in
-    the record (``import-refund`` reads it there) and the record stays open."""
+    the record (``import-refund`` reads it there) and the record stays open.  None:
+    this wallet identity took that refund in before, and the wallet was not asked."""
     from lib.refund import process_refund
     try:
         result = process_refund(refund)
+        if result.get("taken_before"):
+            return None
         if result.get("accepted", False):
             return {"processed": True, "accepted": True, "satoshis": refund.satoshis,
                     "txid": refund.txid}
@@ -325,9 +329,12 @@ def _h(record: dict):
     return payment._history(record)
 
 
-def _note(record: dict, said: _Said | None, why: str = "") -> None:
+def _note(record: dict, said: _Said | None, why: str = "", final: _Said | None = None) -> None:
     """What the door last said, kept in the record (and kept when it closes), with
-    any route or refund link it named."""
+    any route or refund link it named.  ``final``: the door's final word, whose links
+    (and a ``refund_owed`` beside it) replace those of earlier answers."""
+    if final is not None:
+        _final_links(record, final)
     if said is not None:
         _keep_routes(record, said.body)
         if isinstance(said.body.get("refund_owed"), dict):
@@ -338,6 +345,14 @@ def _note(record: dict, said: _Said | None, why: str = "") -> None:
         "at": time.time(), "asked": record.get("door_status", {}).get("asked", 0) + 1,
         **({"why": why} if why else {}),
     }
+
+
+def _final_links(record: dict, final: _Said) -> None:
+    """The door's final word: the record keeps only the links it names."""
+    payment._final_routes(record)
+    _keep_routes(record, final.body)
+    if isinstance(final.body.get("refund_owed"), dict):
+        _keep_routes(record, final.body["refund_owed"])
 
 
 def _door_words(said: _Said | None) -> str:
@@ -366,8 +381,10 @@ def _open_stop(record: dict, path: Path, said: _Said | None, budget: _Budget,
                             own(path), unsaved))
 
 
-def _close(record: dict, path: Path, state: str, said: _Said, status=None) -> Path:
-    _note(record, said)
+def _close(record: dict, path: Path, state: str, said: _Said, status=None,
+           final: _Said | None = None) -> Path:
+    """Close on the door's final word (``final``, else ``said``): its links only."""
+    _note(record, said, final=final or said)
     return payment._close_record(record, path, state, status) or path
 
 
@@ -485,12 +502,14 @@ def _refund_closes(record: dict, path: Path, said: _Said, carried: _Said, refund
     """A receipt the door gave for this payment (``carried`` the answer it came in):
     imported, the record closes as ``refunded``; not taken in, it stays open with its
     import command.  The stop to raise."""
+    _final_links(record, carried)
     result = _take_refund(record, path, carried, refund)
-    if not result.get("accepted"):
+    if result is not None and not result.get("accepted"):
         return PaymentError(fmt("Payment {}: {}. Saved: {}.", payment._txid(record["txid"]),
                                 _import_line(result), own(path)))
+    # Taken in now, or by this wallet identity before (not asked again): closed either way.
     record["state"] = "refunded"
-    closed = _close(record, path, "refunded", said, carried.status)
+    closed = _close(record, path, "refunded", said, carried.status, final=carried)
     return PaymentError(fmt("Payment {}: {} Record: {}.", payment._txid(record["txid"]),
                             payment._money(record), own(closed)))
 
@@ -583,7 +602,7 @@ def _served(record: dict, path: Path, said: _Said, budget: _Budget):
             # Served, with no copy kept: the record stays open for the import, in the
             # closed kind's state, so a plain `pay` stops on it as on the closed one.
             record["state"] = payment.SERVED_UNKEPT
-            _note(record, said)
+            _note(record, said, final=said)
             payment._save_or_name(record, path)
             raise PaymentError(fmt("Payment {}: {}. {}. {}. Saved: {}.",
                                    payment._txid(record["txid"]),
@@ -614,16 +633,19 @@ def _waiting(refund) -> bool:
 def _finish(record: dict, path: Path, said: _Said, response, refund):
     """The paid answer in hand: settled as 1.1.8 settles a signed 200 (a refund in it
     imported, the record closed), unless a refund waits in the record to be imported,
-    which keeps it open."""
-    _note(record, said)
+    which keeps it open.  The door's word is final: the record keeps only the links it
+    and the answer name.  The answer is the door's kept copy, and says so."""
+    _note(record, said, final=said)
+    payment._keep_door_routes(record, _json(response))
     if refund is not None:
         response.refund_result = refund
     if _waiting(refund):
         payment._save_or_name(record, path)
         payment._state(response, record, path, refund["error"])
+        payment._say_recovered(response, payment.DOOR_KEPT_COPY)
         return response
     settled = payment._answer(record, path, response, 200, _json(response), None, None, False,
-                              ask=False)
+                              ask=False, recovered=payment.DOOR_KEPT_COPY)
     if refund is not None and getattr(settled, "refund_result", None) is None:
         settled.refund_result = refund
     elif refund is not None and "owed_url" in refund:

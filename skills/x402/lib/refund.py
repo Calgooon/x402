@@ -35,13 +35,11 @@ def parse_refund(response_body):
         return None
     required = ["transaction", "derivationPrefix", "derivationSuffix",
                 "senderIdentityKey", "satoshis", "txid"]
-    if refund.get("already_refunded"):
-        # A door may replay a paid refund's whole receipt on later polls: it is
-        # imported unless this helper already took that refund in.  The txid alone
-        # (1.1.8's shape) imports nothing.
-        if any(k not in refund for k in required) or refund_taken(refund["txid"]):
-            log.info("Refund already issued: txid=%s", refund.get("txid"))
-            return None
+    if refund.get("already_refunded") and any(k not in refund for k in required):
+        # The txid alone (1.1.8's shape) imports nothing.  A whole receipt, replayed or
+        # not, goes to process_refund, which asks the wallet once for it.
+        log.info("Refund already issued: txid=%s", refund.get("txid"))
+        return None
     missing = [k for k in required if k not in refund]
     if missing:
         log.warning("Incomplete refund data, missing: %s", missing)
@@ -56,8 +54,23 @@ def parse_refund(response_body):
     )
 
 
-def process_refund(refund):
-    """Internalize a refund transaction into the client's wallet."""
+# What process_refund answers for a receipt this wallet identity already took in: the
+# wallet is not asked; every caller reads it as a body that carried no refund.
+TAKEN_BEFORE = {"accepted": True, "taken_before": True}
+
+
+def process_refund(refund, ask_always: bool = False):
+    """Internalize a refund transaction into the client's wallet.
+
+    THE one way a receipt reaches the wallet, by every path (a paid answer's refund,
+    a poll's, an owed link's, the status route's).  A refund this wallet identity
+    already took in (``refund_taken``) is not asked again: ``TAKEN_BEFORE``.  Only
+    ``import-refund`` passes ``ask_always``: a wallet restored from a backup can take
+    a refund in again."""
+    if not ask_always and refund_taken(refund.txid):
+        log.info("Refund txid=%s was taken in before: the wallet is not asked again",
+                 refund.txid[:16])
+        return dict(TAKEN_BEFORE)
     tx_bytes = base64.b64decode(refund.transaction)
     log.info("Internalizing refund: %d sats, txid=%s", refund.satoshis, refund.txid[:16])
     result = internalize_action(
@@ -157,6 +170,8 @@ def import_served_refund(response):
         return None
     try:
         result = process_refund(refund)
+        if result.get("taken_before"):
+            return None
         if result.get("accepted", False):
             return {"processed": True, "accepted": True,
                     "satoshis": refund.satoshis, "txid": refund.txid}

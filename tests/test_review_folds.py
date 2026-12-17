@@ -348,7 +348,7 @@ def test_claim4_served_refund_not_accepted_is_saved_with_a_command(server, monke
     path = payment.PENDING_DIR / f"refund-{REFUND['txid']}.json"
     assert path.exists() and stat.S_IMODE(path.stat().st_mode) == 0o600
     imported = []
-    monkeypatch.setattr(refund_mod, "process_refund", lambda info: imported.append(info) or {"accepted": True})
+    monkeypatch.setattr(refund_mod, "process_refund", lambda info, **_: imported.append(info) or {"accepted": True})
     assert payment.import_refund(path)["accepted"] is True
     assert imported[0].transaction == "AQID"
 

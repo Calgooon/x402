@@ -1,9 +1,12 @@
 """Two rules held over EVERY ending of `pay`, not one case at a time.
 
-RULE 1: an ending whose record keeps a refund link (``claim_id``, ``owed_url``) names
-it in both places a caller reads: the data channel (stdout, the ``refund_links``
-field, on an answer and on a stop's error object) and the message (1.1.8's routes
-line).  RULE 2: no ending exits non-zero after returning the answer when a plain
+RULE 1: every ending carries the refund links (``claim_id``, ``owed_url``) that are
+still owed, in both places a caller reads: the data channel (stdout, the
+``refund_links`` field, on an answer and on a stop's error object) and the message
+(1.1.8's routes line).  Those are the links the record keeps: every link an open
+record was given; once the door's final word has come, only the links that word named
+(a ``refund_owed`` beside it among them), none from an earlier answer that was not
+final.  RULE 2: no ending exits non-zero after returning the answer when a plain
 `pay` run next would pay again.
 
 One table: every row of ``payment_status.STATUS_ANSWERS`` (and the guard's stops on a
@@ -164,6 +167,11 @@ EXPECTED = {
     "guard: open, asked again, answered": ANSWERED, "guard: open, asked again, runs out": OPEN,
 }
 OWED_VARIANTS = ("none", "paid", "unpaid")
+# The door's first answer on the run under test, before the 409: not final, and naming a
+# refund link (the door's 503 when its wallet server did not confirm the payment).  An
+# open record keeps it; the door's final word, naming none, drops it.
+EARLIER = answer(503, {"code": "ERR_PAYMENT_UNCONFIRMED", "retryable": True,
+                       "claim_id": "earlier" + TXID, "owed_url": "/owed/earlier" + TXID})
 
 
 # EVERY command of both scripts, by whether it can reach a payment.  A command that can
@@ -362,6 +370,8 @@ def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase
         _first_retry(door, owed)
     elif "first" in spec:
         spec["first"](door, owed)
+    if "first" not in spec and command != "retry-payment":
+        door.paid.append(EARLIER)
     if "first" not in spec or command == "retry-payment":
         door.paid.append(answer(409, {"code": "ERR_PAYMENT_REPLAYED"}))
     door.paid.extend(spec.get("paid", []))
@@ -377,11 +387,14 @@ def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase
     facts = (command, row, owed, entry, seen["exit"], seen["answered"], where, then)
     # RULE 2: never a non-zero exit after the answer when a plain `pay` next would pay.
     assert not (seen["exit"] != 0 and seen["answered"] and then == "pays"), facts
-    # RULE 1: a refund link the record keeps is on stdout, in the one field, and in the
-    # message.
+    # RULE 1: the refund links still owed (the ones the record keeps) are on stdout, in
+    # the one field, and in the message; a record closed on a final word that named no
+    # refund link carries none.
     for key, value in kept.items():
         assert seen["links"].get(key) == value, facts
         assert value in seen["message"], facts
+    if where.startswith("closed") and owed == "none":
+        assert seen["links"] == {}, facts
     # The routes line starts as its own sentence.
     assert not re.search(r"[^.!?\s]\s+The door named this request", seen["message"]), facts
     # And a non-zero exit only where the next plain `pay` stops, or nothing was taken,

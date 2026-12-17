@@ -237,7 +237,9 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               # The door's answers to "what happened to this payment" (lib/payment_status.py).
               "status_said", "status_unread", "served_unkept", "refunded_unkept", "not_credited",
               "not_known", "owed_open", "asked_door", "ask_later", "buy_again",
-              "read_job", "served_unkept_on", "status_wait", "another_asking"}
+              "read_job", "served_unkept_on", "status_wait", "another_asking",
+              # How a paid answer whose first copy did not arrive was got (_say_recovered).
+              "recovered_again", "recovered_kept"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
