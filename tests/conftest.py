@@ -44,6 +44,19 @@ import requests  # noqa: E402
 
 from lib import metanet, session as session_mod  # noqa: E402
 
+def atomic_tx(seed: bytes) -> tuple[str, str]:
+    """A refund's transaction as a door sends it: Atomic BEEF (BRC-95) of one transaction
+    (no proof), base64, with that transaction's own txid."""
+    import hashlib
+    raw = (b"\x01\x00\x00\x00" + b"\x01" + hashlib.sha256(seed).digest() + b"\x00" * 4
+           + b"\x00" + b"\xff" * 4 + b"\x01" + (3).to_bytes(8, "little") + b"\x00"
+           + b"\x00" * 4)
+    txid = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1]
+    beef = ((0x01010101).to_bytes(4, "little") + txid[::-1] + (0xEFBE0001).to_bytes(4, "little")
+            + b"\x00" + b"\x01" + raw + b"\x00")
+    return base64.b64encode(beef).decode(), txid.hex()
+
+
 KEY_A = "02" + "aa" * 32
 KEY_B = "03" + "bb" * 32
 SERVER_KEY = "02" + "5e" * 32
