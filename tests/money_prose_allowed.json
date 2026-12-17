@@ -57,7 +57,7 @@
  ],
  [
   "table",
-  "Imports the refund into the wallet, then as 200 below"
+  "Imports the refund into the wallet (one this wallet identity already took in is not asked again), then as 200 below"
  ],
  [
   "table",
@@ -449,7 +449,7 @@
  ],
  [
   "table",
-  "Imports `refund` (the receipt); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt"
+  "Imports `refund` (the receipt; one this wallet identity already took in is not asked again); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt"
  ],
  [
   "table",
@@ -526,5 +526,9 @@
  [
   "table",
   "closed if that send is answered, or as `refunded` when the owed link's refund is imported; kept open otherwise, the stop naming the link"
+ ],
+ [
+  "log",
+  "Refund txid=%s was taken in before: the wallet is not asked again"
  ]
 ]
