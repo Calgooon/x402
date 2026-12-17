@@ -42,14 +42,34 @@ def test_another_wallet_s_replay_of_a_refund_one_wallet_took_in_is_imported_once
     assert _poll(door, monkeypatch, capsys, entry, REPLAYED)[0] == 0 and len(calls) == 2
 
 
+def _save_imported(identity):
+    """A saved refund record of ``identity``, imported by hand, holding REFUND itself."""
+    import base64
+    payment._ensure_dirs()
+    body = json.dumps({"status": "failed", "refund": REFUND}).encode()
+    (payment.PENDING_DIR / f"refund-{REFUND['txid']}.json").write_text(json.dumps({
+        "state": "refund-not-imported", "refund_txid": REFUND["txid"],
+        "identity_key": identity, "refund_imported": True,
+        "response": {"status": 200, "body": base64.b64encode(body).decode()}}))
+
+
 def test_a_saved_refund_another_identity_imported_does_not_skip_this_one_s(
         door, monkeypatch, capsys, use_wallet):
     calls = _wallet(monkeypatch)
-    saved = payment.PENDING_DIR / f"refund-{REFUND['txid']}.json"
-    saved.write_text(json.dumps({"state": "refund-not-imported", "refund_txid": REFUND["txid"],
-                                 "identity_key": "02" + "aa" * 32, "refund_imported": True}))
+    _save_imported("02" + "aa" * 32)
     use_wallet(WALLET_B)
+    assert not refund_mod.refund_taken(REFUND["txid"])
     assert _poll(door, monkeypatch, capsys, "helpers", REPLAYED)[0] == 0 and len(calls) == 1
+
+
+def test_a_saved_refund_this_identity_imported_skips_this_one_s(
+        door, monkeypatch, capsys, use_wallet):
+    calls = _wallet(monkeypatch)
+    use_wallet(WALLET_B)
+    _save_imported(metanet.get_identity_key())
+    assert _taken_files() == []                     # only the saved record can skip it
+    assert refund_mod.refund_taken(REFUND["txid"])
+    assert _poll(door, monkeypatch, capsys, "helpers", REPLAYED)[0] == 0 and calls == []
 
 
 def test_when_the_identity_cannot_be_read_no_refund_is_skipped(door, monkeypatch, capsys):
@@ -106,3 +126,13 @@ def test_a_free_read_through_pay_with_a_refused_refund_exits_as_1_1_8_does(
     code = _main(monkeypatch, entry, "pay", "GET", URL)
     printed = capsys.readouterr()
     assert code == (1 if entry == "helpers" else 0), printed
+
+
+@pytest.mark.parametrize("name", ["x" * 10, "../" + "a" * 61, "A" * 63, "a" * 65, "g" * 64])
+def test_the_note_writer_names_no_file_by_a_name_that_is_not_64_hex_characters(door, name):
+    refund_mod._mark_taken(name)
+    assert _taken_files() == []
+    home = payment.PENDING_DIR.parent.parent
+    assert not [p for p in home.rglob("*") if name.strip("./") in p.name]
+    refund_mod._mark_taken("ab" * 32)               # the same writer, a txid: one note
+    assert [p.name for p in _taken_files()] == ["ab" * 32]
