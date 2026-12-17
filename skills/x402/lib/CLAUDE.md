@@ -23,6 +23,7 @@ All cryptographic operations are delegated to the wallet at `X402_WALLET_URL` (d
 | `metanet.py` | HTTP wrapper for MetaNet Client wallet API (localhost:3321) |
 | `nonce.py` | Nonce and request ID generation (32-byte random, base64 encoding) |
 | `payment.py` | BRC-29 payment construction and 402 auto-retry flow |
+| `payment_status.py` | After a paid call with no signed final answer, at a door whose manifest names `capabilities.paymentStatus`: asks `GET /payments/{txid}` and acts on it (`STATUS_ANSWERS`, the table; `BOUNDS`, every ask-again bound; `door_link`, the one check of a link a door names; `receipt`, the one shape of `refund`). `settle` returns the paid answer, raises a stop, or returns None for 1.1.8's stop |
 | `channels.py` | The two output channels (`data`: stdout, `say`: stderr, one line a message), the log installer, and `fmt`: every message is a literal template and its values; a number or an `own(...)` value (one the helper made) is written as it is, every other string quoted (`_quoted`). Strings read from outside stay plain `str` |
 | `beef.py` | BEEF V1/V2/Atomic reader; checks a found payment's transaction and cuts its Atomic BEEF; the public source |
 | `serialize.py` | Binary serialization/deserialization of BRC-31 request/response payloads |
