@@ -239,7 +239,7 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "not_known", "owed_open", "asked_door", "ask_later", "buy_again",
               "read_job", "served_unkept_on", "status_wait", "another_asking",
               # How a paid answer whose first copy did not arrive was got (_say_recovered).
-              "recovered_again", "recovered_kept"}
+              "recovered_again", "recovered_kept", "recovered_asked"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
