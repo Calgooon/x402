@@ -122,7 +122,7 @@ The `/x402` command is the entry point. You can use it conversationally or with 
 | `/x402 list` | List all registered agents with capabilities and pricing |
 | `/x402 discover <agent>` | Fetch the x402-info manifest - endpoints, schemas, pricing, error codes |
 | `/x402 auth <METHOD> <agent/path>` | Make a BRC-31 authenticated request (no payment) |
-| `/x402 pay <METHOD> <agent/path> [body] [--pay-again]` | Make an authenticated + paid request (auto-handles 402 flow, auto-internalizes refunds); resumes an open record of the same request instead of paying again ("One request, one payment") |
+| `/x402 pay <METHOD> <agent/path> [body] [--pay-again]` | Make an authenticated + paid request (auto-handles 402 flow, auto-internalizes refunds); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase ("One request, one payment") |
 | `/x402 execute-action <json>` | Broadcast a pending action template (e.g. a 1Sat inscription) returned by `pay`, after you confirm |
 | `/x402 identity` | Show your wallet's identity key |
 | `/x402 session <url>` | Inspect a cached BRC-31 session |
@@ -214,6 +214,8 @@ Before the wallet is asked to pay, the helper writes down what it is about to pa
 Every send of a presented payment carries the same bytes, re-signed, and never follows a redirect. The quote's five-minute window bounds when a send STARTS, never how long its answer takes: each send waits up to 900 seconds for its answer (`X402_PAID_TIMEOUT`, in seconds), because a generation job can take minutes, and a send that started inside the window and got no answer is presented once more after its timeout, even if the window has closed since. A door that journals its payments (nano-banana) answers that late send from its journal; most doors check the quote before the payment and answer `ERR_QUOTE_EXPIRED` (the table below says what the helper does then). A door's own answer, whenever it arrives, reaches you as that answer (its status, code and description), never relabelled as an expired quote. A paid GET or HEAD carries its payment in the header (it has no body), or is refused before the wallet is called if the door takes no header payment.
 
 ### One request, one payment
+
+The rule in one line: `pay` never pays twice for a request whose payment is unsettled; a request already served or refunded is a new purchase, and `pay` run again for it pays again (the first two rows of the table). To see an answer again, read the saved result; do not run `pay`.
 
 Before it asks for a 402, `pay` (and `upload`, and any caller of `paid_request`) looks in `~/.x402/pending/` for every record of the SAME request: the same door (scheme, host and port, the default port filled in), method, path and query, and the same body, paid from the same wallet identity. Headers are not compared. A JSON body is compared with its keys sorted at every depth, so the same body rebuilt in another key order is the same request (the bytes sent are never changed); any other body by its bytes. An `upload`'s request also carries the sha256 of the file's bytes, so another file of the same size is another request.
 
@@ -317,7 +319,7 @@ Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the perma
 
 See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
 
-- **1.1.8** - `pay` never pays twice for one request: one function answers each earlier record of the request (resume it, wait while a wallet sheet may be open, stop when its payment cannot be delivered, or go on), tested over every state (`--pay-again` buys again on purpose); the record and its `retry-payment` command are printed before the wallet is asked; a payment the wallet made after its answer was lost is found and presented, once, while the quote is open, with its transaction from a public source checked against the wallet's txid and the record; the wallet is waited on for as long as the quote lives; a payment that cannot be delivered is named in one plain sentence; the lost answer's message names the record instead of the derivation; `retryable` is read on a 503 only.
+- **1.1.8** - `pay` never pays twice for an unsettled request (a request already served or refunded is a new purchase): one function answers each earlier record of the request (resume it, wait while a wallet sheet may be open, stop when its payment cannot be delivered, or go on), tested over every state (`--pay-again` buys again on purpose); the record and its `retry-payment` command are printed before the wallet is asked; a payment the wallet made after its answer was lost is found and presented, once, while the quote is open, with its transaction from a public source checked against the wallet's txid and the record; the wallet is waited on for as long as the quote lives; a payment that cannot be delivered is named in one plain sentence; the lost answer's message names the record instead of the derivation; `retryable` is read on a 503 only.
 
 - **1.1.7** - Runs on Python 3.9, the Python a Mac ships with (1.1.6 stopped at import there with a `TypeError`); a plain sentence and exit code 2 for a Python older than 3.9 or a missing `requests`; CI tests 3.9, 3.10, 3.12 and 3.14. Nothing about paying changed.
 
