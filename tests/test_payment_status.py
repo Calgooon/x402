@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from conftest import KEY_A, SERVER_KEY, FakeResponse
+from conftest import KEY_A, SERVER_KEY, FakeResponse, atomic_tx
 from lib import auth_request, payment, payment_status
 from lib.headers import filter_signable_headers
 from lib.serialize import serialize_response
@@ -28,8 +28,8 @@ SERVER = "https://service.example.test"
 URL = SERVER + "/paid"
 ROUTE = f"{SERVER}/payments/{TXID}"
 MANIFEST = SERVER + "/.well-known/x402-info"
-REFUND_TXID = "cd" * 32
-RECEIPT = {"transaction": base64.b64encode(b"refund-beef").decode(), "derivationPrefix": "rp",
+REFUND_BEEF, REFUND_TXID = atomic_tx(b"refund")
+RECEIPT = {"transaction": REFUND_BEEF, "derivationPrefix": "rp",
            "derivationSuffix": "rs", "senderIdentityKey": SERVER_KEY, "satoshis": 3,
            "txid": REFUND_TXID}
 # The kept answer, as a door returned it under the local runtime (witness logs).
