@@ -5,10 +5,12 @@
    `txid` field.  A receipt whose transaction cannot be read, or whose transaction's own
    id is not its `txid`, is always offered to the wallet: no note is read or written.
 2. `import-refund` always asks the wallet, a saved file marked imported too.
-3. An owed link that serves a refund this wallet took in before is not worded as owed.
+3. An owed link is dropped only when the refund it served is in this wallet: taken in
+   before, or taken in now.  A refund the wallet refused keeps its link owed.
 4. After a final answer no earlier link comes back.
 5. One path to the wallet, held against aliases; a kept answer's own owed link is kept.
-6. A job given back says the answer came from asking the door.
+6. A job given back, and a delivered job's one read, say the answer came from asking
+   the door.
 
 The faked door of tests/test_payment_status.py.  No socket is reached.
 """
@@ -25,7 +27,7 @@ import requests
 from conftest import atomic_tx
 from lib import payment
 from lib import refund as refund_mod
-from test_payment_status import (JOB, KEPT, RECEIPT, REFUND_TXID, SERVED, SERVER, TXID, URL,
+from test_payment_status import (DELIVERED_JOB, JOB, KEPT, POLL, RECEIPT, REFUND_TXID, SERVED, SERVER, TXID, URL,
                                  _closed, _open, _pay, answer, door)  # noqa: F401
 from test_payment_status_fold import LOST, UNCONFIRMED, _left_open, _pay_later, _refusing_wallet
 
@@ -62,6 +64,20 @@ def test_a_transaction_that_cannot_be_read_is_asked_every_time_and_noted_never(d
     for _ in range(2):
         refund_mod.process_refund(_receipt(transaction=base64.b64encode(b"not a beef").decode()))
     assert len(door.imports) == 2 and not refund_mod.refund_taken(REFUND_TXID)
+
+
+def test_a_header_naming_a_transaction_the_bundle_does_not_carry_names_no_note(door):
+    """The name is the subject only when the bundle carries a transaction whose own
+    bytes hash to it: a header alone names nothing, and the wallet is asked."""
+    import base64
+    other, _ = atomic_tx(b"another refund")
+    refund_mod._mark_taken(REFUND_TXID)
+    raw = bytearray(base64.b64decode(other))
+    raw[4:36] = bytes.fromhex(REFUND_TXID)[::-1]       # the subject says REFUND_TXID
+    relabelled = _receipt(transaction=base64.b64encode(bytes(raw)).decode())
+    assert refund_mod.receipt_name(relabelled) is None
+    refund_mod.process_refund(relabelled)
+    assert len(door.imports) == 1, "a receipt was skipped on a header its bundle does not carry"
 
 
 def test_a_note_written_by_the_earlier_rule_for_an_honest_receipt_is_still_found(door):
@@ -134,6 +150,32 @@ def test_an_owed_link_serving_a_refund_taken_in_before_says_nothing_owed(door, c
     assert payment.refund_links(record) == {}
 
 
+@pytest.mark.parametrize("beside", ["served", "job"])
+def test_an_owed_link_whose_refund_the_wallet_refused_stays_owed(door, monkeypatch, beside):
+    _refusing_wallet(monkeypatch)
+    owed = {"claim_id": "c1", "owed_url": LOST}
+    door.status.append(answer(200, dict(SERVED if beside == "served" else JOB, refund_owed=owed)))
+    door.owed.append(answer(200, {"settled": True, "refund": RECEIPT}))
+    response = _pay(door)
+    assert len(door.asked(SERVER + LOST)) == 1
+    (record,) = [r for r in _open(door) if r.get("txid") == TXID]
+    assert payment.refund_links(record) == {"claim_id": "c1", "owed_url": SERVER + LOST}
+    assert record.get("door_routes", {}).get("owed_url") == SERVER + LOST
+    assert "import-refund" in json.dumps(response.refund_result)
+
+
+@pytest.mark.parametrize("beside", ["served", "job"])
+def test_an_owed_link_whose_refund_is_taken_in_now_is_not_kept(door, beside):
+    owed = {"claim_id": "c1", "owed_url": LOST}
+    door.status.append(answer(200, dict(SERVED if beside == "served" else JOB, refund_owed=owed)))
+    door.owed.append(answer(200, {"settled": True, "refund": RECEIPT}))
+    _pay(door)
+    (record,) = _closed(door)
+    assert len(door.imports) == 1
+    assert "owed_url" not in record.get("door_routes", {})
+    assert payment.refund_links(record) == {}
+
+
 # --- 4. after a final answer no earlier link comes back -------------------------------------
 
 def test_an_owed_link_s_receipt_after_the_quote_keeps_no_earlier_link(door):
@@ -192,6 +234,23 @@ def test_a_job_given_back_says_it_came_from_asking_the_door(door, monkeypatch, c
     capsys.readouterr()
     assert _main(monkeypatch, entry, "pay", "POST", URL, '{"input": "hello"}') == 0
     printed = capsys.readouterr()
+    assert '"recovered": "door_kept_copy"' in printed.out
+    assert "kept copy" not in printed.err
+    assert "came from asking the door" in printed.err and "no second payment" in printed.err
+
+
+@pytest.mark.parametrize("entry", ["cli", "helpers"])
+def test_a_delivered_job_s_one_read_says_it_came_from_asking_the_door(
+        door, monkeypatch, capsys, entry):
+    from test_after_a_real_run import _main
+    door.paid.extend([requests.ConnectionError("lost"),
+                      answer(409, {"code": "ERR_PAYMENT_REPLAYED"})])
+    door.status.append(answer(200, DELIVERED_JOB))
+    door.polls.append(answer(200, {"status": "done", "result": {"video": "v"}}))
+    capsys.readouterr()
+    assert _main(monkeypatch, entry, "pay", "POST", URL, '{"input": "hello"}') == 0
+    printed = capsys.readouterr()
+    assert len(door.asked(POLL)) == 1
     assert '"recovered": "door_kept_copy"' in printed.out
     assert "kept copy" not in printed.err
     assert "came from asking the door" in printed.err and "no second payment" in printed.err
