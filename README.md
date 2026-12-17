@@ -122,7 +122,7 @@ The `/x402` command is the entry point. You can use it conversationally or with 
 | `/x402 list` | List all registered agents with capabilities and pricing |
 | `/x402 discover <agent>` | Fetch the x402-info manifest - endpoints, schemas, pricing, error codes |
 | `/x402 auth <METHOD> <agent/path>` | Make a BRC-31 authenticated request (no payment) |
-| `/x402 pay <METHOD> <agent/path> [body] [--pay-again]` | Make an authenticated + paid request (auto-handles 402 flow, auto-internalizes refunds); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase ("One request, one payment") |
+| `/x402 pay <METHOD> <agent/path> [body] [--pay-again]` | Make an authenticated + paid request (auto-handles 402 flow, auto-internalizes refunds); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase, except one the door served and keeps no answer for ("One request, one payment") |
 | `/x402 execute-action <json>` | Broadcast a pending action template (e.g. a 1Sat inscription) returned by `pay`, after you confirm |
 | `/x402 identity` | Show your wallet's identity key |
 | `/x402 session <url>` | Inspect a cached BRC-31 session |
@@ -215,7 +215,7 @@ Every send of a presented payment carries the same bytes, re-signed, and never f
 
 ### One request, one payment
 
-The rule in one line: `pay` never pays twice for a request whose payment is unsettled; a request already served or refunded is a new purchase, and `pay` run again for it pays again (the first two rows of the table). To see an answer again, read the saved result; do not run `pay`.
+The rule in one line: `pay` never pays twice for a request whose payment is unsettled; a request already served or refunded is a new purchase, and `pay` run again for it pays again (the second and third rows of the table), except one whose door said it served the payment and keeps no copy of the answer (`served-not-kept`, the first row): only `--pay-again` buys that again. To see an answer again, read the saved result; do not run `pay`.
 
 Before it asks for a 402, `pay` (and `upload`, and any caller of `paid_request`) looks in `~/.x402/pending/` for every record of the SAME request: the same door (scheme, host and port, the default port filled in), method, path and query, and the same body, paid from the same wallet identity. Headers are not compared. A JSON body is compared with its keys sorted at every depth, so the same body rebuilt in another key order is the same request (the bytes sent are never changed); any other body by its bytes. An `upload`'s request also carries the sha256 of the file's bytes, so another file of the same size is another request.
 
@@ -223,6 +223,7 @@ One function (`earlier_answer` in `lib/payment.py`) gives each such record one o
 
 | The earlier record of this request | Answer | What `pay` does |
 |:--|:--|:--|
+| Closed as `served-not-kept` (the door served the payment and keeps no copy of the answer), not bought again on purpose | **STOP** | Stops: says the door served that payment, on which day, and keeps no copy of the answer; asks for no quote and makes no payment; only `--pay-again` buys the request again |
 | Closed (`closed_at`), or already bought again on purpose (`bought_again_at`) | **IGNORE** | Goes on to a new payment |
 | Served: a saved refund (imported or not) | **IGNORE** | Goes on to a new payment |
 | A transaction the door answered and did not take (`terminal-unresolved`, `replayed-unconfirmed`, `expired-unclaimed`, `expired-after-send`, `window-closed`) | **STOP** | Stops with the record's sentence (while the quote is open it names the `retry-payment` command, which presents the SAME payment) |
@@ -275,18 +276,18 @@ A door may answer one question, to the identity that paid it and to no one else:
 
 | The door's answer to `GET /payments/{txid}` | What the helper does | The record |
 |:--|:--|:--|
-| `served` with `answer` | Returns the kept answer as the paid answer (the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` | closed as `delivered` (or `refunded`, with a refund) |
-| `served`, `answer_kept: false` | Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 2xx is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again` | closed as `served-not-kept` (`delivered` on the link's answer) |
-| `job` | Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` | closed as a paid job acceptance closes (`delivered`); if the wallet does not take a refund in, kept open with an `import-refund` command |
-| `unconfirmed` | Presents the SAME payment again while the quote is open, then asks again | closed if that send is answered; kept open otherwise |
+| `served` with `answer` | Returns the kept answer as the paid answer, with the status the door kept (any below 400; the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`, and one not paid when asked is kept in the record (`door_routes`) and in the `refund` result (`processed: false`, `owed_url`) | closed as `delivered` (or `refunded`, with a refund) |
+| `served`, `answer_kept: false` | Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, and asks for no quote | closed as `served-not-kept` (`delivered` on the link's answer) |
+| `job` | Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Needs a non-empty `job_id`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url` as `served` does | closed as a paid job acceptance closes (`delivered`); if the wallet does not take a refund in, kept open with an `import-refund` command |
+| `unconfirmed` | Presents the SAME payment again while the quote is open, then asks again. After the quote, with an `owed_url`: asks that link once (not the route again); a refund paid there is imported | closed if that send is answered, or as `refunded` when the owed link's refund is imported; kept open otherwise, the stop naming the link |
 | `refunded` | Imports `refund` (the receipt); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt | closed as `refunded`; if the wallet does not take the refund in, kept open with an `import-refund` command |
-| `owed` (503), `refund_pending: true`, or `unavailable` (503) | Asks again after `Retry-After` | kept |
+| `owed` (503), `refund_pending: true`, or `unavailable` (503) | Asks again after `Retry-After` (at least 1 s), saying before each wait how many times it has asked and when it asks again | kept |
 | `not_credited` | Says the door did not credit this payment and took nothing; `pay` makes a new payment | closed as `not-credited` |
 | 404 whose signed body says `state: "not_known"` | Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 says it. Never leads to a new payment | kept |
 | Any other signed 404 (no `state`) | The route is absent on that build: reads the manifest again and does what 1.1.8 does | as 1.1.8 |
 | No signed answer (none, unsigned, or signed by a key other than the door's that was paid) | Says nothing of it and asks again after 5 s | kept |
-| A state this helper does not know, a field in a form it does not read, a link to another host | Stops at once and quotes the door; never pays, never closes | kept |
-| The bounds run out (20 questions or 600 seconds in one run; a `Retry-After` longer than 60 s waits 60 s) | Stops with the last answer and the `retry-payment` command that asks again later | kept |
+| A state this helper does not know, a field in a form it does not read, an answer that does not name this txid, a link to another host or not printable ASCII | Stops at once and quotes the door; never pays, never closes | kept |
+| The bounds run out (20 questions or 600 seconds in one run; a `Retry-After` longer than 60 s waits 60 s) | Stops with the last answer, the `retry-payment` command that asks again later, and any route or refund link the door named | kept |
 
 - **Bounds.** Every "ask again" (the route, and the one read of a delivered job's poll link) is bounded in one place, `BOUNDS` in `lib/payment_status.py`: 20 questions and 600 seconds in one run, a `Retry-After` longer than 60 seconds waited as 60, the one wait after `not_known` 60 seconds, and 5 seconds when the door names none. When they run out the record stays open, and the stop names the last answer and the `retry-payment` command that asks again later. No path loops for ever.
 - **What closes a record.** Only a final word: `served` (with its answer, or not kept), `refunded`, `not_credited`, or `job`: the job's acceptance is what the lost answer was, and it closes the record as a paid job acceptance does. The helper does not read the job here, because each door's poll wraps another upstream and their words for "still running" differ: it gives back the acceptance and the command that reads the job (`auth GET` on its `poll_url`, which imports a refund the poll carries).

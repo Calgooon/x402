@@ -60,13 +60,16 @@ class Door:
         self.requests = []          # (method, url, x-bsv-payment)
         self.manifest = {"capabilities": {"paymentStatus": "/payments/{txid}"}}
         self.manifest_reads = 0
+        self.txids = []             # what createAction makes next (TXID when empty)
+        self.quotes = 0             # later unpaid requests to URL answered with a fresh 402
         self.net = net
         original_post = net.post
 
         def post(url, **kwargs):
             if url.endswith("/createAction"):
                 self.actions.append(kwargs["json"])
-                return FakeResponse(body={"txid": TXID, "tx": [1, 2, 3]})
+                return FakeResponse(body={"txid": self.txids.pop(0) if self.txids else TXID,
+                                          "tx": [1, 2, 3]})
             if url.endswith("/internalizeAction"):
                 self.imports.append(kwargs["json"])
                 return FakeResponse(body={"accepted": True})
@@ -95,7 +98,11 @@ class Door:
 
     def _request(self, method, url, headers, data, timeout, **options):
         self.requests.append((method, url, headers.get("x-bsv-payment")))
-        if url == URL and len([r for r in self.requests if r[1] == URL]) == 1:
+        first = len([r for r in self.requests if r[1] == URL]) == 1
+        if url == URL and not first and self.quotes and headers.get("x-bsv-payment") is None:
+            self.quotes -= 1
+            first = True
+        if url == URL and first:
             status, body, signed, extra = answer(402, {"payment": "required"})
             extra = {"x-bsv-payment-version": "1.0", "x-bsv-payment-satoshis-required": "5",
                      "x-bsv-payment-derivation-prefix": "test-quote",
@@ -329,10 +336,10 @@ def test_unconfirmed_presents_the_same_payment_again_while_the_quote_is_open(doo
     assert _closed(door)[0]["state"] == "delivered" and _closed(door)[0]["sends"] == 2
 
 
-def test_unconfirmed_after_the_quote_asks_again_and_presents_nothing(door):
-    door.status.extend([answer(200, {"txid": TXID, "state": "unconfirmed",
-                                     "present_again": True, "owed_url": f"/owed/lost{TXID}"}),
-                        answer(200, {"txid": TXID, "state": "refunded", "refund": RECEIPT})])
+def test_unconfirmed_after_the_quote_presents_nothing_and_asks_its_owed_link_once(door):
+    door.status.append(answer(200, {"txid": TXID, "state": "unconfirmed",
+                                    "present_again": True, "owed_url": f"/owed/lost{TXID}"}))
+    door.owed.append(answer(200, {"settled": True, "refund": RECEIPT}))
     door.paid.extend([requests.ConnectionError("lost")] * 4)
 
     def late(record, path):
@@ -348,7 +355,8 @@ def test_unconfirmed_after_the_quote_asks_again_and_presents_nothing(door):
     finally:
         module._ask_door = module._ask_door_orig
         del module._ask_door_orig
-    assert len(door.payments_presented()) == 4 and len(door.asked()) == 2
+    assert len(door.payments_presented()) == 4 and len(door.asked()) == 1
+    assert len(door.asked(f"{SERVER}/owed/lost{TXID}")) == 1
     assert len(door.imports) == 1 and _closed(door)[0]["state"] == "refunded"
 
 

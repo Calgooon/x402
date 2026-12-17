@@ -714,6 +714,10 @@ CLOSED_KEEPS = (
     # What the door answered when asked what happened to the payment (1.1.9).
     "door_status",
 )
+# What a record closed as served-not-kept keeps besides: who paid for which request
+# (a digest, never the body), so it still stands in the way of a plain `pay`
+# (_same_request); only --pay-again buys that request again.
+UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made) and a saved
 # refund answer (a record holding one is never closed: import-refund keeps it).
@@ -786,7 +790,8 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
         closed.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(closed, 0o700)
         record.update(state=state, closed_at=time.time(), closed_status=status)
-        kept = {key: record[key] for key in CLOSED_KEEPS if key in record}
+        keys = (*CLOSED_KEEPS, *(UNKEPT_KEEPS if state == SERVED_UNKEPT else ()))
+        kept = {key: record[key] for key in keys if key in record}
         target = closed / path.name
         _save_pending(kept, target)
         if path.resolve() != target.resolve():
@@ -1056,6 +1061,20 @@ def import_refund(path: str | Path) -> dict:
     record["refund_imported"] = True
     _save_pending(record, path)
     return result
+
+
+def _refund_printed(path: Path, exc: OSError, refund, error: str) -> str:
+    """The refund exists only in an answer whose record could not be written: print
+    the refund (not the record) so it can still be imported; ``error`` says so.
+    JSON-escaped (every control and non-ASCII character an escape, every string in
+    JSON's quotes): shown whole, so it can be imported by hand."""
+    say("{}", words(HELPER, "refund_unsaved", (own(path), exc, own(json.dumps({
+        "transaction": refund.transaction, "derivationPrefix": refund.derivation_prefix,
+        "derivationSuffix": refund.derivation_suffix,
+        "senderIdentityKey": refund.sender_identity_key,
+        "satoshis": refund.satoshis, "txid": refund.txid})))))
+    return fmt("{}; the record could not be written to {}; {}", error, own(path),
+               words(HELPER, "refund_printed", cap=False))
 
 
 def _retry_after(response, default: float = 5) -> float:
@@ -1390,18 +1409,7 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
             try:
                 _save_pending(record, path)
             except OSError as save_exc:
-                # The refund exists only in this answer: print the refund
-                # (not the record) so it can still be imported.
-                # JSON-escaped (every control and non-ASCII character an escape, every
-                # string in JSON's quotes): shown whole, so it can be imported by hand.
-                say("{}", words(HELPER, "refund_unsaved", (own(path), save_exc, own(json.dumps({
-                          "transaction": refund.transaction,
-                          "derivationPrefix": refund.derivation_prefix,
-                          "derivationSuffix": refund.derivation_suffix,
-                          "senderIdentityKey": refund.sender_identity_key,
-                          "satoshis": refund.satoshis, "txid": refund.txid})))))
-                error = fmt("{}; the record could not be written to {}; {}", error, own(path),
-                            words(HELPER, "refund_printed", cap=False))
+                error = _refund_printed(path, save_exc, refund, error)
                 command = None
             response.refund_result = {
                 "processed": False, "accepted": False, "error": str(error),
@@ -1961,16 +1969,20 @@ def _record_key(record: dict) -> tuple | None:
 
 
 def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
-    """Records in pending/ of this request, paid from this wallet identity, newest first."""
+    """Records of this request, paid from this wallet identity, newest first: every
+    one in pending/, and those closed as served-not-kept (the door served the
+    payment and keeps no copy of the answer: only --pay-again buys it again)."""
     found = []
-    if not PENDING_DIR.is_dir():
-        return found
-    for entry in PENDING_DIR.glob("*.json"):
+    entries = [*(PENDING_DIR.glob("*.json") if PENDING_DIR.is_dir() else ()),
+               *(_closed_dir().glob("*.json") if _closed_dir().is_dir() else ())]
+    for entry in entries:
         try:
             record = json.loads(entry.read_text())
         except (OSError, ValueError):
             continue
         if not isinstance(record, dict) or record.get("identity_key") != identity:
+            continue
+        if entry.parent != PENDING_DIR and record.get("state") != SERVED_UNKEPT:
             continue
         try:
             same = _record_key(record) == key
@@ -2001,7 +2013,8 @@ LISTS_SENT, LISTS_UNSENT, LISTS_NOTHING, LISTS_UNKNOWN = "sent", "unsent", "noth
 SERVED_STATES = ("delivered", "refunded", "wallet-refused", NO_PAYMENT_STATE)
 # Closed on the door's own word, asked after a paid call (lib/payment_status.py):
 # it served the payment and keeps no copy of the answer; it credited nothing.
-STATUS_CLOSED_STATES = ("served-not-kept", "not-credited")
+SERVED_UNKEPT = "served-not-kept"
+STATUS_CLOSED_STATES = (SERVED_UNKEPT, "not-credited")
 # Every state this helper writes in a record; a record file handed to retry-payment may
 # say anything, and a state outside these is quoted.
 RECORD_STATES = (*OPEN_STATES, *STOPPED_STATES, *SERVED_STATES, *STATUS_CLOSED_STATES,
@@ -2047,10 +2060,12 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
     (IGNORE) means the record is to be closed as ``no-payment-found``.
     README, "One request, one payment", is this function as a table.
     """
-    if record.get("closed_at") is not None:
-        return IGNORE, "closed"
     if record.get("bought_again_at") is not None:
         return IGNORE, "bought-again"
+    if record.get("state") == SERVED_UNKEPT:
+        return STOP, "served-unkept"               # the door served it; no copy is kept
+    if record.get("closed_at") is not None:
+        return IGNORE, "closed"
     if "response" in record:
         return IGNORE, "saved-refund"              # the door answered, with a refund
     state = record.get("state", "presenting")
@@ -2155,7 +2170,8 @@ CLAUSE_KIND = {WALLET: SEEN, DOOR: SEEN, SOURCE: SEEN, HELPER: DID, NEXT: DO, CO
 NEXT_FOR = {RESUME: "resume", WAIT: "wait", STOP: "stop", IGNORE: "ignore"}
 # A STOP whose record holds no payment: the wallet could not be asked (look again
 # once it can), or it holds one unsent (what the buyer can do there).
-STOP_FOR = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent"}
+STOP_FOR = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent",
+            "served-unkept": "buy_again"}
 
 
 def next_form(verdict: tuple) -> str:
@@ -2377,6 +2393,9 @@ MONEY_CLAUSES = {
         "owed_open": lambda h, x: (fmt("{} answered that a refund for {} is owed at {} and did "
                                        "not settle it when asked ({})", h.host, _t(h), x[0],
                                        _at(x[1]))),
+        # x is when the door said it.
+        "served_unkept_on": lambda h, x: (fmt("{} answered on {} that it served {} and keeps no "
+                                              "copy of the answer", h.host, x, _t(h))),
     },
     SOURCE: {
         "not_had": lambda h, x: (fmt("the public source {} did not have its transaction (asked "
@@ -2424,6 +2443,13 @@ MONEY_CLAUSES = {
         "another_starting": lambda h, x: (fmt("another run of this helper has been starting a "
                                               "payment for this same request for {} seconds; this "
                                               "run made no payment request", x)),
+        "another_asking": lambda h, x: (fmt("another run of this helper is asking the door what "
+                                            "happened to a payment already made for this same "
+                                            "request (record {}); this run made no payment "
+                                            "request", x)),
+        "status_wait": lambda h, x: (fmt("this helper has asked {} what happened to it {} of {} "
+                                         "times and asks again in {} seconds", h.host, x[0], x[1],
+                                         x[2])),
         "another_presenting": lambda h, x: (fmt("another run of this helper is working on this "
                                                 "payment now (record {}); this run presented "
                                                 "nothing and made no payment request", x)),
@@ -2684,6 +2710,14 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
                 continue                        # closed or gone meanwhile
             looked: list = []
             answer, why = earlier_answer(record, time.time(), _lists_now_into(record, looked))
+            if why == "served-unkept" and not pay_again:
+                h = _history(record)
+                raise PaymentError(fmt("Payment {}: {}. {}. {}. Record: {}.", _txid(record["txid"]),
+                                       words(DOOR, "served_unkept_on", _when(
+                                           (record.get("door_status") or {}).get("at")
+                                           or record.get("closed_at") or 0), h=h),
+                                       words(HELPER, "no_request"), words(NEXT, "buy_again", h=h),
+                                       own(path)))
             if answer == STOP and not pay_again:
                 # A presented payment left open: a door that answers what happened to it
                 # is asked again before anything is said; None is 1.1.8's stop below.
@@ -2900,7 +2934,11 @@ def paid_request(
     request_lock = _RecordLock("request-" + hashlib.sha256(
         json.dumps([identity, *key]).encode("utf-8")).hexdigest())
     if not request_lock.acquire(REQUEST_LOCK_WAIT):
+        # A presented payment of this request, still open: that run asks the door about it.
+        asking = [path for path, record in _same_request(key, identity)
+                  if record.get("sends", 0) >= 1 and record.get("closed_at") is None]
         raise PaymentError(fmt("{}. Let that run finish.",
+                               words(HELPER, "another_asking", own(asking[0])) if asking else
                                words(HELPER, 'another_starting', REQUEST_LOCK_WAIT)))
     try:
         resume = _guard(key, identity, pay_again)

@@ -45,7 +45,7 @@ All operations use the helper script bundled with this skill. All commands outpu
 | `python3 ./scripts/brc31_helpers.py list` | List all agents from the x402agency.com registry |
 | `python3 ./scripts/brc31_helpers.py discover <name_or_url>` | Learn server endpoints, auth requirements, costs |
 | `python3 ./scripts/brc31_helpers.py auth <METHOD> <name_or_url> [body]` | Authenticated request (no payment) |
-| `python3 ./scripts/brc31_helpers.py pay <METHOD> <name_or_url> [body] [--pay-again]` | Authenticated + paid request (auto-handles 402); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase (pays again); `--pay-again` only on the user's decision |
+| `python3 ./scripts/brc31_helpers.py pay <METHOD> <name_or_url> [body] [--pay-again]` | Authenticated + paid request (auto-handles 402); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase (pays again), except one the door served and keeps no answer for (it stops); `--pay-again` only on the user's decision |
 | `python3 ./scripts/brc31_helpers.py retry-payment <saved-file>` | Present a saved payment again, or one the wallet made after its answer was lost, with the original wallet; never a new payment |
 | `python3 ./scripts/brc31_helpers.py import-refund <saved-file>` | Import a saved refund without resending the payment |
 | `python3 ./scripts/brc31_helpers.py upload <file> <name_or_url> [retention_min] [--public-base URL]` | UHRP file upload: pays `/upload`, PUTs the bytes, returns the public URL |

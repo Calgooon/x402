@@ -52,49 +52,73 @@ class Bounds(NamedTuple):
     questions: int          # questions in one run: the route, and a delivered job's one read
     seconds: float          # from the first question to the last, in one run
     longest_wait: float     # a door's Retry-After longer than this is waited as this
+    shortest_wait: float    # and one shorter (zero, negative) as this
     not_known_wait: float   # the one wait before asking again after `not_known`
     default_wait: float     # the wait when the door names none, or did not answer
 
 
-BOUNDS = Bounds(questions=20, seconds=600, longest_wait=60, not_known_wait=60, default_wait=5)
+BOUNDS = Bounds(questions=20, seconds=600, longest_wait=60, shortest_wait=1, not_known_wait=60,
+                default_wait=5)
 
 # What the helper does with each answer of the route.  README carries this table.
 STATUS_ANSWERS = (
     ("`served` with `answer`",
-     "Returns the kept answer as the paid answer (the same output a paid call prints); imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`",
+     "Returns the kept answer as the paid answer, with the status the door kept (any below "
+     "400; the same output a paid call prints); imports a `refund` beside it; redeems a "
+     "`refund_owed` at its `owed_url`, and one not paid when asked is kept in the record "
+     "(`door_routes`) and in the `refund` result (`processed: false`, `owed_url`)",
      "closed as `delivered` (or `refunded`, with a refund)"),
     ("`served`, `answer_kept: false`",
-     "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 2xx is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`",
+     "Says the door served this payment and keeps no copy of the answer, with its `detail`. "
+     "For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the "
+     "paid answer; anything else is this row, with the link. Imports a `refund` beside it. "
+     "Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, "
+     "and asks for no quote",
      "closed as `served-not-kept` (`delivered` on the link's answer)"),
     ("`job`",
-     "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`), as the paid answer, and says the one command that reads the job: `auth GET` on its `poll_url`. Never reads the poll link itself. Imports a `refund` beside it; redeems a `refund_owed` at its `owed_url`",
-     "closed as a paid job acceptance closes (`delivered`); if the wallet does not take a refund in, kept open with an `import-refund` command"),
+     "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`),"
+     " as the paid answer, and says the one command that reads the job: `auth GET` on its "
+     "`poll_url`. Needs a non-empty `job_id`. Never reads the poll link itself. Imports a "
+     "`refund` beside it; redeems a `refund_owed` at its `owed_url` as `served` does",
+     "closed as a paid job acceptance closes (`delivered`); if the wallet does not take a "
+     "refund in, kept open with an `import-refund` command"),
     ("`unconfirmed`",
-     "Presents the SAME payment again while the quote is open, then asks again",
-     "closed if that send is answered; kept open otherwise"),
+     "Presents the SAME payment again while the quote is open, then asks again. After the "
+     "quote, with an `owed_url`: asks that link once (not the route again); a refund paid "
+     "there is imported",
+     "closed if that send is answered, or as `refunded` when the owed link's refund is "
+     "imported; kept open otherwise, the stop naming the link"),
     ("`refunded`",
-     "Imports `refund` (the receipt); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt",
-     "closed as `refunded`; if the wallet does not take the refund in, kept open with an `import-refund` command"),
+     "Imports `refund` (the receipt); with `receipt_kept: false`, says the door refunded this"
+     " payment and no longer keeps the receipt",
+     "closed as `refunded`; if the wallet does not take the refund in, kept open with an "
+     "`import-refund` command"),
     ("`owed` (503), `refund_pending: true`, or `unavailable` (503)",
-     "Asks again after `Retry-After`",
+     "Asks again after `Retry-After` (at least 1 s), saying before each wait how many times "
+     "it has asked and when it asks again",
      "kept"),
     ("`not_credited`",
      "Says the door did not credit this payment and took nothing; `pay` makes a new payment",
      "closed as `not-credited`"),
     ("404 whose signed body says `state: \"not_known\"`",
-     "Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 says it. Never leads to a new payment",
+     "Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 "
+     "says it. Never leads to a new payment",
      "kept"),
     ("Any other signed 404 (no `state`)",
      "The route is absent on that build: reads the manifest again and does what 1.1.8 does",
      "as 1.1.8"),
-    ("No signed answer (none, unsigned, or signed by a key other than the door's that was paid)",
+    ("No signed answer (none, unsigned, or signed by a key other than the door's that was "
+     "paid)",
      "Says nothing of it and asks again after 5 s",
      "kept"),
-    ("A state this helper does not know, a field in a form it does not read, a link to another host",
+    ("A state this helper does not know, a field in a form it does not read, an answer that "
+     "does not name this txid, a link to another host or not printable ASCII",
      "Stops at once and quotes the door; never pays, never closes",
      "kept"),
-    ("The bounds run out (20 questions or 600 seconds in one run; a `Retry-After` longer than 60 s waits 60 s)",
-     "Stops with the last answer and the `retry-payment` command that asks again later",
+    ("The bounds run out (20 questions or 600 seconds in one run; a `Retry-After` longer than"
+     " 60 s waits 60 s)",
+     "Stops with the last answer, the `retry-payment` command that asks again later, and any "
+     "route or refund link the door named",
      "kept"),
 )
 
@@ -110,12 +134,13 @@ def door_link(record: dict, link) -> str | None:
     The one check of every link a door names (the route from its manifest, a
     job's ``poll_url``, an ``owed_url``): a path on the same scheme, host and
     port as the record's door, or a full URL naming exactly that door.  No
-    other host, no scheme-relative or backslash form, no dot segment, no
-    control or space character."""
+    other host, no scheme-relative or backslash form, no dot segment; printable
+    ASCII only (no space, control, format or bidirectional character), so the
+    link printed in a command is the link asked."""
     server = _server(record)
     if server is None or not isinstance(link, str) or not link or len(link) > 2048:
         return None
-    if any(ord(c) < 0x21 or c in "\\\x7f" for c in link):
+    if any(not 0x21 <= ord(c) <= 0x7e or c == "\\" for c in link):
         return None
     paid = urlsplit(server)
     named = urlsplit(link)
@@ -169,9 +194,11 @@ def status_route(record: dict) -> str | None:
 # --- the budget --------------------------------------------------------------------------
 
 class _Budget:
-    """BOUNDS, spent: ``take`` before each question, ``wait`` between them."""
+    """BOUNDS, spent: ``take`` before each question, ``wait`` between them (each
+    wait said first on the message channel)."""
 
-    def __init__(self):
+    def __init__(self, record: dict):
+        self.record = record
         self.asked = 0
         self.started = time.time()
 
@@ -182,9 +209,11 @@ class _Budget:
         return True
 
     def wait(self, seconds: float) -> bool:
-        seconds = min(max(0.0, seconds), BOUNDS.longest_wait)
+        seconds = min(max(BOUNDS.shortest_wait, seconds), BOUNDS.longest_wait)
         if time.time() + seconds - self.started >= BOUNDS.seconds:
             return False
+        say("{}.", words(HELPER, "status_wait", (self.asked, BOUNDS.questions, round(seconds)),
+                         h=_h(self.record)))
         time.sleep(seconds)
         return True
 
@@ -258,26 +287,32 @@ def _take_refund(record: dict, path: Path, said: _Said, refund) -> dict:
         failure = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
     record["response"] = {"status": said.status, "headers": dict(said.response.headers),
                           "body": base64.b64encode(said.response.content).decode("ascii")}
-    unsaved = payment._save_or_name(record, path)
+    try:
+        payment._save_pending(record, path)
+    except OSError as exc:
+        return {"processed": False, "accepted": False, "path": str(path), "command": None,
+                "error": str(payment._refund_printed(path, exc, refund, failure))}
     command = payment._recovery_command(path, "import-refund")
-    return {"processed": False, "accepted": False, "error": str(fmt("{}{}", failure, unsaved)),
+    return {"processed": False, "accepted": False, "error": str(failure),
             "path": str(path), "command": str(command)}
 
 
-def _redeem_owed(record: dict, path: Path, owed) -> dict | None:
-    """``refund_owed`` beside ``served`` or ``job``: GET its ``owed_url`` on the door
-    that was paid, as ``auth`` redeems an owed link, importing what it serves."""
+def _redeem_owed(record: dict, link: str) -> dict | None:
+    """``refund_owed`` beside ``served`` or ``job``: GET its checked ``owed_url`` on the
+    door that was paid, as ``auth`` redeems an owed link, importing what it serves;
+    None unless the answer is signed by the record's own door key and carries a refund."""
     from lib.refund import import_served_refund
-    if not isinstance(owed, dict):
-        return None
-    link = door_link(record, owed.get("owed_url"))
-    if link is None:
-        return None
-    try:
-        response = authenticated_request("GET", link, timeout=ASK_TIMEOUT, _paid=True)
-    except Exception:
-        return None
-    return import_served_refund(response)
+    said = _get(record, link)
+    return import_served_refund(said.response) if said is not None else None
+
+
+def _keep_routes(record: dict, named: dict) -> None:
+    """Keep where a door said this request (or its refund) can be found, as 1.1.8
+    keeps a door's routes (kept when the record closes): a link only if it passes
+    ``door_link``."""
+    payment._keep_door_routes(record, {
+        key: value for key, value in named.items() if key in payment.DOOR_ROUTE_KEYS
+        and (not key.endswith("_url") or door_link(record, value) is not None)})
 
 
 # --- the answer ----------------------------------------------------------------------------
@@ -287,7 +322,10 @@ def _h(record: dict):
 
 
 def _note(record: dict, said: _Said | None, why: str = "") -> None:
-    """What the door last said, kept in the record (and kept when it closes)."""
+    """What the door last said, kept in the record (and kept when it closes), with
+    any route or refund link it named."""
+    if said is not None:
+        _keep_routes(record, said.body)
     record["door_status"] = {
         "state": str(said.body.get("state"))[:40] if said is not None else None,
         "status": said.status if said is not None else None,
@@ -313,13 +351,20 @@ def _open_stop(record: dict, path: Path, said: _Said | None, budget: _Budget,
     _note(record, said, form)
     unsaved = payment._save_or_name(record, path)
     h = _h(record)
-    return PaymentError(fmt("Payment {}: {}. {}. {}. Saved payment: {}.{}",
+    return PaymentError(fmt("Payment {}: {}. {}. {}. Saved payment: {}.{}{}",
                             payment._txid(record["txid"]),
                             words(DOOR, form, (_door_words(said), time.time()), h=h),
                             words(HELPER, "asked_door", max(1, budget.asked), h=h),
                             words(NEXT, "ask_later",
                                   payment._recovery_command(path, "retry-payment"), h=h),
-                            own(path), unsaved))
+                            own(path), unsaved, _routes(record)))
+
+
+def _routes(record: dict) -> str:
+    """How a stop that leaves the record open ends: 1.1.8's line of the routes and
+    refund links the door named, when it named any."""
+    line = payment._door_routes_line(record)
+    return fmt(" {}", line) if line else own("")
 
 
 def _close(record: dict, path: Path, state: str, said: _Said, status=None) -> Path:
@@ -361,7 +406,7 @@ def settle(record: dict, path: Path):
     except Exception:
         return None
     txid = record["txid"].lower()
-    budget = _Budget()
+    budget = _Budget(record)
     said = None
     not_known_once = False
     while True:
@@ -374,7 +419,8 @@ def settle(record: dict, path: Path):
                 raise _open_stop(record, path, said, budget)
             continue
         state = said.body.get("state")
-        if said.body.get("txid") not in (None, txid):
+        # Every answer names this txid; only the route-absent 404 names none.
+        if said.body.get("txid") != txid and not (said.status == 404 and "txid" not in said.body):
             raise _open_stop(record, path, said, budget, "status_unread")
         if said.status == 404:
             if state is None:
@@ -406,6 +452,10 @@ def settle(record: dict, path: Path):
                 presented = payment._present_again(record, path)
                 if presented is not None:
                     return presented
+            elif not payment._window_open(record) and "owed_url" in said.body:
+                # It can no longer be presented, and the door redeems it only when asked
+                # at its owed link: asked there once, not the route again.
+                return _owed_after_quote(record, path, said, budget)
             if not budget.wait(BOUNDS.default_wait if said.retry_after is None
                                else said.retry_after):
                 raise _open_stop(record, path, said, budget)
@@ -431,6 +481,43 @@ def _operator(record: dict, path: Path, said: _Said, form: str, x) -> None:
     return None
 
 
+def _refund_closes(record: dict, path: Path, said: _Said, carried: _Said, refund):
+    """A receipt the door gave for this payment (``carried`` the answer it came in):
+    imported, the record closes as ``refunded``; not taken in, it stays open with its
+    import command.  The stop to raise."""
+    result = _take_refund(record, path, carried, refund)
+    if not result.get("accepted"):
+        return PaymentError(fmt("Payment {}: {}. Saved: {}.{}", payment._txid(record["txid"]),
+                                _import_line(result), own(path), _routes(record)))
+    record["state"] = "refunded"
+    closed = _close(record, path, "refunded", said, carried.status)
+    return PaymentError(fmt("Payment {}: {} Record: {}.", payment._txid(record["txid"]),
+                            payment._money(record), own(closed)))
+
+
+def _import_line(refund: dict) -> str:
+    """How a refund the wallet did not take in is imported: its command, or (its
+    record could not be written) the error that says it was printed."""
+    if refund.get("command"):
+        return words(NEXT, "import_saved_cmd", own(refund["command"]))
+    return own(refund["error"])
+
+
+def _owed_after_quote(record: dict, path: Path, said: _Said, budget: _Budget):
+    """``unconfirmed`` with an ``owed_url``, after the quote: the payment cannot be
+    presented again, so its owed link is asked once.  A receipt there is imported
+    and closes the record; anything else stops with the record open, naming it."""
+    link = door_link(record, said.body["owed_url"])
+    if link is None:
+        raise _open_stop(record, path, said, budget, "status_unread")
+    owed = _get(record, link) if budget.take() else None
+    refund = receipt(owed.body.get("refund")) if owed is not None else None
+    if refund is not None:
+        raise _refund_closes(record, path, said, owed, refund)
+    say("{}.", words(DOOR, "owed_open", (link, time.time()), h=_h(record)))
+    raise _open_stop(record, path, said, budget)
+
+
 def _refund_fields(record: dict, path: Path, said: _Said, budget: _Budget, answered=None):
     """``refund`` and ``refund_owed`` beside ``served`` or ``job``: (refund result or
     None, a stop to raise or None).  A ``refund`` that is not a receipt is never
@@ -445,13 +532,18 @@ def _refund_fields(record: dict, path: Path, said: _Said, budget: _Budget, answe
             result = _take_refund(record, path, said, refund)
     if "refund_owed" in said.body:
         owed = said.body["refund_owed"]
-        redeemed = _redeem_owed(record, path, owed)
-        if redeemed is None and door_link(record, (owed or {}).get("owed_url")
-                                          if isinstance(owed, dict) else None) is None:
+        link = door_link(record, owed.get("owed_url")) if isinstance(owed, dict) else None
+        if link is None:
             return result, _open_stop(record, path, said, budget, "status_unread")
+        redeemed = _redeem_owed(record, link)
         if redeemed is None:
-            say("{}.", words(DOOR, "owed_open", (
-                door_link(record, owed["owed_url"]), time.time()), h=_h(record)))
+            # Not paid when asked: the link is kept in the record (kept on close) and
+            # is in the refund result on the data channel.
+            _keep_routes(record, owed)
+            say("{}.", words(DOOR, "owed_open", (link, time.time()), h=_h(record)))
+            redeemed = {"processed": False, "owed_url": link}
+            if result is not None:
+                result["owed_url"] = link
         result = result or redeemed
     return result, None
 
@@ -466,7 +558,9 @@ def _refund_txid(response) -> str | None:
 
 def _served(record: dict, path: Path, said: _Said, budget: _Budget):
     answer = said.body.get("answer")
-    kept = isinstance(answer, dict) and answer.get("status") == 200 and "body" in answer
+    status = answer.get("status") if isinstance(answer, dict) else None
+    # The door keeps an answer whose status is below 400: it is returned with that status.
+    kept = type(status) is int and 200 <= status < 400 and "body" in answer
     if not kept and said.body.get("answer_kept") is not False:
         raise _open_stop(record, path, said, budget, "status_unread")
     link = None
@@ -486,14 +580,14 @@ def _served(record: dict, path: Path, said: _Said, budget: _Budget):
     if _waiting(refund):
         # The refund waits in the record to be imported: the record stays open.
         if response is None:
-            raise PaymentError(fmt("Payment {}: {}. {}. Saved: {}.", payment._txid(record["txid"]),
+            raise PaymentError(fmt("Payment {}: {}. {}. Saved: {}.{}",
+                                   payment._txid(record["txid"]),
                                    words(DOOR, "served_unkept", (said.body.get("detail") or "",
                                                                  time.time()), h=_h(record)),
-                                   words(NEXT, "import_saved_cmd", own(refund["command"])),
-                                   own(path)))
+                                   _import_line(refund), own(path), _routes(record)))
         return _finish(record, path, said, response, refund)
     if response is None:
-        closed = _close(record, path, "served-not-kept", said)
+        closed = _close(record, path, payment.SERVED_UNKEPT, said)
         h = _h(record)
         then = words(NEXT, "buy_again", h=h)
         if link:                                # the link did not answer: it is named
@@ -506,8 +600,9 @@ def _served(record: dict, path: Path, said: _Said, budget: _Budget):
 
 
 def _waiting(refund) -> bool:
-    """A refund the wallet did not take in, saved in the record with its command."""
-    return refund is not None and not refund.get("accepted") and bool(refund.get("command"))
+    """A refund the wallet did not take in (saved with its command, or printed when
+    its record could not be written): the record stays open."""
+    return refund is not None and refund.get("accepted") is False
 
 
 def _finish(record: dict, path: Path, said: _Said, response, refund):
@@ -525,6 +620,8 @@ def _finish(record: dict, path: Path, said: _Said, response, refund):
                               ask=False)
     if refund is not None and getattr(settled, "refund_result", None) is None:
         settled.refund_result = refund
+    elif refund is not None and "owed_url" in refund:
+        settled.refund_result = {**settled.refund_result, "owed_url": refund["owed_url"]}
     return settled
 
 
@@ -542,12 +639,12 @@ def _read_command(link: str) -> str:
 
 
 def _read_once(record: dict, path: Path, budget: _Budget, link: str):
-    """A delivered job's answer from its poll link, read ONCE: a signed 2xx is the
-    answer; anything else, or no question left, is None."""
+    """A delivered job's answer from its poll link, read ONCE: a signed 200 is the
+    answer (a 202 is not final); anything else, or no question left, is None."""
     if not budget.take():
         return None
     polled = _get(record, link)
-    if polled is None or not 200 <= polled.status < 300:
+    if polled is None or polled.status != 200:
         return None
     return _answered(record, path, polled.status, polled.response.content,
                      {"content-type": "application/json"})
@@ -564,12 +661,12 @@ def _job(record: dict, path: Path, said: _Said, budget: _Budget):
         if link is None:
             raise _open_stop(record, path, said, budget, "status_unread")
     job_id = said.body.get("job_id")
-    if job_id is not None and not (isinstance(job_id, str) and job_id):
+    if not (isinstance(job_id, str) and job_id):
         raise _open_stop(record, path, said, budget, "status_unread")
     refund, stop = _refund_fields(record, path, said, budget)
     if stop is not None:
         raise stop
-    accepted = {"state": "job", **({"job_id": job_id} if job_id else {}),
+    accepted = {"state": "job", "job_id": job_id,
                 **({"poll_url": link} if link else {})}
     if link:
         say("{}.", words(NEXT, "read_job", _read_command(link), h=_h(record)))
@@ -582,15 +679,7 @@ def _refunded(record: dict, path: Path, said: _Said, budget: _Budget):
         refund = receipt(said.body["refund"])
         if refund is None:
             raise _open_stop(record, path, said, budget, "status_unread")
-        result = _take_refund(record, path, said, refund)
-        if not result.get("accepted"):
-            raise PaymentError(fmt("Payment {}: {}. Saved: {}.", payment._txid(record["txid"]),
-                                   words(NEXT, "import_saved_cmd", own(result["command"])),
-                                   own(path)))
-        record["state"] = "refunded"
-        closed = _close(record, path, "refunded", said, said.status)
-        raise PaymentError(fmt("Payment {}: {} Record: {}.", payment._txid(record["txid"]),
-                               payment._money(record), own(closed)))
+        raise _refund_closes(record, path, said, said, refund)
     if said.body.get("receipt_kept") is not False:
         raise _open_stop(record, path, said, budget, "status_unread")
     closed = _close(record, path, "refunded", said, said.status)
