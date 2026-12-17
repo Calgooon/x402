@@ -61,7 +61,7 @@
  ],
  [
   "table",
-  "closed; if the wallet does not accept the refund, kept open with an `import-refund` command and the command exits non-zero"
+  "closed; if the wallet does not accept the refund, kept open with an `import-refund` command, and the command exits non-zero unless it returned the answer beside it"
  ],
  [
   "table",
@@ -437,7 +437,7 @@
  ],
  [
   "table",
-  "closed as `served-not-kept` (`delivered` on the link's answer)"
+  "closed as `served-not-kept` (`delivered` on the link's answer); if the wallet does not take a refund beside it in, kept open as `served-not-kept` with an `import-refund` command, and a plain `pay` stops on it the same way"
  ],
  [
   "table",
@@ -473,7 +473,7 @@
  ],
  [
   "label",
-  "Payment {}: {}. {}. {}. Saved payment: {}.{}{}"
+  "Payment {}: {}. {}. {}. Saved payment: {}.{}"
  ],
  [
   "label",
@@ -489,11 +489,11 @@
  ],
  [
   "label",
-  "Payment {}: {}. {}. Saved: {}.{}"
+  "Payment {}: {}. {}. {}. Saved: {}."
  ],
  [
   "label",
-  "Payment {}: {}. Saved: {}.{}"
+  "Payment {}: {}. Saved: {}."
  ],
  [
   "table",

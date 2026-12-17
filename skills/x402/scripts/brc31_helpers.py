@@ -195,6 +195,8 @@ def main():
             result["refund"] = resp.refund_result
         if hasattr(resp, "payment_state"):
             result["payment"] = resp.payment_state
+        if getattr(resp, "refund_links", None):
+            result["refund_links"] = resp.refund_links
         if resp.signature_verdict != "signed":
             data(result)
             sys.exit(1)
@@ -225,8 +227,10 @@ def main():
         except Exception:
             pass
         data(result)
-        if "refund" in result and not result["refund"].get("accepted"):
-            # A refund the wallet did not take is saved; its import-refund command is printed.
+        from lib.payment import answer_held
+        if result.get("refund", {}).get("accepted") is False and not answer_held(resp):
+            # A refund the wallet did not take is saved; its import-refund command is
+            # printed.  Beside an answer returned the exit is 0: a retry would buy it again.
             sys.exit(1)
 
     elif cmd == "upload":
@@ -273,7 +277,7 @@ def main():
         sys.exit(1)
 
 
-if __name__ == "__main__":
+def run():
     try:
         main()
     except SystemExit:
@@ -282,5 +286,12 @@ if __name__ == "__main__":
         # Emit a clean JSON error instead of a raw traceback so callers
         # (the /x402 skill) can always parse stdout. Common cases: wallet
         # not running, wallet approval timeout, network errors.
-        data({"error": type(e).__name__, "message": str(e)})
+        error = {"error": type(e).__name__, "message": str(e)}
+        if getattr(e, "refund_links", None):
+            error["refund_links"] = e.refund_links
+        data(error)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    run()

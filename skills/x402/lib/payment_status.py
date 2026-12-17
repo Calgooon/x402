@@ -74,7 +74,9 @@ STATUS_ANSWERS = (
      "paid answer; anything else is this row, with the link. Imports a `refund` beside it. "
      "Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, "
      "and asks for no quote",
-     "closed as `served-not-kept` (`delivered` on the link's answer)"),
+     "closed as `served-not-kept` (`delivered` on the link's answer); if the wallet does not "
+     "take a refund beside it in, kept open as `served-not-kept` with an `import-refund` "
+     "command, and a plain `pay` stops on it the same way"),
     ("`job`",
      "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`),"
      " as the paid answer, and says the one command that reads the job: `auth GET` on its "
@@ -326,6 +328,8 @@ def _note(record: dict, said: _Said | None, why: str = "") -> None:
     any route or refund link it named."""
     if said is not None:
         _keep_routes(record, said.body)
+        if isinstance(said.body.get("refund_owed"), dict):
+            _keep_routes(record, said.body["refund_owed"])
     record["door_status"] = {
         "state": str(said.body.get("state"))[:40] if said is not None else None,
         "status": said.status if said is not None else None,
@@ -351,20 +355,13 @@ def _open_stop(record: dict, path: Path, said: _Said | None, budget: _Budget,
     _note(record, said, form)
     unsaved = payment._save_or_name(record, path)
     h = _h(record)
-    return PaymentError(fmt("Payment {}: {}. {}. {}. Saved payment: {}.{}{}",
+    return PaymentError(fmt("Payment {}: {}. {}. {}. Saved payment: {}.{}",
                             payment._txid(record["txid"]),
                             words(DOOR, form, (_door_words(said), time.time()), h=h),
                             words(HELPER, "asked_door", max(1, budget.asked), h=h),
                             words(NEXT, "ask_later",
                                   payment._recovery_command(path, "retry-payment"), h=h),
-                            own(path), unsaved, _routes(record)))
-
-
-def _routes(record: dict) -> str:
-    """How a stop that leaves the record open ends: 1.1.8's line of the routes and
-    refund links the door named, when it named any."""
-    line = payment._door_routes_line(record)
-    return fmt(" {}", line) if line else own("")
+                            own(path), unsaved))
 
 
 def _close(record: dict, path: Path, state: str, said: _Said, status=None) -> Path:
@@ -419,8 +416,9 @@ def settle(record: dict, path: Path):
                 raise _open_stop(record, path, said, budget)
             continue
         state = said.body.get("state")
-        # Every answer names this txid; only the route-absent 404 names none.
-        if said.body.get("txid") != txid and not (said.status == 404 and "txid" not in said.body):
+        # Every answer names this txid; only the route-absent 404 (no `state`) names none.
+        if said.body.get("txid") != txid and not (said.status == 404 and state is None
+                                                  and "txid" not in said.body):
             raise _open_stop(record, path, said, budget, "status_unread")
         if said.status == 404:
             if state is None:
@@ -487,8 +485,8 @@ def _refund_closes(record: dict, path: Path, said: _Said, carried: _Said, refund
     import command.  The stop to raise."""
     result = _take_refund(record, path, carried, refund)
     if not result.get("accepted"):
-        return PaymentError(fmt("Payment {}: {}. Saved: {}.{}", payment._txid(record["txid"]),
-                                _import_line(result), own(path), _routes(record)))
+        return PaymentError(fmt("Payment {}: {}. Saved: {}.", payment._txid(record["txid"]),
+                                _import_line(result), own(path)))
     record["state"] = "refunded"
     closed = _close(record, path, "refunded", said, carried.status)
     return PaymentError(fmt("Payment {}: {} Record: {}.", payment._txid(record["txid"]),
@@ -580,11 +578,17 @@ def _served(record: dict, path: Path, said: _Said, budget: _Budget):
     if _waiting(refund):
         # The refund waits in the record to be imported: the record stays open.
         if response is None:
-            raise PaymentError(fmt("Payment {}: {}. {}. Saved: {}.{}",
+            # Served, with no copy kept: the record stays open for the import, in the
+            # closed kind's state, so a plain `pay` stops on it as on the closed one.
+            record["state"] = payment.SERVED_UNKEPT
+            _note(record, said)
+            payment._save_or_name(record, path)
+            raise PaymentError(fmt("Payment {}: {}. {}. {}. Saved: {}.",
                                    payment._txid(record["txid"]),
                                    words(DOOR, "served_unkept", (said.body.get("detail") or "",
                                                                  time.time()), h=_h(record)),
-                                   _import_line(refund), own(path), _routes(record)))
+                                   _import_line(refund), words(NEXT, "buy_again", h=_h(record)),
+                                   own(path)))
         return _finish(record, path, said, response, refund)
     if response is None:
         closed = _close(record, path, payment.SERVED_UNKEPT, said)
