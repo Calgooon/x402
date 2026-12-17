@@ -431,12 +431,15 @@ def cmd_upload(args):
             pay_again=args.pay_again,
         )
     except UploadError as e:
-        print_err("{}", e)
+        print_stop(e)
         return 1
 
     data(result)
     if result.get("publicURL"):
         say("Public URL: {}", result["publicURL"])
+    refund = result.get("refund")
+    if refund and refund.get("accepted") is False:
+        print_err("{}", _import_saved(refund))   # beside the upload's answer, the exit is 0
     return 0
 
 

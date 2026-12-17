@@ -73,10 +73,12 @@ STATUS_ANSWERS = (
      "For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the "
      "paid answer; anything else is this row, with the link. Imports a `refund` beside it. "
      "Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, "
-     "and asks for no quote",
+     "and asks for no quote; that stop lasts as long as the closed record is kept (30 days, "
+     "then pruned)",
      "closed as `served-not-kept` (`delivered` on the link's answer); if the wallet does not "
      "take a refund beside it in, kept open as `served-not-kept` with an `import-refund` "
-     "command, and a plain `pay` stops on it the same way"),
+     "command, and a plain `pay` stops on it the same way, with no time limit, until that "
+     "refund is imported or `--pay-again` buys the request again"),
     ("`job`",
      "Returns what the lost answer was, the job's acceptance (`state`, `job_id`, `poll_url`),"
      " as the paid answer, and says the one command that reads the job: `auth GET` on its "

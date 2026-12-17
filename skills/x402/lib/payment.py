@@ -1035,19 +1035,29 @@ def _carry(ending, record: dict | None) -> None:
     if isinstance(ending, PaymentError):
         said = ending.args[0] if len(ending.args) == 1 else str(ending)
         if str(line) not in str(said):
-            ending.args = (fmt("{} {}", said if isinstance(said, own) else own(str(said)),
-                               line),)
+            said = str(said).rstrip()
+            ending.args = (fmt("{}{} {}", own(said), own(_stop_mark(said)), line),)
     elif isinstance(getattr(ending, "payment_state", None), dict):
         said = ending.payment_state.get("message") or ""
         if str(line) not in said:
-            ending.payment_state["message"] = str(fmt("{} {}", own(said), line)).strip()
+            said = said.rstrip()
+            ending.payment_state["message"] = str(fmt("{}{} {}", own(said),
+                                                      own(_stop_mark(said)), line)).strip()
+
+
+def _stop_mark(said: str) -> str:
+    """The full stop a message needs before another sentence follows it."""
+    said = said.rstrip()
+    return "." if said and said[-1] not in ".!?" else ""
 
 
 def answer_held(response) -> bool:
-    """The buyer holds the paid answer (or a job's acceptance): signed, below 400.  An
-    ending that returned it exits 0 whatever is owed or waits beside it (README, "Every
-    ending"): a non-zero exit would invite a caller to buy it again."""
-    return (getattr(response, "signature_verdict", None) == "signed"
+    """The buyer holds the PAID answer (or a job's acceptance): a payment was made for it
+    (its state is attached), signed, below 400.  An ending that returned it exits 0
+    whatever is owed or waits beside it (README, "Every ending"): a non-zero exit would
+    invite a caller to buy it again.  A free read exits as 1.1.8 does."""
+    return (isinstance(getattr(response, "payment_state", None), dict)
+            and getattr(response, "signature_verdict", None) == "signed"
             and response.status_code < 400)
 
 
@@ -2873,6 +2883,9 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
         record = _noted(json.loads(path.read_text()))
     else:                                   # renamed by its txid, or closed, since printed
         path, record = _current_record(path, {"request_id": path.stem})
+    if record.get("identity_key") not in (None, get_identity_key()):
+        _ENDING_RECORD[0] = None        # another identity's record: none of its links
+        raise PaymentError("Use the wallet identity that created this payment to retry it.")
     if record.get("closed_at") is not None:
         raise PaymentError(fmt("Record {} is closed ({}): nothing to present. {}", own(path),
                                checked(record.get("state"), RECORD_STATES), _money(record)))

@@ -79,36 +79,57 @@ def process_refund(refund):
     return result
 
 
-def _taken_dir():
-    """Where this helper notes each refund txid its wallet took in: one empty file each,
-    so a receipt a door replays later is not imported again."""
+def _identity() -> str | None:
+    """The identity key of the wallet this process talks to, or None when it cannot be read."""
+    try:
+        from lib.metanet import get_identity_key
+        key = get_identity_key()
+    except Exception:
+        return None
+    return key if isinstance(key, str) and key else None
+
+
+def _taken_dir(identity: str):
+    """Where this helper notes each refund txid the wallet of ``identity`` took in: one
+    empty file each, in a folder of that identity's own (named as its sessions are, by a
+    digest), so a receipt a door replays later is not imported again by that wallet."""
+    import hashlib
     from lib import payment
-    return payment.PENDING_DIR.parent / "refunds"
+    tag = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return payment.PENDING_DIR.parent / "refunds" / tag
 
 
 def refund_taken(txid) -> bool:
-    """This helper's wallet already took in refund ``txid`` (noted when it did, or a
-    saved refund record imported by hand)."""
+    """This wallet identity already took in refund ``txid`` (noted when it did, or a
+    saved refund record of this identity imported by hand).  An identity that cannot
+    be read has taken nothing in: no refund is skipped on a guess."""
     from lib import payment
-    if not payment.valid_txid(txid):
+    identity = _identity()
+    if identity is None or not payment.valid_txid(txid):
         return False
     try:
-        if (_taken_dir() / txid.lower()).exists():
+        if (_taken_dir(identity) / txid.lower()).exists():
             return True
         import json
         saved = payment.PENDING_DIR / f"refund-{txid}.json"
-        return saved.is_file() and bool(json.loads(saved.read_text()).get("refund_imported"))
+        if not saved.is_file():
+            return False
+        record = json.loads(saved.read_text())
+        return (isinstance(record, dict) and record.get("identity_key") == identity
+                and bool(record.get("refund_imported")))
     except (OSError, ValueError):
         return False
 
 
 def _mark_taken(txid) -> None:
     from lib import payment
-    if not payment.valid_txid(txid):
-        return
-    folder = _taken_dir()
+    identity = _identity()
+    if identity is None or not payment.valid_txid(txid):
+        return              # unnoted: a later replay is offered to the wallet again
+    folder = _taken_dir(identity)
     try:
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder.mkdir(exist_ok=True, mode=0o700)
         os.close(os.open(folder / txid.lower(), os.O_CREAT | os.O_WRONLY, 0o600))
     except OSError:
         pass        # unnoted: a later replay is offered to the wallet again, which merges it
