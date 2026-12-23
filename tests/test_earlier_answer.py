@@ -43,6 +43,8 @@ AXES = {
     "undelivered": (False, True),
     "bought_again": (False, True),
     "closed": (False, True),
+    # A paid upload's place for its file, the file not known stored (slot_of).
+    "slot": (None, "live", "expired"),
     "clock": ("open", "at-end", "grace", "grace-end", "late"),
     "now": (payment.LISTS_SENT, payment.LISTS_UNSENT, payment.LISTS_NOTHING,
             payment.LISTS_UNKNOWN),
@@ -109,6 +111,10 @@ IMPOSSIBLE = [
      lambda f: f["state"] == UNKEPT and (f["payment"] or f["wallet"] is not None
                                          or f["call"] is not None or f["refund"] is not None
                                          or f["undelivered"] or not f["sends"])),
+    ("a place for an upload's file on a record that holds no paid answer: _keep_slot writes it "
+     "only from one, which closes the record or saves the refund in it",
+     lambda f: f["slot"] and not (f["state"] in ("delivered", "refunded") and f["closed"]
+                                  or f["refund"] and f["state"] == "presenting")),
 ]
 
 # --- the table, written by hand from the rule; the first row that matches answers ---
@@ -130,6 +136,9 @@ TABLE = [
     ("Closed as `served-not-kept` (the door served the payment and keeps no copy of the "
      "answer), not bought again on purpose", STOP,
      lambda f: f["state"] == UNKEPT and not f["bought_again"]),
+    ("An `upload` paid for and answered with a place for its file, the file not known to be "
+     "stored, that place not expired, not bought again on purpose", RESUME,
+     lambda f: f["slot"] == "live" and not f["bought_again"]),
     ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
      lambda f: f["closed"] or f["bought_again"]),
     ("Served: a saved refund (imported or not)", IGNORE,
@@ -178,7 +187,7 @@ TABLE = [
      "and the wallet cannot be asked now", STOP,
      lambda f: True),
 ]
-CLOSES = TABLE[13][0]          # the row whose record is closed as no-payment-found
+CLOSES = TABLE[14][0]          # the row whose record is closed as no-payment-found
 
 
 def _expected(f):
@@ -217,6 +226,9 @@ def _build(f) -> dict:
         record["bought_again_at"] = EXP - 5
     if f["closed"]:
         record["closed_at"] = EXP - 5
+    if f["slot"]:
+        record["upload"] = {"uploadURL": "https://storage.test/b/k", "expires_at":
+                            EXP * 9 if f["slot"] == "live" else EXP - 200}
     return record
 
 
@@ -270,7 +282,7 @@ def _features(record: dict, clock: str, now: str) -> dict:
         "refund": None if response is None else "imported" if record.get(
             "refund_imported") else "saved",
         "undelivered": "UNDELIVERED" in record, "bought_again": "bought_again_at" in record,
-        "closed": "closed_at" in record, "clock": clock, "now": now,
+        "closed": "closed_at" in record, "slot": None, "clock": clock, "now": now,
     }
 
 

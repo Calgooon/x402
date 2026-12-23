@@ -505,7 +505,7 @@ def test_an_upload_whose_put_fails_says_the_payment_was_presented_and_what_to_do
     small.write_bytes(b"hello")
     b.pay_argv = ["upload", str(small), "https://" + HOST]
     code, out = b.step(b.pay_argv, P("helper.paying wallet.answered helper.presented "
-                                      "door.delivered next.ignore"), then=False)
+                                      "door.delivered next.slot next.send_file"), then=False)
     assert code == 1 and len(b.actions) == 1
     assert "PUT to storage failed: HTTP 500: \"he said 'pay again'" in out
     assert out.index("PUT to storage failed") < out.index("This helper presented it")

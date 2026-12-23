@@ -42,6 +42,10 @@ STATE_OF_DOOR = {"expired": "expired-unclaimed", "expired-after": "expired-after
 ROUTE = "https://door.example.test/status/1"
 
 
+NO_SLOT = History("made", txid=TXID, sends=1, door="delivered", door_at=DOOR_AT, said="no slot",
+                  sats=5, host="door.example.test", expires_at=EXP, made_at=MADE_AT)
+
+
 def _histories():
     """Every history a record can hold."""
     base = dict(sats=5, host="door.example.test", expires_at=EXP, made_at=MADE_AT)
@@ -69,6 +73,12 @@ def _histories():
                       status="sending" if found else None, seen_at=SEEN_AT if found else None,
                       lost=door in ("replayed-lost", "expired-after") and sends == 1,
                       routes=routes, **base)
+    # A paid upload whose file is not known stored: its place live, expired, never named.
+    for door, slot_until in itertools.product(("delivered", "refunded", "refund-saved"),
+                                              (EXP + 604_000, EXP - 100, None)):
+        yield History("made", txid=TXID, sends=1, door=door, door_at=DOOR_AT, said="HTTP 200",
+                      slot_until=slot_until, **base)
+    yield NO_SLOT
 
 
 UNREACHABLE = [
@@ -101,6 +111,11 @@ def _record_of(h: History) -> dict:
             record.update(closed_at=h.door_at, terminal_at=None)
         if h.door == "refund-saved":
             record["response"] = {"status": 500}
+        if h.said == "no slot":
+            record["upload"] = {"file": "/f"}
+        elif h.said == "HTTP 200":
+            record["upload"] = {"file": "/f", "uploadURL": "https://storage.example.test/b/k",
+                                "expires_at": h.slot_until}
         if h.found:
             record.update(wallet_answer="found", wallet_status=h.status,
                           wallet_seen_at=h.seen_at, transaction_source="source.example.test")
@@ -136,6 +151,8 @@ def _said(h, look, clock):
 # A STOP whose record holds no payment, and what it says to do instead.
 DO_FOR_STOP = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent"}
 STOP_WITHOUT_PAYMENT = set(DO_FOR_STOP)
+# A paid upload whose file is not known stored: what to do with the file.
+DO_FOR_SLOT = {"slot": "slot", "slot-expired": "slot_expired", "no-slot": "no_slot"}
 
 
 def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
@@ -189,14 +206,15 @@ def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
         out.add((WALLET, "only_failed" if look == LOOK_FAILED else "none"))
     # IF: a record pay passes over that may hold a payment, or a stop with a payment
     # in its record; never one the door delivered or refunded.
-    if ((answer == payment.IGNORE and reason not in ("served", "saved-refund") and (
+    if ((answer == payment.IGNORE and reason not in ("served", "saved-refund", *DO_FOR_SLOT) and (
             h.kind != "none" or h.call == "no-answer" or look == LOOK_FAILED))
             or (answer == payment.STOP and reason not in STOP_WITHOUT_PAYMENT)) \
             and h.door not in ("delivered", "refunded"):
         out.add((COND, "network"))
     # DO: the verdict's instruction (a STOP's by its reason), and the extras that
     # follow from the same state.
-    out.add((NEXT, DO_FOR_STOP.get(reason, "stop") if answer == payment.STOP
+    out.add((NEXT, DO_FOR_SLOT[reason] if reason in DO_FOR_SLOT
+             else DO_FOR_STOP.get(reason, "stop") if answer == payment.STOP
              else NEXT_FOR[answer]))
     if answer == payment.STOP and h.routes:
         out.add((NEXT, "routes"))
@@ -206,7 +224,7 @@ def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
         out.add((NEXT, "retry"))
     if answer == payment.STOP and h.kind == "made" and h.door == "expired":
         out.add((NEXT, "import"))
-    if reason == "saved-refund":
+    if reason == "saved-refund" or (reason in DO_FOR_SLOT and h.door == "refund-saved"):
         out.add((NEXT, "import_saved"))
     return out
 
@@ -239,7 +257,11 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "not_known", "owed_open", "asked_door", "ask_later", "buy_again",
               "read_job", "served_unkept_on", "status_wait", "another_asking",
               # How a paid answer whose first copy did not arrive was got (_say_recovered).
-              "recovered_again", "recovered_kept", "recovered_asked"}
+              "recovered_again", "recovered_kept", "recovered_asked",
+              # A refund beside a final word, and a paid upload's file.
+              "refund_taken", "refund_share", "share_whole", "share_less",
+              "share_more", "share_unknown", "slot_resumed",
+              "unread", "send_file"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
@@ -257,7 +279,8 @@ def test_the_instruction_printed_is_what_pay_would_do_next(h, look, clock):
     h, said = _said(h, look, clock)
     answer, _ = _verdict(h, look, clock)
     verdict = _verdict(h, look, clock)
-    verdicts = set(NEXT_FOR.values()) | set(payment.STOP_FOR.values())
+    verdicts = set(NEXT_FOR.values()) | set(payment.STOP_FOR.values()) | set(
+        payment.SLOT_FOR.values())
     dos = [form for _, tag, form in said.parts if tag == NEXT and form in verdicts]
     assert dos == [payment.next_form(verdict)], (dos, answer, said.text)
     assert (answer == payment.STOP) == dos[0].startswith("stop"), (dos, answer)

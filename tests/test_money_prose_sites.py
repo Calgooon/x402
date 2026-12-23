@@ -93,7 +93,7 @@ def test_the_scan_knows_the_words_a_money_sentence_can_hide_behind(sentence):
     and its kin fail it."""
     path = SKILL / "lib" / "upload.py"
     source = path.read_text()
-    site = 'return fmt("{}. {} Record: {}."'
+    site = 'error = UploadError(fmt("{}. {} Record: {}."'
     assert site in source
     scratch = source.replace(site, site[:-1] + f' {sentence}"', 1)
     assert any(sentence in line for line in _outside(path, scratch))

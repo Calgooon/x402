@@ -117,6 +117,14 @@
  ],
  [
   "label",
+  "Payment {}: {}{} Record: {}."
+ ],
+ [
+  "label",
+  "Payment {}: {}{}. Saved: {}."
+ ],
+ [
+  "label",
   " sats"
  ],
  [
@@ -449,10 +457,6 @@
  ],
  [
   "table",
-  "Imports `refund` (the receipt; one this wallet identity already took in is not asked again); with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt"
- ],
- [
-  "table",
   "closed as `refunded`; if the wallet does not take the refund in, kept open with an `import-refund` command"
  ],
  [
@@ -485,15 +489,7 @@
  ],
  [
   "label",
-  "Payment {}: {} Record: {}."
- ],
- [
-  "label",
   "Payment {}: {}. {}. {}. Saved: {}."
- ],
- [
-  "label",
-  "Payment {}: {}. Saved: {}."
  ],
  [
   "table",
@@ -517,10 +513,6 @@
  ],
  [
   "table",
-  "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the paid answer; anything else is this row, with the link. Imports a `refund` beside it. Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, and asks for no quote; that stop lasts as long as the closed record is kept (30 days, then pruned)"
- ],
- [
-  "table",
   "Stops with the last answer, the `retry-payment` command that asks again later, and any route or refund link the door named"
  ],
  [
@@ -530,5 +522,13 @@
  [
   "log",
   "Refund txid=%s was taken in before: the wallet is not asked again"
+ ],
+ [
+  "table",
+  "Imports `refund` (the receipt; one this wallet identity already took in is not asked again); with `refund_share: \"not_known\"` beside it, says how many satoshis came back, that the door could not say it was the whole payment, and which it is by what the record says was paid; with `receipt_kept: false`, says the door refunded this payment and no longer keeps the receipt"
+ ],
+ [
+  "table",
+  "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the paid answer; anything else is this row, with the link. Imports a `refund` beside it (what came back of a payment charged on usage) and says how many satoshis. Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, and asks for no quote; that stop lasts as long as the closed record is kept (30 days, then pruned)"
  ]
 ]
