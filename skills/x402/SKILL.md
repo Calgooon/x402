@@ -49,7 +49,7 @@ All operations use the helper script bundled with this skill. All commands outpu
 | `python3 ./scripts/brc31_helpers.py retry-payment <saved-file>` | Present a saved payment again, or one the wallet made after its answer was lost, with the original wallet; never a new payment |
 | `python3 ./scripts/brc31_helpers.py import-refund <saved-file>` | Import a saved refund without resending the payment |
 | `python3 ./scripts/brc31_helpers.py upload <file> <name_or_url> [retention_min] [--public-base URL]` | UHRP file upload: pays `/upload`, PUTs the bytes, returns the public URL |
-| `python3 ./scripts/brc31_helpers.py retry-upload <record>` | Sends a paid upload's file again to the place its payment bought; never pays |
+| `python3 ./scripts/brc31_helpers.py retry-upload <record>` | Sends a paid upload's file again to the place its payment bought, or gives a stored file's result; never pays |
 | `python3 ./scripts/brc31_helpers.py identity` | Get wallet's 66-char hex identity key |
 | `python3 ./scripts/brc31_helpers.py execute-action <json>` | Execute a pending action template (broadcasts inscription tx after user confirms) |
 | `python3 ./scripts/brc31_helpers.py session <base_url>` | Inspect the current wallet's cached session |
@@ -105,12 +105,14 @@ its full API URL and `--public-base https://your-public-files-domain`.
 
 - `retention_min` is the hosting duration in minutes (default `525600` = 1 year).
 - Content-Type is guessed from the file extension so the file renders in a browser.
-- Returns JSON with `publicURL`, `objectKey`, `amountSats`, and `verified`.
+- Returns JSON with `publicURL`, `objectKey`, `amountSats`, `hostedUntil` (when the
+  hosting paid for ends), and `verified`.
 - **If it stops after the payment** (the connection to storage dropped, storage
   refused the file), do NOT use `--pay-again`: run the `command` under `upload`
   in the JSON (`retry-upload <record>`). It sends the file to the place already
-  paid for and never pays. If `command` is null, nothing can be sent again: tell
-  the user what the message says; a new `upload` is a new purchase, theirs to decide.
+  paid for, or gives the result of a file already stored, and never pays. If
+  `command` is null, nothing can be sent again: tell the user what the message says;
+  buying another place is theirs to decide.
 - **Heavy-wallet caveat:** `/upload` payment rides in the request header.
   If the paying wallet funds from coins with large proof BEEFs, the payment
   can exceed a GCS-fronted server's ~8KB header cap and return **413**. The

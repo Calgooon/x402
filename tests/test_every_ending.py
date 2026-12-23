@@ -152,9 +152,13 @@ ROWS = {
         covers="guard: an open record asked again", first=_first_open,
         status=lambda o: [answer(503, _with(OWED_503, o), headers=SLOW)] * 30),
 }
-# The endings only `upload` has: the payment was answered, and the file did not arrive.
-# ``put``: what storage does; ``place``: what the paid answer says of the file's place.
+# The endings only `upload` has, once the payment was answered.  ``put``: what storage
+# does; ``place``: what the paid answer says of the file's place; ``get``: what a GET of an
+# address answers; ``ends``: how it ends (UPLOAD_ENDS).
 SLOT = "https://storage.example.test/bucket/cdn/id1"
+SIGNED = "5ec7e7"                               # the signature of every place, never said
+LIVE = SLOT + "?X-Amz-Signature=" + SIGNED
+EXPIRED = LIVE + "&X-Amz-Date=19700101T000000Z&X-Amz-Expires=60"
 UPLOAD_ROWS = {
     f"upload: {name}": dict(covers="upload", status=lambda o: [answer(200, _with(SERVED, o))],
                             **spec)
@@ -163,10 +167,21 @@ UPLOAD_ROWS = {
         "storage does not answer in time": dict(put=requests.Timeout("timed out")),
         "interrupted while sending": dict(put=KeyboardInterrupt()),
         "storage refuses the file": dict(put=503),
-        "the answer names no place": dict(place={"status": "success"}),
-        "the answer is no object": dict(place="stored"),
-        "the place has expired": dict(put=403, place={
-            "uploadURL": SLOT + "?X-Amz-Date=19700101T000000Z&X-Amz-Expires=60"}),
+        "storage names another address": dict(put=302),
+        "the answer names no place": dict(place={"status": "success"}, ends="no place"),
+        "the answer is no object": dict(place="stored", ends="no place"),
+        "the place has expired": dict(put=403, place={"uploadURL": EXPIRED}, ends="expired"),
+        "the hosting paid for has ended": dict(put=403, ends="expired", place={
+            "uploadURL": LIVE, "requiredHeaders": {
+                "x-amz-meta-custom-time": "1970-01-01T00:10:00.000Z"}}),
+        "the place has expired, the file there": dict(
+            put=requests.Timeout("timed out"), place={"uploadURL": EXPIRED}, get={SLOT: 200},
+            ends="given"),
+        "interrupted reading the manifest": dict(
+            get={SERVER + "/.well-known/x402-info": KeyboardInterrupt()}, ends="interrupted"),
+        "interrupted checking the address": dict(get={SLOT: KeyboardInterrupt()},
+                                                 ends="interrupted"),
+        "stored": dict(get={SLOT: 200}, ends="given"),
     }.items()}
 ROWS.update(UPLOAD_ROWS)
 GUARD_STOPS = ("guard: served-not-kept", "guard: an open record asked again")
@@ -176,6 +191,20 @@ ANSWERED = (0, True, "closed delivered", "pays")
 OPEN = (1, False, "open presenting", "no payment")
 UNKEPT_STOP = (1, False, "closed served-not-kept", "no payment")
 AS_1_1_8 = (1, False, "open replayed-unconfirmed", "no payment")
+UPLOAD_ENDS = {
+    # The place lives: the next plain `upload` sends the file there.
+    "live": (1, False, "closed delivered", "no payment"),
+    # The paid answer named none: the next plain `upload` stops.
+    "no place": (1, False, "closed delivered", "no payment"),
+    # It has expired: the next one is a purchase, and the ending has said so beside the
+    # payment already made.
+    "expired": (1, False, "closed delivered", "pays"),
+    # The file is stored and the run was stopped before its whole result: the next one
+    # gives it.
+    "interrupted": (0, True, "closed delivered", "no payment"),
+    # The result was given: the next one is a purchase, as of any answer.
+    "given": ANSWERED,
+}
 EXPECTED = {
     "served with answer": ANSWERED, "served, not kept": UNKEPT_STOP, "job": ANSWERED,
     "unconfirmed": ANSWERED, "refunded": (1, False, "closed refunded", "pays"),
@@ -183,10 +212,7 @@ EXPECTED = {
     "not_known twice": AS_1_1_8, "route absent": AS_1_1_8, "no signed answer": OPEN,
     "unknown state": OPEN, "bounds run out": OPEN, "guard: served, not kept": UNKEPT_STOP,
     "guard: open, asked again, answered": ANSWERED, "guard: open, asked again, runs out": OPEN,
-    # The file's place lives: the next plain `upload` sends it there.  None does: the next
-    # one is a purchase, and the ending has said so beside the payment already made.
-    **{row: (1, False, "closed delivered", "pays" if "place" in spec else "no payment")
-       for row, spec in UPLOAD_ROWS.items()},
+    **{row: UPLOAD_ENDS[spec.get("ends", "live")] for row, spec in UPLOAD_ROWS.items()},
 }
 OWED_VARIANTS = ("none", "paid", "unpaid")
 # The door's first answer on the run under test, before the 409: not final, and naming a
@@ -222,7 +248,7 @@ GUARD_ROWS = {row for row, spec in ROWS.items() if "first" in spec}
 # (no link to PUT the file to), so nothing is returned and the stop says the payment was
 # delivered, as 1.1.8 says of any paid /upload answer it cannot use: (exit, answered,
 # record, next).  Every other row ends as `pay` does.
-UPLOAD = {"job": (1, False, "closed delivered", "pays")}
+UPLOAD = {"job": UPLOAD_ENDS["no place"]}
 
 
 def _commands():
@@ -332,8 +358,7 @@ def _next_plain_pay(door) -> str:
     return "pays" if len(door.actions) > before else "no payment"
 
 
-UPLOADED = {"uploadURL": "https://storage.example.test/bucket/cdn/id1", "requiredHeaders": {},
-            "amount": 5}
+UPLOADED = {"uploadURL": LIVE, "requiredHeaders": {}, "amount": 5}
 
 
 class _AsUpload(list):
@@ -348,6 +373,26 @@ class _AsUpload(list):
         elif isinstance(body, dict) and isinstance(body.get("answer"), dict):
             body = dict(body, answer={"body": self.place, "status": 200})
         return status, body, signed, extra
+
+
+def _addresses(monkeypatch, outcomes: dict) -> None:
+    """What a GET of each address answers (an error raised, or a status) once the file
+    has been sent; until then, and for any other address, the door's fixture answers."""
+    from conftest import FakeResponse
+    door_get, storage_put, sent = requests.get, requests.put, []
+
+    def put(url, **kwargs):
+        sent.append(url)
+        return storage_put(url, **kwargs)
+    monkeypatch.setattr(requests, "put", put)
+
+    def get(url, **kwargs):
+        if not sent or url not in outcomes:
+            return door_get(url, **kwargs)
+        if isinstance(outcomes[url], BaseException):
+            raise outcomes[url]
+        return FakeResponse(outcomes[url])
+    monkeypatch.setattr(requests, "get", get)
 
 
 def _storage(monkeypatch, outcome) -> None:
@@ -415,20 +460,25 @@ def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase
     if row in UPLOAD_ROWS:
         door.status.place = spec.get("place", UPLOADED)
         _storage(monkeypatch, spec.get("put", 200))
+        _addresses(monkeypatch, spec.get("get", {}))
     capsys.readouterr()
     code = _main(monkeypatch, entry, *argv)
     captured = capsys.readouterr()
     seen = _ending(entry, code, captured.out, captured.err)
     where, kept = _record()
-    if row in UPLOAD_ROWS:
+    if command == "upload":
+        assert SIGNED not in captured.out + captured.err    # the place's signature
+    if row in UPLOAD_ROWS and spec.get("ends") != "given":
         # The payment, its record and the next step, on stdout and in the message.
         record = str(payment.PENDING_DIR.parent / "closed" / f"{TXID}.json")
         resend = None if "place" in spec else str(
             payment._recovery_command(record, "retry-upload"))
+        last_word = {"no place": "--pay-again", "expired": "a new `upload` is a new purchase"}
         (named,) = [d["upload"] for d in _documents(captured.out) if "upload" in d]
         assert named == {"record": record, "command": resend}
-        assert f"payment {TXID}" in seen["message"] and record in seen["message"]
-        assert (resend or "a new `upload` is a new purchase") in seen["message"]
+        assert record in seen["message"]
+        assert f"payment {TXID}" in seen["message"] or spec.get("ends") == "interrupted"
+        assert (resend or last_word[spec["ends"]]) in seen["message"]
         _storage(monkeypatch, 200)
     then = _next_plain_pay(door)
     facts = (command, row, owed, entry, seen["exit"], seen["answered"], where, then)

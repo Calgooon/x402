@@ -44,6 +44,7 @@ ROUTE = "https://door.example.test/status/1"
 
 NO_SLOT = History("made", txid=TXID, sends=1, door="delivered", door_at=DOOR_AT, said="no slot",
                   sats=5, host="door.example.test", expires_at=EXP, made_at=MADE_AT)
+STORED = NO_SLOT._replace(said="stored", slot_until=EXP * 9)
 
 
 def _histories():
@@ -79,6 +80,7 @@ def _histories():
         yield History("made", txid=TXID, sends=1, door=door, door_at=DOOR_AT, said="HTTP 200",
                       slot_until=slot_until, **base)
     yield NO_SLOT
+    yield STORED
 
 
 UNREACHABLE = [
@@ -113,6 +115,8 @@ def _record_of(h: History) -> dict:
             record["response"] = {"status": 500}
         if h.said == "no slot":
             record["upload"] = {"file": "/f"}
+        elif h.said == "stored":
+            record["upload"] = {"stored_at": MADE_AT, "hosted_until": h.slot_until}
         elif h.said == "HTTP 200":
             record["upload"] = {"file": "/f", "uploadURL": "https://storage.example.test/b/k",
                                 "expires_at": h.slot_until}
@@ -151,8 +155,8 @@ def _said(h, look, clock):
 # A STOP whose record holds no payment, and what it says to do instead.
 DO_FOR_STOP = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent"}
 STOP_WITHOUT_PAYMENT = set(DO_FOR_STOP)
-# A paid upload whose file is not known stored: what to do with the file.
-DO_FOR_SLOT = {"slot": "slot", "slot-expired": "slot_expired", "no-slot": "no_slot"}
+# A paid upload whose result has not been given: what to do.
+DO_FOR_SLOT = {"slot": "slot", "stored": "stored", "slot-expired": "slot_expired", "no-slot": "no_slot"}
 
 
 def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
@@ -261,7 +265,7 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               # A refund beside a final word, and a paid upload's file.
               "refund_taken", "refund_share", "share_whole", "share_less",
               "share_more", "share_unknown", "slot_resumed",
-              "unread", "send_file"}
+              "stored_resumed", "unread", "send_file", "read_result"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
@@ -283,7 +287,8 @@ def test_the_instruction_printed_is_what_pay_would_do_next(h, look, clock):
         payment.SLOT_FOR.values())
     dos = [form for _, tag, form in said.parts if tag == NEXT and form in verdicts]
     assert dos == [payment.next_form(verdict)], (dos, answer, said.text)
-    assert (answer == payment.STOP) == dos[0].startswith("stop"), (dos, answer)
+    assert (answer == payment.STOP) == (dos[0].startswith("stop") or dos == ["no_slot"]), (
+        dos, answer)
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)

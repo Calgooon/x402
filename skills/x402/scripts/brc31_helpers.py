@@ -19,7 +19,7 @@ Usage:
   brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL] [--pay-again]
                                                    UHRP file upload (pay /upload + PUT + public URL)
   brc31_helpers.py retry-upload <saved-file>       Send a paid upload's file again to the place its
-                                                   payment bought; never pays
+                                                   payment bought, or give its result; never pays
   brc31_helpers.py execute-action <json>           Execute a pending action template (broadcasts tx)
 """
 import sys
@@ -51,7 +51,7 @@ from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
 from lib.payment import paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
-from lib.upload import do_upload, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
+from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
 from lib.channels import data, install, own, say
 
@@ -255,9 +255,12 @@ def main():
         result = do_upload(file_path, server, retention_minutes=retention, public_base=public_base,
                            pay_again=pay_again)
         data(result)
+        given(result)
 
     elif cmd == "retry-upload":
-        data(retry_upload(sys.argv[2]))
+        result = retry_upload(sys.argv[2])
+        data(result)
+        given(result)
 
     elif cmd == "execute-action":
         action_json = sys.argv[2]
