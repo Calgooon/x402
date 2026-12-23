@@ -720,8 +720,8 @@ CLOSED_KEEPS = (
     # A paid upload's file and the place its answer named for it (1.1.9, _keep_slot).
     "upload",
 )
-# What a record closed as served-not-kept, or as a paid upload whose file is not known
-# stored, keeps besides: who paid for which request (a digest, never the body), so a
+# What a record closed as served-not-kept, or as a paid upload whose result has not been
+# given (slot_of), keeps besides: who paid for which request (a digest, never the body), so a
 # plain run of that request still finds it (_same_request).
 UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
@@ -1040,9 +1040,35 @@ def _slot_expires(url: str) -> float | None:
     return None
 
 
-def upload_slot(parsed) -> dict | None:
-    """The place a paid /upload's answer names for the file: its address, the headers
-    its signature needs, the price, and when it expires.  None when it names none."""
+# The storage protocol's statement of the hosting's end: a header the file is sent with,
+# an ISO 8601 time this many seconds past that end (POST /upload, "customTime").
+HOSTING_HEADERS = ("x-amz-meta-custom-time", "x-goog-custom-time")
+HOSTING_BUFFER = 300
+
+
+def _hosting_ends(facts: dict, headers: dict) -> float | None:
+    """When the hosting an upload paid for ends: what the door's answer states, else the
+    minutes bought, counted from the payment.  None: at no time a calendar holds."""
+    for key, value in headers.items():
+        stated = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z", value)
+        if key.lower() in HOSTING_HEADERS and stated:
+            try:
+                return float(calendar.timegm(time.strptime(
+                    stated[1], "%Y-%m-%dT%H:%M:%S")) - HOSTING_BUFFER)
+            except ValueError:
+                pass
+    try:
+        ends = float(facts["paid_at"] + facts["retention_minutes"] * 60)
+        time.gmtime(ends)
+        return ends
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def upload_slot(parsed, facts: dict) -> dict | None:
+    """The place a paid /upload's answer names for the file, joined to the upload's
+    ``facts``: its address, the headers its signature needs, the price, when the address
+    expires and when the hosting ends.  None when it names none."""
     from urllib.parse import urlsplit
     url = parsed.get("uploadURL") if isinstance(parsed, dict) else None
     try:
@@ -1053,63 +1079,108 @@ def upload_slot(parsed) -> dict | None:
     except ValueError:
         return None
     headers = parsed.get("requiredHeaders")
-    return {"uploadURL": url, "amount": parsed.get("amount"), "expires_at": expires_at,
-            "requiredHeaders": {key: str(value) for key, value in headers.items()}
-            if isinstance(headers, dict) else {}}
+    headers = ({key: str(value) for key, value in headers.items()}
+               if isinstance(headers, dict) else {})
+    return {**facts, "uploadURL": url, "amount": parsed.get("amount"), "expires_at": expires_at,
+            "hosted_until": _hosting_ends(facts, headers), "requiredHeaders": headers}
 
 
 def _keep_slot(record: dict, parsed) -> None:
     """A paid upload's answer: the place it names joins the record before the record is
     closed, so it is on disk before any of the file is sent."""
-    slot = upload_slot(parsed) if isinstance(record.get("upload"), dict) else None
+    slot = (upload_slot(parsed, record["upload"]) if isinstance(record.get("upload"), dict)
+            else None)
     if slot is not None:
-        record["upload"] = {**record["upload"], **slot}
+        record["upload"] = slot
+
+
+def _slot_until(kept: dict) -> float | None:
+    """When a paid upload's place ends: the earlier of its address's end and the end of
+    the hosting paid for (None: neither is known, and storage decides)."""
+    return min((end for end in (kept.get("expires_at"), kept.get("hosted_until"))
+                if end is not None), default=None)
 
 
 def slot_of(record: dict, now: float) -> str | None:
-    """A paid upload's file, from its record: ``slot`` (a place that still takes it),
-    ``slot-expired``, ``no-slot`` (the paid answer named none); None for any other
-    record, and once the file is stored."""
+    """A paid upload, from its record: ``slot`` (a place that still takes the file),
+    ``stored`` (the file is stored, its result not given yet), ``slot-expired`` (either,
+    past ``_slot_until``), ``no-slot`` (the paid answer named none); None for any other
+    record, and once the result has been given."""
     kept = record.get("upload")
-    if not isinstance(kept, dict) or "stored_at" in kept:
+    if not isinstance(kept, dict) or "given_at" in kept:
         return None
-    if not kept.get("uploadURL"):
+    if "stored_at" not in kept and not kept.get("uploadURL"):
         return "no-slot" if record.get("state") == "delivered" else None
-    expires_at = kept.get("expires_at")
-    return "slot-expired" if expires_at is not None and now >= expires_at else "slot"
+    until = _slot_until(kept)
+    if until is not None and now >= until:
+        return "slot-expired"
+    return "stored" if "stored_at" in kept else "slot"
 
 
-def slot_stored(path: Path) -> None:
-    """The storage took the file: the record drops the place, the file's name and (when
-    closed) what a plain run of the request found it by.  A failed write costs nothing:
-    the same bytes would go to the same place again."""
+# What an upload's result is made from (lib/upload.py), kept once its file is stored: with
+# the object's address, unsigned.
+RESULT_KEEPS = ("amount", "size", "content_type", "server", "public_base", "retention_minutes",
+                "paid_at", "hosted_until")
+
+
+def unsigned(url: str) -> str:
+    """A signed address with its signature left out: where the object is."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def slot_stored(path: Path | None, kept: dict) -> dict:
+    """The storage took the file: the record drops the signed address and the file's name
+    and keeps what the result needs, which is returned.  A failed write costs nothing: the
+    same bytes would go to the same place again."""
+    stored = {"stored_at": time.time(), "object_url": unsigned(kept["uploadURL"]),
+              **{key: kept.get(key) for key in RESULT_KEEPS}}
+    if path is not None:
+        _update_upload(path, lambda _: stored)
+    return stored
+
+
+def result_given(path: Path) -> None:
+    """The caller has the stored file's whole result: a plain run of the request no longer
+    finds the record (`retry-upload` still gives the result, while the record is kept)."""
+    _update_upload(path, lambda kept: {**kept, "given_at": time.time()})
+
+
+def _update_upload(path: Path, change) -> None:
     try:
         record = json.loads(path.read_text())
-        record["upload"] = {"stored_at": time.time()}
-        if record.get("closed_at") is not None:
+        record["upload"] = change(record["upload"])
+        if "given_at" in record["upload"] and record.get("closed_at") is not None:
             for key in UNKEPT_KEEPS:
                 record.pop(key, None)
         _save_pending(record, path)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         log.warning("Could not update record %s: %s", own(path), exc)
 
 
 def _slot_answer(record: dict, path: Path):
-    """The paid answer of an upload whose file is not known stored, from its record: a
+    """The paid answer of an upload whose result has not been given, from its record: a
     plain `upload` of the same file goes on from it, with no quote and no payment."""
     from lib.payment_status import _answered
     kept = record["upload"]
     response = _answered(record, path, 200, {
         key: kept.get(key) for key in ("uploadURL", "requiredHeaders", "amount")})
-    _state(response, record, path, words(HELPER, "slot_resumed", own(path)))
-    say("{}.", words(HELPER, "slot_resumed", own(path)))
+    said = words(HELPER, "stored_resumed" if "stored_at" in kept else "slot_resumed", own(path))
+    _state(response, record, path, said)
+    say("{}.", said)
     return response
 
 
 def _name_unsent_file(response) -> None:
     """`retry-payment` settled an upload's payment: its file is still to be sent, and the
-    one command that sends it is said and joins the payment's message."""
+    one command that sends it is said and joins the payment's message.  The answer names
+    the place without its signature, which only the record keeps."""
     record = _ENDING_RECORD[0]
+    kept = (record or {}).get("upload")
+    if isinstance(kept, dict) and kept.get("uploadURL"):
+        response._content = json.dumps(
+            {**response.json(), "uploadURL": unsigned(kept["uploadURL"])}).encode("utf-8")
     state = getattr(response, "payment_state", None)
     if record is None or not isinstance(state, dict) or slot_of(record, time.time()) != "slot":
         return
@@ -1922,6 +1993,8 @@ def _present_payment(record: dict, intent_path: Path, payment: Payment,
     })
     # How it travels, from the moment the transport is chosen.
     record.update(_transport_facts(record, payment_json, original_body))
+    if isinstance(record.get("upload"), dict):      # its hosting is counted from here
+        record["upload"] = {**record["upload"], "paid_at": time.time()}
     path = PENDING_DIR / f"{payment.txid}.json" if valid_txid(payment.txid) else intent_path
     try:
         _save_pending(record, path)
@@ -2211,7 +2284,7 @@ def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
     """Records of this request, paid from this wallet identity, newest first: every
     one in pending/, and those closed as served-not-kept (the door served the
     payment and keeps no copy of the answer: only --pay-again buys it again) or as a
-    paid upload whose file is not known stored (``slot_of``)."""
+    paid upload whose result has not been given (``slot_of``)."""
     found = []
     entries = [*(PENDING_DIR.glob("*.json") if PENDING_DIR.is_dir() else ()),
                *(_closed_dir().glob("*.json") if _closed_dir().is_dir() else ())]
@@ -2306,8 +2379,8 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
     if record.get("state") == SERVED_UNKEPT:
         return STOP, "served-unkept"               # the door served it; no copy is kept
     slot = slot_of(record, now)
-    if slot is not None:                            # a paid upload, its file not known stored
-        return (RESUME if slot == "slot" else IGNORE), slot
+    if slot is not None:                            # a paid upload, its result not given yet
+        return {"no-slot": STOP, "slot-expired": IGNORE}.get(slot, RESUME), slot
     if record.get("closed_at") is not None:
         return IGNORE, "closed"
     if "response" in record:
@@ -2416,8 +2489,9 @@ NEXT_FOR = {RESUME: "resume", WAIT: "wait", STOP: "stop", IGNORE: "ignore"}
 # once it can), or it holds one unsent (what the buyer can do there).
 STOP_FOR = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent",
             "served-unkept": "buy_again"}
-# A paid upload whose file is not known stored (slot_of): what to do with the file.
-SLOT_FOR = {"slot": "slot", "slot-expired": "slot_expired", "no-slot": "no_slot"}
+# A paid upload whose result has not been given (slot_of): what to do.
+SLOT_FOR = {"slot": "slot", "stored": "stored", "slot-expired": "slot_expired",
+            "no-slot": "no_slot"}
 
 
 def next_form(verdict: tuple) -> str:
@@ -2472,7 +2546,7 @@ class History(NamedTuple):
     why_at: float | None = None
     routes: tuple = ()
     asked_at: float | None = None
-    slot_until: float | None = None     # when a paid upload's place for its file expires
+    slot_until: float | None = None     # when a paid upload's place ends (_slot_until)
 
 
 class Said(NamedTuple):
@@ -2525,7 +2599,7 @@ def _history(record: dict, asked_at: float | None = None) -> History:
         why_detail=str(record.get("undelivered_detail") or ""),
         why_at=record.get("undelivered_at"),
         routes=tuple(routes[key] for key in ("poll_url", "status_url", "owed_url") if key in routes),
-        asked_at=asked_at, slot_until=(record.get("upload") or {}).get("expires_at"))
+        asked_at=asked_at, slot_until=_slot_until(record.get("upload") or {}))
 
 
 def _clock(expires_at: float, now: float) -> str:
@@ -2762,7 +2836,10 @@ MONEY_CLAUSES = {
                                         "sats more than the payment", h.sats, x)),
         "share_unknown": lambda h, x: ("this record does not say how much was paid, so this "
                                        "helper cannot say either"),
-        # A paid upload whose file is not known stored.
+        # A paid upload whose result has not been given.
+        "stored_resumed": lambda h, x: (fmt("an earlier `upload` of this file was paid for and "
+                                            "the file is stored (record {}): this run gives its "
+                                            "result and makes no payment", x)),
         "slot_resumed": lambda h, x: (fmt("an earlier `upload` of this file was paid for and the "
                                           "file is not known to be stored (record {}): this run "
                                           "sends it to the place that payment bought and makes no "
@@ -2827,12 +2904,19 @@ MONEY_CLAUSES = {
                                   "never makes a new payment; only --pay-again buys another",
                                   fmt("until {}, ", _when(h.slot_until))
                                   if h.slot_until is not None else own(""))),
-        "slot_expired": lambda h, x: (fmt("the place this payment bought for the file expired {}, "
-                                          "so the file cannot be sent there; a new `upload` is a "
-                                          "new purchase", _at(h.slot_until))),
+        "stored": lambda h, x: ("the file is stored: `retry-upload` on this record, or the same "
+                                "`upload` of the unchanged file, gives its result and never "
+                                "makes a new payment; only --pay-again buys another"),
+        "slot_expired": lambda h, x: (fmt("the place this payment bought for the file expired {} "
+                                          "(the earlier of its address's end and the end of the "
+                                          "hosting paid for), so the file is not sent there; a "
+                                          "new `upload` is a new purchase", _at(h.slot_until))),
         "no_slot": lambda h, x: (fmt("the paid answer named no place to put the file: give this "
-                                     "record to {}'s operator; a new `upload` is a new purchase",
+                                     "record to {}'s operator; a plain `upload` of this file "
+                                     "stops here, and only --pay-again buys another place",
                                      h.host)),
+        "read_result": lambda h, x: fmt("get the stored file's result again, with no new "
+                                        "payment: {}", x),
         "send_file": lambda h, x: (fmt("send the file to the place this payment bought, with no "
                                        "new payment: {}", x)),
         "read_job": lambda h, x: fmt("the job's result, and any refund it carries, are read with {}",
@@ -3021,12 +3105,18 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
                                        words(HELPER, "no_request"), words(NEXT, "buy_again", h=h),
                                        own(path)))
             if why in SLOT_FOR and not pay_again:
-                # A paid upload whose file is not known stored: sent to its place, or said.
+                # A paid upload whose result has not been given: gone on with, or said.
                 if "response" in record and not record.get("refund_imported"):
                     _say(record, "refund", fmt("{}.", words(NEXT, "import_waiting", (
                         own(path), _recovery_command(path, "import-refund")))))
-                if why == "slot":
+                from lib.upload import found_stored
+                if answer == RESUME or (why == "slot-expired" and found_stored(record, path)):
                     return _slot_answer(record, path)
+                if answer == STOP:              # the door was paid and named no place
+                    stop = PaymentError(fmt("{} {}. Record: {}.", _money(record),
+                                            words(HELPER, "no_request"), own(path)))
+                    stop.upload = {"record": str(path), "command": None}
+                    raise stop
                 _say(record, why, fmt("{} Record: {}.", _money(record), own(path)))
                 continue
             if answer == STOP and not pay_again:
@@ -3255,7 +3345,7 @@ def paid_request(
     request, one payment").  The request's lock is held from that look until
     the new record is on disk, so two runs never both pay.  ``upload`` (the file a paid
     /upload is for) is kept in the record, which gains the place the paid answer names
-    for it; a plain run of an upload whose file is not known stored gets that answer
+    for it; a plain run of an upload whose result has not been given gets that answer
     again, from the record (``_slot_answer``).
     """
     from lib.metanet import get_identity_key

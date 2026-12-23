@@ -43,8 +43,8 @@ AXES = {
     "undelivered": (False, True),
     "bought_again": (False, True),
     "closed": (False, True),
-    # A paid upload's place for its file, the file not known stored (slot_of).
-    "slot": (None, "live", "expired"),
+    # A paid upload whose result has not been given (slot_of): its place, or its file stored.
+    "slot": (None, "live", "expired", "stored", "none"),
     "clock": ("open", "at-end", "grace", "grace-end", "late"),
     "now": (payment.LISTS_SENT, payment.LISTS_UNSENT, payment.LISTS_NOTHING,
             payment.LISTS_UNKNOWN),
@@ -113,8 +113,12 @@ IMPOSSIBLE = [
                                          or f["undelivered"] or not f["sends"])),
     ("a place for an upload's file on a record that holds no paid answer: _keep_slot writes it "
      "only from one, which closes the record or saves the refund in it",
-     lambda f: f["slot"] and not (f["state"] in ("delivered", "refunded") and f["closed"]
-                                  or f["refund"] and f["state"] == "presenting")),
+     lambda f: f["slot"] and f["slot"] != "none" and not (
+         f["state"] in ("delivered", "refunded") and f["closed"]
+         or f["refund"] and f["state"] == "presenting")),
+    ("an upload's paid answer that named no place, on a record not closed as delivered: any "
+     "other record of an upload is a row of its own state",
+     lambda f: f["slot"] == "none" and f["state"] != "delivered"),
 ]
 
 # --- the table, written by hand from the rule; the first row that matches answers ---
@@ -139,6 +143,12 @@ TABLE = [
     ("An `upload` paid for and answered with a place for its file, the file not known to be "
      "stored, that place not expired, not bought again on purpose", RESUME,
      lambda f: f["slot"] == "live" and not f["bought_again"]),
+    ("An `upload` whose file is stored and whose result has not been given, the hosting paid "
+     "for not over, not bought again on purpose", RESUME,
+     lambda f: f["slot"] == "stored" and not f["bought_again"]),
+    ("An `upload` paid for whose answer named no place for its file, not bought again on "
+     "purpose", STOP,
+     lambda f: f["slot"] == "none" and not f["bought_again"]),
     ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
      lambda f: f["closed"] or f["bought_again"]),
     ("Served: a saved refund (imported or not)", IGNORE,
@@ -187,7 +197,7 @@ TABLE = [
      "and the wallet cannot be asked now", STOP,
      lambda f: True),
 ]
-CLOSES = TABLE[14][0]          # the row whose record is closed as no-payment-found
+CLOSES = TABLE[16][0]          # the row whose record is closed as no-payment-found
 
 
 def _expected(f):
@@ -226,7 +236,11 @@ def _build(f) -> dict:
         record["bought_again_at"] = EXP - 5
     if f["closed"]:
         record["closed_at"] = EXP - 5
-    if f["slot"]:
+    if f["slot"] == "stored":
+        record["upload"] = {"stored_at": EXP - 200, "hosted_until": EXP * 9}
+    elif f["slot"] == "none":
+        record["upload"] = {"file": "/f"}
+    elif f["slot"]:
         record["upload"] = {"uploadURL": "https://storage.test/b/k", "expires_at":
                             EXP * 9 if f["slot"] == "live" else EXP - 200}
     return record

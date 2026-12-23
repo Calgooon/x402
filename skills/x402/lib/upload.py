@@ -9,7 +9,9 @@ an explicit ``public_base`` override instead.
 A PAID UPLOAD WHOSE FILE DID NOT ARRIVE leads back to its payment: the place the
 paid answer named is in the payment's record before any of the file is sent, and
 whatever stops the sending, the stop names the payment, the record and the one
-command that sends the file there again (``retry_upload``: it cannot pay).
+command that sends the file there again (``retry_upload``: it cannot pay).  Once the
+file is stored the record keeps what its result needs (``_result``), and a plain
+`upload` of the file gives that result until the caller has it (``given``).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import urllib.parse
 import requests
 
 from lib import registry
-from lib.channels import fmt, own
+from lib.channels import fmt, joined, own
 from pathlib import Path
 
 from lib import payment
@@ -41,6 +43,14 @@ class UploadError(Exception):
     a paid upload's record and the command that sends its file again (None: none can)."""
     refund_links = None
     upload = None
+
+
+def given(result: dict) -> None:
+    """The caller has ``result`` (an entry point has written it): the same `upload` is a
+    new purchase from here on.  A result the run did not finish, or with no address, is
+    not whole: the record goes on giving it."""
+    if result.get("record") and result.get("publicURL") and "upload" not in result:
+        payment.result_given(Path(result["record"]))
 
 
 def stop_fields(exc) -> dict:
@@ -157,7 +167,9 @@ def do_upload(
 
     ``server`` may be a registry name (e.g. ``bsv-storage``) or a full URL.
     Returns a dict with ``publicURL`` (or ``None`` + a ``note`` when it can't
-    be derived), the ``objectKey``, sats paid, and a verify result.
+    be derived), the ``objectKey``, sats paid, when the hosting ends, the payment's
+    ``record`` and a verify result.  Until ``given(result)`` is called, the same upload
+    gives this result again and pays nothing.
     """
     if not os.path.isfile(file_path):
         raise UploadError(fmt("file not found: {}", file_path))
@@ -167,6 +179,7 @@ def do_upload(
     base = registry.resolve(server).rstrip("/")
     # What sending the file again needs, kept in the payment's record.
     facts = {"file": os.path.abspath(file_path), "sha256": hashlib.sha256(data).hexdigest(),
+             "size": len(data),
              "content_type": _guess_content_type(file_path), "server": server,
              "retention_minutes": int(retention_minutes), "public_base": public_base}
 
@@ -180,7 +193,9 @@ def do_upload(
         resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
                             request_tag="file-sha256:" + facts["sha256"], upload=facts)
     except PaymentError as exc:
-        raise _carried(UploadError(fmt("/upload stopped: {}", exc)), exc) from exc
+        stop = UploadError(fmt("/upload stopped: {}", exc))
+        stop.upload = getattr(exc, "upload", None)
+        raise _carried(stop, exc) from exc
     try:
         return _after_paid(resp, data, facts, base, verify)
     except UploadError as exc:
@@ -206,31 +221,53 @@ def _after_paid(resp, data: bytes, facts: dict, base: str, verify: bool) -> dict
         raise UploadError(fmt("/upload failed: HTTP {}: {}", resp.status_code,
                               payment._quoted(resp.text)))
 
-    try:
-        answer = resp.json()
-    except ValueError:
-        raise _stop(fmt("/upload returned non-JSON: {}", resp.text), record, txid) from None
-    slot = payment.upload_slot(answer)
-    if slot is None:
-        raise _stop(fmt("/upload response missing uploadURL: {}", json.dumps(answer)), record,
-                    txid)
-    result = _send_file(slot, facts, data, record, verify, txid)
+    kept = _kept(record)
+    if "stored_at" in kept:
+        # Stored by an earlier run that did not give its result.
+        result = _result({**kept, "public_base": facts["public_base"] or kept["public_base"]},
+                         record, verify)
+    else:
+        try:
+            answer = resp.json()
+        except ValueError:
+            raise _stop(fmt("/upload returned non-JSON: {}", resp.text), record, txid) from None
+        # This run's names for the file, with the time the record says it was paid for.
+        slot = payment.upload_slot(answer, {
+            **facts, "paid_at": kept.get("paid_at", time.time()),
+            "public_base": facts["public_base"] or kept.get("public_base")})
+        if slot is None:
+            raise _stop(fmt("/upload response missing uploadURL: {}", json.dumps(answer)),
+                        record, txid)
+        result = _send_file(slot, data, record, verify, txid)
 
     # As `pay`'s answer: a refund taken in or saved beside it, and the links its record keeps.
     if getattr(resp, "refund_result", None):
         result["refund"] = resp.refund_result
     if getattr(resp, "refund_links", None):
         result["refund_links"] = resp.refund_links
-        result["message"] = state.get("message")
+        result["message"] = str(fmt("{}{} {}", own(state.get("message") or ""),
+                                    own(payment._stop_mark(state.get("message") or "")),
+                                    own(result["message"]))).strip()
     return result
 
 
+def _kept(record: Path | None) -> dict:
+    """What a payment's record keeps of its upload ({} when it cannot be read)."""
+    try:
+        kept = json.loads(record.read_text())["upload"]
+    except (AttributeError, OSError, ValueError, KeyError, TypeError):
+        return {}
+    return kept if isinstance(kept, dict) else {}
+
+
 def retry_upload(path: str | Path, verify: bool = True) -> dict:
-    """Send a paid upload's file again to the place its payment bought, from its record.
+    """Send a paid upload's file again to the place its payment bought, from its record;
+    a file already stored is not sent again, and its result is given from the record.
 
     Never pays: it reads the record and PUTs the file.  It stops, with what to do,
-    when the place has expired, when the paid answer named none, or when the file is
-    not the one that was paid for.  Returns what ``do_upload`` returns.
+    when the place has expired and the file is not there, when the paid answer named
+    none, or when the file is not the one that was paid for.  Returns what
+    ``do_upload`` returns.
     """
     path = Path(path).expanduser()
     if not path.is_file() and payment.valid_txid(path.stem):    # closed since it was named
@@ -243,9 +280,8 @@ def retry_upload(path: str | Path, verify: bool = True) -> dict:
     facts = record.get("upload") if isinstance(record, dict) else None
     if not isinstance(facts, dict):
         raise UploadError(fmt("Record {} is not an upload's: it names no file.", own(path)))
-    if "stored_at" in facts:
-        raise UploadError(fmt("The file of record {} is already stored ({}).", own(path),
-                              payment._at(facts["stored_at"])))
+    if "stored_at" in facts or found_stored(record, path):
+        return _result(record["upload"], path, verify)
     if payment.slot_of(record, time.time()) != "slot":
         raise _carried(_stop(fmt("Nothing was uploaded"), path, record.get("txid")),
                        _links_of(record))
@@ -259,7 +295,7 @@ def retry_upload(path: str | Path, verify: bool = True) -> dict:
         raise _carried(_stop(fmt("{} is not the file this record is for: its bytes have changed",
                                  facts["file"]), path, record.get("txid")), _links_of(record))
     try:
-        return _send_file(facts, facts, data, path, verify, record.get("txid"))
+        return _send_file(facts, data, path, verify, record.get("txid"))
     except UploadError as exc:
         raise _carried(exc, _links_of(record))
 
@@ -271,7 +307,7 @@ def _links_of(record: dict) -> UploadError:
     return holder
 
 
-def _send_file(slot: dict, facts: dict, data: bytes, record: Path | None, verify: bool,
+def _send_file(slot: dict, data: bytes, record: Path | None, verify: bool,
                txid=None) -> dict:
     """PUT the bytes to ``slot`` (payment.upload_slot) and say where they are served.
     Whatever stops the sending is a stop that leads back to the payment (_stop)."""
@@ -279,47 +315,103 @@ def _send_file(slot: dict, facts: dict, data: bytes, record: Path | None, verify
     storage_host = urllib.parse.urlparse(upload_url).netloc
     # requiredHeaders are part of the storage signature and MUST be sent
     # verbatim. Content-Type is unsigned but sets the served MIME type.
-    headers = {**slot["requiredHeaders"], "Content-Type": facts["content_type"]}
+    headers = {**slot["requiredHeaders"], "Content-Type": slot["content_type"]}
     try:
-        put = requests.put(upload_url, data=data, headers=headers, timeout=180)
+        # No redirect is followed: only the storage's own answer says the file is stored.
+        put = requests.put(upload_url, data=data, headers=headers, timeout=180,
+                           allow_redirects=False)
     except (Exception, KeyboardInterrupt) as exc:
         # The error's own words can hold the signed address: its kind only.
-        raise _stop(fmt("PUT to storage at {} stopped before storage answered ({})",
-                        payment.named_host(storage_host), own(type(exc).__name__)),
-                    record, txid) from exc
+        return _found_or_stop(fmt("PUT to storage at {} stopped before storage answered ({})",
+                                  payment.named_host(storage_host), own(type(exc).__name__)),
+                              record, verify, txid)
     if put.status_code not in (200, 201):
-        raise _stop(fmt("PUT to storage failed: HTTP {}: {}", put.status_code, put.text),
-                    record, txid)
-    if record:
-        payment.slot_stored(record)
+        said = put.text.replace(urllib.parse.urlparse(upload_url).query or upload_url, "...")
+        return _found_or_stop(fmt("PUT to storage failed: HTTP {}: {}", put.status_code, said),
+                              record, verify, txid)
+    return _result(payment.slot_stored(record, slot), record, verify)
 
-    object_key = _object_key(upload_url)
-    public_url = _derive_public_url(upload_url, object_key, facts["public_base"],
-                                    _fetch_manifest(facts["server"]))
+
+def _found_or_stop(lead: str, path: Path | None, verify: bool, txid) -> dict:
+    """A send that did not finish: the stop, unless its place has expired meanwhile and
+    the file is found there."""
+    record = {"upload": _kept(path)}
+    if record["upload"] and found_stored(record, path):
+        return _result(record["upload"], path, verify)
+    raise _stop(lead, path, txid)
+
+
+def _public_url(stored: dict) -> str | None:
+    url, base = stored["object_url"], stored["public_base"]
+    return _derive_public_url(url, _object_key(url), base,
+                              None if base else _fetch_manifest(stored["server"]))
+
+
+def found_stored(record: dict, path: Path) -> bool:
+    """A place whose address has expired, its hosting not over, the file not known stored:
+    one look at the file's public address (free, and read as ``_result`` reads it).  True:
+    the file is there, and ``record`` and its file now say so."""
+    kept = record["upload"]
+    if (payment.slot_of(record, time.time()) != "slot-expired" or "stored_at" in kept
+            or kept["hosted_until"] is not None and time.time() >= kept["hosted_until"]):
+        return False
+    try:
+        url = _public_url({**kept, "object_url": payment.unsigned(kept["uploadURL"])})
+        if url is None or requests.get(url, timeout=25).status_code != 200:
+            return False
+    except Exception:
+        return False
+    record["upload"] = payment.slot_stored(path, kept)
+    return True
+
+
+def _result(stored: dict, record: Path | None, verify: bool) -> dict:
+    """A stored file's result, from what its record keeps (payment.slot_stored).  An
+    interrupt in here ends with what is known, the record and the command that gives the
+    result again."""
+    object_key = _object_key(stored["object_url"])
+    ends = stored["hosted_until"]
+    interrupted, public_url = False, None
+    try:
+        public_url = _public_url(stored)
+    except KeyboardInterrupt:
+        interrupted = True
     result: dict = {
         "status": "success",
         "publicURL": public_url,
         "objectKey": object_key,
-        "amountSats": slot["amount"],
-        "fileSize": len(data),
-        "contentType": facts["content_type"],
-        "retentionMinutes": facts["retention_minutes"],
-        "storageHost": storage_host,
+        "amountSats": stored["amount"],
+        "fileSize": stored["size"],
+        "contentType": stored["content_type"],
+        "retentionMinutes": stored["retention_minutes"],
+        "hostedUntil": None if ends is None else time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                               time.gmtime(ends)),
+        "storageHost": urllib.parse.urlparse(stored["object_url"]).netloc,
+        "record": str(record) if record else None,
     }
-
-    if public_url is None:
+    if public_url is None and not interrupted:
         result["note"] = (
             "Uploaded, but the public URL can't be auto-derived: this server "
             "stores to an R2 S3 endpoint whose public domain is separate. "
-            "Re-run with --public-base <https://your-r2.dev-or-custom-domain> "
-            f"to print the browsable URL. Object key: {object_key}"
+            "Run the same upload again with --public-base <https://your-r2.dev-or-custom-domain> "
+            "to print this stored file's browsable URL; it is not uploaded again. "
+            f"Object key: {object_key}"
         )
-    elif verify:
+    elif verify and not interrupted:
         try:
             g = requests.get(public_url, timeout=25)
             result["verified"] = g.status_code == 200
             result["verifyStatus"] = g.status_code
         except (Exception, KeyboardInterrupt) as exc:  # the file is stored: report it
             result["verified"] = False
-            result["verifyError"] = str(exc)
+            result["verifyError"] = str(exc) or type(exc).__name__
+            interrupted = isinstance(exc, KeyboardInterrupt)
+    said = [fmt("The hosting of this file {} {}.", own("ends" if ends is None or
+                time.time() < ends else "ended"), payment._at(ends))]
+    if interrupted and record:
+        command = payment._recovery_command(record, "retry-upload")
+        result["upload"] = {"record": str(record), "command": str(command)}
+        said.append(fmt("The file is stored, and the run was interrupted after that. Record: {}. "
+                        "{}", own(record), payment.words(payment.NEXT, "read_result", command)))
+    result["message"] = str(joined(" ", said))
     return result
