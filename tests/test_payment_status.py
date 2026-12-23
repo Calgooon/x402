@@ -389,6 +389,75 @@ def test_a_refund_the_wallet_refuses_keeps_the_record_with_its_import_command(do
                                                                         "saved-refund")
 
 
+def _share(door, sats, **more):
+    refund = dict(RECEIPT, satoshis=sats)
+    door.status.append(answer(200, {"txid": TXID, "state": "refunded", "refund": refund, **more}))
+    with pytest.raises(payment.PaymentError) as stop:
+        _pay(door)
+    return str(stop.value)
+
+
+@pytest.mark.parametrize("sats,which", [
+    (5, "the refund is the whole payment"), (3, "the refund is 2 sats less than the payment"),
+    (9, "the refund is 4 sats more than the payment")])
+def test_a_refund_of_no_known_share_is_compared_with_what_the_record_says_was_paid(
+        door, sats, which):
+    said = _share(door, sats, refund_share="not_known", detail="the door's words")
+    assert f"paid a refund of {sats} sats" in said and "your wallet took it in" in said
+    assert "could not say whether that is the whole payment" in said
+    assert f"This record says 5 sats were paid, so {which}." in said
+    assert said.index(which) < said.index("`pay` will make a new payment")   # what to do, last
+    assert len(door.imports) == 1 and _open(door) == []
+    assert _closed(door)[0]["state"] == "refunded"
+
+
+def test_a_refund_of_no_known_share_on_a_record_with_no_amount_says_it_cannot_tell(door):
+    door.status.append(answer(200, {"txid": TXID, "state": "refunded", "refund": RECEIPT,
+                                    "refund_share": "not_known"}))
+    settle = payment_status.settle
+
+    def no_amount(record, path):
+        del record["satoshis"]
+        return settle(record, path)
+    payment_status.settle = no_amount
+    try:
+        with pytest.raises(payment.PaymentError) as stop:
+            _pay(door)
+    finally:
+        payment_status.settle = settle
+    assert "does not say how much was paid" in str(stop.value)
+
+
+def test_a_refund_of_no_known_share_the_wallet_refuses_waits_with_both_said(door, monkeypatch):
+    from test_payment_status_fold import _refusing_wallet
+    _refusing_wallet(monkeypatch)
+    said = _share(door, 3, refund_share="not_known")
+    assert "import-refund" in said and "2 sats less than the payment" in said
+    assert _open(door)[0]["response"] and _closed(door) == []
+
+
+def test_a_refund_with_no_share_named_says_nothing_of_a_share(door):
+    said = _share(door, 3)
+    assert "whole payment" not in said and "less than the payment" not in said
+
+
+def test_a_share_in_a_form_not_read_stops_with_the_record_open(door):
+    said = _share(door, 3, refund_share="half")
+    assert "does not read" in said and door.imports == [] and len(_open(door)) == 1
+
+
+def test_an_excess_that_came_back_beside_served_not_kept_is_taken_in_and_said(door):
+    """A payment charged on usage: served, no copy kept, the receipt under `refund`."""
+    door.status.append(answer(200, {"txid": TXID, "state": "served", "answer_kept": False,
+                                    "detail": "charged on usage", "refund": RECEIPT}))
+    with pytest.raises(payment.PaymentError) as stop:
+        _pay(door)
+    said = str(stop.value)
+    assert "took in a refund of 3 sats" in said and "keeps no copy" in said
+    assert "--pay-again" in said and len(door.imports) == 1 and len(door.actions) == 1
+    assert _open(door) == [] and _closed(door)[0]["state"] == "served-not-kept"
+
+
 def test_refunded_with_no_receipt_kept_closes_and_imports_nothing(door):
     door.status.append(answer(200, {"txid": TXID, "state": "refunded", "receipt_kept": False}))
     with pytest.raises(payment.PaymentError) as stop:

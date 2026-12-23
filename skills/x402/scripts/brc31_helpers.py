@@ -18,6 +18,8 @@ Usage:
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
   brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL] [--pay-again]
                                                    UHRP file upload (pay /upload + PUT + public URL)
+  brc31_helpers.py retry-upload <saved-file>       Send a paid upload's file again to the place its
+                                                   payment bought; never pays
   brc31_helpers.py execute-action <json>           Execute a pending action template (broadcasts tx)
 """
 import sys
@@ -49,7 +51,7 @@ from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
 from lib.payment import paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
-from lib.upload import do_upload, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
+from lib.upload import do_upload, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
 from lib.channels import data, install, own, say
 
@@ -254,6 +256,9 @@ def main():
                            pay_again=pay_again)
         data(result)
 
+    elif cmd == "retry-upload":
+        data(retry_upload(sys.argv[2]))
+
     elif cmd == "execute-action":
         action_json = sys.argv[2]
         action_data = json.loads(action_json)
@@ -287,9 +292,7 @@ def run():
         # (the /x402 skill) can always parse stdout. Common cases: wallet
         # not running, wallet approval timeout, network errors.
         error = {"error": type(e).__name__, "message": str(e)}
-        if getattr(e, "refund_links", None):
-            error["refund_links"] = e.refund_links
-        data(error)
+        data({**error, **stop_fields(e)})
         sys.exit(1)
 
 

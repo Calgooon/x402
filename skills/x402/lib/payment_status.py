@@ -72,7 +72,8 @@ STATUS_ANSWERS = (
     ("`served`, `answer_kept: false`",
      "Says the door served this payment and keeps no copy of the answer, with its `detail`. "
      "For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the "
-     "paid answer; anything else is this row, with the link. Imports a `refund` beside it. "
+     "paid answer; anything else is this row, with the link. Imports a `refund` beside it (what "
+     "came back of a payment charged on usage) and says how many satoshis. "
      "Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, "
      "and asks for no quote; that stop lasts as long as the closed record is kept (30 days, "
      "then pruned)",
@@ -95,7 +96,9 @@ STATUS_ANSWERS = (
      "imported; kept open otherwise, the stop naming the link"),
     ("`refunded`",
      "Imports `refund` (the receipt; one this wallet identity already took in is not asked "
-     "again); with `receipt_kept: false`, says the door refunded this payment and no longer "
+     "again); with `refund_share: \"not_known\"` beside it, says how many satoshis came back, "
+     "that the door could not say it was the whole payment, and which it is by what the record "
+     "says was paid; with `receipt_kept: false`, says the door refunded this payment and no longer "
      "keeps the receipt",
      "closed as `refunded`; if the wallet does not take the refund in, kept open with an "
      "`import-refund` command"),
@@ -500,20 +503,39 @@ def _operator(record: dict, path: Path, said: _Said, form: str, x) -> None:
     return None
 
 
-def _refund_closes(record: dict, path: Path, said: _Said, carried: _Said, refund):
+def _share_line(record: dict, refund) -> str:
+    """The door paid ``refund`` and could not say whether it is the whole payment: said,
+    beside what this record says was paid, when it does."""
+    h = _h(record)
+    paid = record.get("satoshis")
+    if type(paid) is not int:
+        form, difference = "share_unknown", None
+    else:
+        difference = abs(paid - refund.satoshis)
+        form = ("share_whole" if not difference else
+                "share_less" if refund.satoshis < paid else "share_more")
+    return fmt("{}. {}.", words(DOOR, "refund_share", (refund.satoshis, time.time()), h=h,
+                                    cap=False),
+               words(HELPER, form, difference, h=h))
+
+
+def _refund_closes(record: dict, path: Path, said: _Said, carried: _Said, refund,
+                   share: bool = False):
     """A receipt the door gave for this payment (``carried`` the answer it came in):
     imported, the record closes as ``refunded``; not taken in, it stays open with its
-    import command.  The stop to raise."""
+    import command.  ``share``: the door could not say it is the whole payment, and the
+    stop says so (``_share_line``).  The stop to raise."""
+    share_line = fmt("{} ", _share_line(record, refund)) if share else own("")
     _final_links(record, carried)
     result = _take_refund(record, path, carried, refund)
     if result is not None and not result.get("accepted"):
-        return PaymentError(fmt("Payment {}: {}. Saved: {}.", payment._txid(record["txid"]),
-                                _import_line(result), own(path)))
+        return PaymentError(fmt("Payment {}: {}{}. Saved: {}.", payment._txid(record["txid"]),
+                                share_line, _import_line(result), own(path)))
     # Taken in now, or by this wallet identity before (not asked again): closed either way.
     record["state"] = "refunded"
     closed = _close(record, path, "refunded", said, carried.status, final=carried)
-    return PaymentError(fmt("Payment {}: {} Record: {}.", payment._txid(record["txid"]),
-                            payment._money(record), own(closed)))
+    return PaymentError(fmt("Payment {}: {}{} Record: {}.", payment._txid(record["txid"]),
+                            share_line, payment._money(record), own(closed)))
 
 
 def _import_line(refund: dict) -> str:
@@ -623,6 +645,9 @@ def _served(record: dict, path: Path, said: _Said, budget: _Budget):
         closed = _close(record, path, payment.SERVED_UNKEPT, said)
         h = _h(record)
         then = words(NEXT, "buy_again", h=h)
+        if refund is not None and refund.get("accepted"):
+            then = fmt("{}. {}", words(payment.WALLET, "refund_taken",
+                                       (refund["satoshis"], time.time()), h=h), then)
         if link:                                # the link did not answer: it is named
             then = fmt("{}. {}", words(NEXT, "read_job", _read_command(link), h=h), then)
         raise PaymentError(fmt("Payment {}: {}. {}. Record: {}.", payment._txid(record["txid"]),
@@ -647,6 +672,7 @@ def _finish(record: dict, path: Path, said: _Said, response, refund,
     copy, or (a job) by asking the door."""
     _note(record, said, final=said)
     payment._keep_door_routes(record, _json(response))
+    payment._keep_slot(record, _json(response))
     if refund is not None:
         response.refund_result = refund
     if _waiting(refund):
@@ -718,7 +744,10 @@ def _refunded(record: dict, path: Path, said: _Said, budget: _Budget):
         refund = receipt(said.body["refund"])
         if refund is None:
             raise _open_stop(record, path, said, budget, "status_unread")
-        raise _refund_closes(record, path, said, said, refund)
+        share = said.body.get("refund_share")
+        if share not in (None, "not_known"):
+            raise _open_stop(record, path, said, budget, "status_unread")
+        raise _refund_closes(record, path, said, said, refund, share is not None)
     if said.body.get("receipt_kept") is not False:
         raise _open_stop(record, path, said, budget, "status_unread")
     closed = _close(record, path, "refunded", said, said.status)

@@ -26,6 +26,7 @@ import functools
 import json
 import os
 import base64
+import calendar
 import hashlib
 import logging
 import requests
@@ -716,10 +717,12 @@ CLOSED_KEEPS = (
     "undelivered_later_why", "undelivered_later_detail",
     # What the door answered when asked what happened to the payment (1.1.9).
     "door_status",
+    # A paid upload's file and the place its answer named for it (1.1.9, _keep_slot).
+    "upload",
 )
-# What a record closed as served-not-kept keeps besides: who paid for which request
-# (a digest, never the body), so it still stands in the way of a plain `pay`
-# (_same_request); only --pay-again buys that request again.
+# What a record closed as served-not-kept, or as a paid upload whose file is not known
+# stored, keeps besides: who paid for which request (a digest, never the body), so a
+# plain run of that request still finds it (_same_request).
 UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made) and a saved
@@ -793,7 +796,8 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
         closed.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(closed, 0o700)
         record.update(state=state, closed_at=time.time(), closed_status=status)
-        keys = (*CLOSED_KEEPS, *(UNKEPT_KEEPS if state == SERVED_UNKEPT else ()))
+        keys = (*CLOSED_KEEPS,
+                *(UNKEPT_KEEPS if state == SERVED_UNKEPT or "upload" in record else ()))
         kept = {key: record[key] for key in keys if key in record}
         target = closed / path.name
         _save_pending(kept, target)
@@ -1013,6 +1017,105 @@ def _say_recovered(response, how: str | None) -> None:
         return
     response.payment_state["recovered"] = RECOVERED_WORD.get(how, how)
     say("{}.", words(HELPER, RECOVERED_FORMS[how]))
+
+
+# ---------------------------------------------------------------------------
+# A paid upload: the place its answer named for the file
+# ---------------------------------------------------------------------------
+
+def _slot_expires(url: str) -> float | None:
+    """When a presigned address stops taking the file: its own signing time and
+    lifetime (``X-Amz-Date`` and ``X-Amz-Expires``, or the ``X-Goog-`` pair); None
+    when it does not say in a form read here (then the storage decides)."""
+    from urllib.parse import parse_qsl, urlsplit
+    named = {key.lower(): value for key, value in parse_qsl(urlsplit(url).query)}
+    for kind in ("x-amz", "x-goog"):
+        try:
+            start = calendar.timegm(time.strptime(named[kind + "-date"], "%Y%m%dT%H%M%SZ"))
+            lives = int(named[kind + "-expires"])
+        except (KeyError, ValueError, OverflowError):
+            continue
+        if 0 < lives <= CLOSED_RETENTION_SECONDS:
+            return float(start + lives)
+    return None
+
+
+def upload_slot(parsed) -> dict | None:
+    """The place a paid /upload's answer names for the file: its address, the headers
+    its signature needs, the price, and when it expires.  None when it names none."""
+    from urllib.parse import urlsplit
+    url = parsed.get("uploadURL") if isinstance(parsed, dict) else None
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        if parts is None or parts.scheme not in ("http", "https") or not parts.netloc:
+            return None
+        expires_at = _slot_expires(url)
+    except ValueError:
+        return None
+    headers = parsed.get("requiredHeaders")
+    return {"uploadURL": url, "amount": parsed.get("amount"), "expires_at": expires_at,
+            "requiredHeaders": {key: str(value) for key, value in headers.items()}
+            if isinstance(headers, dict) else {}}
+
+
+def _keep_slot(record: dict, parsed) -> None:
+    """A paid upload's answer: the place it names joins the record before the record is
+    closed, so it is on disk before any of the file is sent."""
+    slot = upload_slot(parsed) if isinstance(record.get("upload"), dict) else None
+    if slot is not None:
+        record["upload"] = {**record["upload"], **slot}
+
+
+def slot_of(record: dict, now: float) -> str | None:
+    """A paid upload's file, from its record: ``slot`` (a place that still takes it),
+    ``slot-expired``, ``no-slot`` (the paid answer named none); None for any other
+    record, and once the file is stored."""
+    kept = record.get("upload")
+    if not isinstance(kept, dict) or "stored_at" in kept:
+        return None
+    if not kept.get("uploadURL"):
+        return "no-slot" if record.get("state") == "delivered" else None
+    expires_at = kept.get("expires_at")
+    return "slot-expired" if expires_at is not None and now >= expires_at else "slot"
+
+
+def slot_stored(path: Path) -> None:
+    """The storage took the file: the record drops the place, the file's name and (when
+    closed) what a plain run of the request found it by.  A failed write costs nothing:
+    the same bytes would go to the same place again."""
+    try:
+        record = json.loads(path.read_text())
+        record["upload"] = {"stored_at": time.time()}
+        if record.get("closed_at") is not None:
+            for key in UNKEPT_KEEPS:
+                record.pop(key, None)
+        _save_pending(record, path)
+    except (OSError, ValueError) as exc:
+        log.warning("Could not update record %s: %s", own(path), exc)
+
+
+def _slot_answer(record: dict, path: Path):
+    """The paid answer of an upload whose file is not known stored, from its record: a
+    plain `upload` of the same file goes on from it, with no quote and no payment."""
+    from lib.payment_status import _answered
+    kept = record["upload"]
+    response = _answered(record, path, 200, {
+        key: kept.get(key) for key in ("uploadURL", "requiredHeaders", "amount")})
+    _state(response, record, path, words(HELPER, "slot_resumed", own(path)))
+    say("{}.", words(HELPER, "slot_resumed", own(path)))
+    return response
+
+
+def _name_unsent_file(response) -> None:
+    """`retry-payment` settled an upload's payment: its file is still to be sent, and the
+    one command that sends it is said and joins the payment's message."""
+    record = _ENDING_RECORD[0]
+    state = getattr(response, "payment_state", None)
+    if record is None or not isinstance(state, dict) or slot_of(record, time.time()) != "slot":
+        return
+    line = words(NEXT, "send_file", _recovery_command(Path(state["record"]), "retry-upload"))
+    say("{}", line)
+    state["message"] = str(fmt("{}. {}", own(state["message"]), line))
 
 
 def refund_links(record: dict | None) -> dict:
@@ -1513,6 +1616,8 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
     # Keep a journal when a refund cannot be imported, so it can be recovered.
     from lib.refund import parse_refund, process_refund
     refund = parse_refund(parsed) if isinstance(parsed, dict) else None
+    if status == 200:
+        _keep_slot(record, parsed)
     if (status == 200 or refund) and recovered is None:
         _final_routes(record, parsed)
     if status == 200 and recovered is None and record.get("answer_lost"):
@@ -2105,7 +2210,8 @@ def _record_key(record: dict) -> tuple | None:
 def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
     """Records of this request, paid from this wallet identity, newest first: every
     one in pending/, and those closed as served-not-kept (the door served the
-    payment and keeps no copy of the answer: only --pay-again buys it again)."""
+    payment and keeps no copy of the answer: only --pay-again buys it again) or as a
+    paid upload whose file is not known stored (``slot_of``)."""
     found = []
     entries = [*(PENDING_DIR.glob("*.json") if PENDING_DIR.is_dir() else ()),
                *(_closed_dir().glob("*.json") if _closed_dir().is_dir() else ())]
@@ -2116,7 +2222,8 @@ def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
             continue
         if not isinstance(record, dict) or record.get("identity_key") != identity:
             continue
-        if entry.parent != PENDING_DIR and record.get("state") != SERVED_UNKEPT:
+        if (entry.parent != PENDING_DIR and record.get("state") != SERVED_UNKEPT
+                and slot_of(record, time.time()) is None):
             continue
         try:
             same = _record_key(record) == key
@@ -2198,6 +2305,9 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
         return IGNORE, "bought-again"
     if record.get("state") == SERVED_UNKEPT:
         return STOP, "served-unkept"               # the door served it; no copy is kept
+    slot = slot_of(record, now)
+    if slot is not None:                            # a paid upload, its file not known stored
+        return (RESUME if slot == "slot" else IGNORE), slot
     if record.get("closed_at") is not None:
         return IGNORE, "closed"
     if "response" in record:
@@ -2306,11 +2416,15 @@ NEXT_FOR = {RESUME: "resume", WAIT: "wait", STOP: "stop", IGNORE: "ignore"}
 # once it can), or it holds one unsent (what the buyer can do there).
 STOP_FOR = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent",
             "served-unkept": "buy_again"}
+# A paid upload whose file is not known stored (slot_of): what to do with the file.
+SLOT_FOR = {"slot": "slot", "slot-expired": "slot_expired", "no-slot": "no_slot"}
 
 
 def next_form(verdict: tuple) -> str:
     """The DO form for earlier_answer's (answer, reason)."""
     answer, reason = verdict
+    if reason in SLOT_FOR:
+        return SLOT_FOR[reason]
     return STOP_FOR.get(reason, "stop") if answer == STOP else NEXT_FOR[answer]
 # A look, as the listing earlier_answer reads (a run that did not look knows nothing).
 _LISTED = {LISTS_SENT: LISTS_SENT, LISTS_UNSENT: LISTS_UNSENT, LISTS_NOTHING: LISTS_NOTHING,
@@ -2358,6 +2472,7 @@ class History(NamedTuple):
     why_at: float | None = None
     routes: tuple = ()
     asked_at: float | None = None
+    slot_until: float | None = None     # when a paid upload's place for its file expires
 
 
 class Said(NamedTuple):
@@ -2410,7 +2525,7 @@ def _history(record: dict, asked_at: float | None = None) -> History:
         why_detail=str(record.get("undelivered_detail") or ""),
         why_at=record.get("undelivered_at"),
         routes=tuple(routes[key] for key in ("poll_url", "status_url", "owed_url") if key in routes),
-        asked_at=asked_at)
+        asked_at=asked_at, slot_until=(record.get("upload") or {}).get("expires_at"))
 
 
 def _clock(expires_at: float, now: float) -> str:
@@ -2492,6 +2607,9 @@ MONEY_CLAUSES = {
                                         _at(x[1])),
         # x is (the wallet's words, when).
         "error": lambda h, x: fmt("your wallet answered ({}): {}", _at(x[1]), _quoted(x[0])),
+        # x is (the satoshis, when).
+        "refund_taken": lambda h, x: fmt("your wallet took in a refund of {} sats ({})", x[0],
+                                         _at(x[1])),
         # x is when.
         "refund_refused": lambda h, x: fmt("your wallet did not take in the refund ({})", _at(x)),
     },
@@ -2527,6 +2645,10 @@ MONEY_CLAUSES = {
         "owed_open": lambda h, x: (fmt("{} answered that a refund for {} is owed at {} and did "
                                        "not settle it when asked ({})", h.host, _t(h), x[0],
                                        _at(x[1]))),
+        # x is (the refund's satoshis, when).
+        "refund_share": lambda h, x: (fmt("{} answered that it paid a refund of {} sats for {} "
+                                          "and could not say whether that is the whole payment "
+                                          "({})", h.host, x[0], _t(h), _at(x[1]))),
         # x is when the door said it.
         "served_unkept_on": lambda h, x: (fmt("{} answered on {} that it served {} and keeps no "
                                               "copy of the answer", h.host, x, _t(h))),
@@ -2631,6 +2753,23 @@ MONEY_CLAUSES = {
         "recovered_asked": lambda h, x: ("the first answer did not arrive; this answer came "
                                          "from asking the door what happened to the payment, "
                                          "and no second payment was made"),
+        # A refund against h.sats, what this record says was paid; x is the difference.
+        "share_whole": lambda h, x: (fmt("this record says {} sats were paid, so the refund is "
+                                         "the whole payment", h.sats)),
+        "share_less": lambda h, x: (fmt("this record says {} sats were paid, so the refund is {} "
+                                        "sats less than the payment", h.sats, x)),
+        "share_more": lambda h, x: (fmt("this record says {} sats were paid, so the refund is {} "
+                                        "sats more than the payment", h.sats, x)),
+        "share_unknown": lambda h, x: ("this record does not say how much was paid, so this "
+                                       "helper cannot say either"),
+        # A paid upload whose file is not known stored.
+        "slot_resumed": lambda h, x: (fmt("an earlier `upload` of this file was paid for and the "
+                                          "file is not known to be stored (record {}): this run "
+                                          "sends it to the place that payment bought and makes no "
+                                          "payment", x)),
+        "unread": lambda h, x: (fmt("this helper presented payment {} for this request and cannot "
+                                    "read its record now", _quoted(x) if not valid_txid(x)
+                                    else own(x))),
         "asked_door": lambda h, x: (fmt("this helper asked {} what happened to it {} and made no "
                                         "new payment request", h.host, _times(x))),
     },
@@ -2682,6 +2821,20 @@ MONEY_CLAUSES = {
                                        "payment: {}", h.host, x)),
         "buy_again": lambda h, x: ("the record is closed; to buy this request again on purpose, "
                                    "run `pay` with --pay-again"),
+        # A paid upload's file (slot_of).
+        "slot": lambda h, x: (fmt("{}`retry-upload` on this record, or the same `upload` of the "
+                                  "unchanged file, sends it to the place this payment bought and "
+                                  "never makes a new payment; only --pay-again buys another",
+                                  fmt("until {}, ", _when(h.slot_until))
+                                  if h.slot_until is not None else own(""))),
+        "slot_expired": lambda h, x: (fmt("the place this payment bought for the file expired {}, "
+                                          "so the file cannot be sent there; a new `upload` is a "
+                                          "new purchase", _at(h.slot_until))),
+        "no_slot": lambda h, x: (fmt("the paid answer named no place to put the file: give this "
+                                     "record to {}'s operator; a new `upload` is a new purchase",
+                                     h.host)),
+        "send_file": lambda h, x: (fmt("send the file to the place this payment bought, with no "
+                                       "new payment: {}", x)),
         "read_job": lambda h, x: fmt("the job's result, and any refund it carries, are read with {}",
                                      x),
     },
@@ -2795,14 +2948,14 @@ def money_words(h: History, look: str, clock: str, verdict: tuple) -> Said:
     # A payment that may exist, on a record pay passes over or stops on with a
     # payment in it: the conditional (never on one the door delivered or refunded).
     if ((answer == IGNORE and (h.kind != "none" or h.call == "no-answer" or look == LOOK_FAILED)
-         and reason not in ("served", "saved-refund"))
+         and reason not in ("served", "saved-refund", *SLOT_FOR))
             or (answer == STOP and next_form(verdict) == "stop")) \
             and h.door not in ("delivered", "refunded"):
         clause(COND, "network")
     # What to do next: the verdict's.
     if answer == STOP and h.routes:
         clause(NEXT, "routes")
-    if reason == "saved-refund":
+    if reason == "saved-refund" or (reason in SLOT_FOR and h.door == "refund-saved"):
         clause(NEXT, "import_saved")
     clause(NEXT, next_form(verdict))
     if answer == STOP and open_now and h.txid and (
@@ -2867,6 +3020,15 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
                                            or record.get("closed_at") or 0), h=h),
                                        words(HELPER, "no_request"), words(NEXT, "buy_again", h=h),
                                        own(path)))
+            if why in SLOT_FOR and not pay_again:
+                # A paid upload whose file is not known stored: sent to its place, or said.
+                if "response" in record and not record.get("refund_imported"):
+                    _say(record, "refund", fmt("{}.", words(NEXT, "import_waiting", (
+                        own(path), _recovery_command(path, "import-refund")))))
+                if why == "slot":
+                    return _slot_answer(record, path)
+                _say(record, why, fmt("{} Record: {}.", _money(record), own(path)))
+                continue
             if answer == STOP and not pay_again:
                 # A presented payment left open: a door that answers what happened to it
                 # is asked again before anything is said; None is 1.1.8's stop below.
@@ -2908,8 +3070,11 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
 
 @_ending
 def retry_payment(path: str | Path, sign_whole: bool | None = None,
-                  signing: str | None = None) -> requests.Response:
+                  signing: str | None = None, resumed: bool = False) -> requests.Response:
     """Present a saved payment again, without making a payment.
+
+    ``resumed``: a `pay` or `upload` took the record over and goes on from the answer;
+    otherwise the answer of an upload's payment names the command that sends its file.
 
     Any record holding a transaction is presented while its quote window is
     open (the same bytes can never pay twice); after the window it refuses.
@@ -2951,7 +3116,10 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
                                    words(HELPER, "another_presenting", own(path))))
         # Read again under the lock: the other run may have moved or closed it.
         path, record = _current_record(path, record)
-        return _retry_locked(path, record, signing, sign_whole)
+        response = _retry_locked(path, record, signing, sign_whole)
+    if not resumed:
+        _name_unsent_file(response)
+    return response
 
 
 def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
@@ -3059,6 +3227,7 @@ def paid_request(
     max_payment_attempts: int = MAX_PAYMENT_ATTEMPTS,
     pay_again: bool = False,
     request_tag: str | None = None,
+    upload: dict | None = None,
 ) -> requests.Response:
     """Pay a verified quote at most once; re-present that same payment within bounded budgets.
 
@@ -3084,7 +3253,10 @@ def paid_request(
     (``retry_payment``: never a new createAction), waited on, a stop, or no
     bar.  ``pay_again`` resumes nothing and buys again on purpose (README, "One
     request, one payment").  The request's lock is held from that look until
-    the new record is on disk, so two runs never both pay.
+    the new record is on disk, so two runs never both pay.  ``upload`` (the file a paid
+    /upload is for) is kept in the record, which gains the place the paid answer names
+    for it; a plain run of an upload whose file is not known stored gets that answer
+    again, from the record (``_slot_answer``).
     """
     from lib.metanet import get_identity_key
 
@@ -3118,14 +3290,15 @@ def paid_request(
         if resume is not None:
             request_lock.release()
             say("{}. {}.", words(HELPER, "resuming", own(resume)), words(NEXT, "pay_again"))
-            return retry_payment(resume)
+            return retry_payment(resume, resumed=True)
         return _quote_and_pay(method, url, headers, body, digest, max_payment_attempts,
-                              request_lock)
+                              request_lock, upload)
     finally:
         request_lock.release()
 
 
-def _quote_and_pay(method, url, headers, body, digest, max_payment_attempts, request_lock):
+def _quote_and_pay(method, url, headers, body, digest, max_payment_attempts, request_lock,
+                   upload=None):
     """Ask for the 402, then pay it once (``_pay_once``) under the record's lock."""
     from urllib.parse import urlparse
     response = authenticated_request(method=method, url=url, headers=dict(headers), body=body)
@@ -3157,11 +3330,13 @@ def _quote_and_pay(method, url, headers, body, digest, max_payment_attempts, req
     request_id = os.urandom(16).hex()
     with _RecordLock(request_id):
         return _pay_once(method, url, headers, body, payment_req, session, server_base,
-                         expires_at, request_id, max_payment_attempts, digest, request_lock)
+                         expires_at, request_id, max_payment_attempts, digest, request_lock,
+                         upload)
 
 
 def _pay_once(method, url, headers, body, payment_req, session, server_base, expires_at,
-              request_id, max_payment_attempts, digest, request_lock) -> requests.Response:
+              request_id, max_payment_attempts, digest, request_lock,
+              upload=None) -> requests.Response:
     """Write the record, call createAction once, present what it made."""
     from urllib.parse import urlparse
     from lib.headers import SIGNING_ON, multipart_signing_state
@@ -3180,7 +3355,7 @@ def _pay_once(method, url, headers, body, payment_req, session, server_base, exp
         "headers": headers, "body": base64.b64encode(body).decode("ascii") if body is not None else None,
         "body_sha256": hashlib.sha256(body or b"").hexdigest(), "request_sha256": digest,
         "sign_whole_multipart_content_type": sign_whole, "multipart_signing": signing,
-        "transports": payment_req.transports,
+        "transports": payment_req.transports, **({"upload": upload} if upload else {}),
     }
     intent_path = PENDING_DIR / f"{request_id}.json"
     try:

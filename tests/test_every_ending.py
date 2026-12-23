@@ -23,6 +23,7 @@ import json
 import re
 
 import pytest
+import requests
 
 from lib import payment, payment_status
 from test_payment_status import (JOB, NOT_KNOWN, RECEIPT, SERVED, SERVER, TXID, URL, _closed,
@@ -151,6 +152,23 @@ ROWS = {
         covers="guard: an open record asked again", first=_first_open,
         status=lambda o: [answer(503, _with(OWED_503, o), headers=SLOW)] * 30),
 }
+# The endings only `upload` has: the payment was answered, and the file did not arrive.
+# ``put``: what storage does; ``place``: what the paid answer says of the file's place.
+SLOT = "https://storage.example.test/bucket/cdn/id1"
+UPLOAD_ROWS = {
+    f"upload: {name}": dict(covers="upload", status=lambda o: [answer(200, _with(SERVED, o))],
+                            **spec)
+    for name, spec in {
+        "storage's connection drops": dict(put=requests.ConnectionError("dropped")),
+        "storage does not answer in time": dict(put=requests.Timeout("timed out")),
+        "interrupted while sending": dict(put=KeyboardInterrupt()),
+        "storage refuses the file": dict(put=503),
+        "the answer names no place": dict(place={"status": "success"}),
+        "the answer is no object": dict(place="stored"),
+        "the place has expired": dict(put=403, place={
+            "uploadURL": SLOT + "?X-Amz-Date=19700101T000000Z&X-Amz-Expires=60"}),
+    }.items()}
+ROWS.update(UPLOAD_ROWS)
 GUARD_STOPS = ("guard: served-not-kept", "guard: an open record asked again")
 # What each row ends as, whatever the refund_owed beside it and through either entry
 # point: (exit code, the answer returned, the record afterwards, a plain `pay` next).
@@ -165,6 +183,10 @@ EXPECTED = {
     "not_known twice": AS_1_1_8, "route absent": AS_1_1_8, "no signed answer": OPEN,
     "unknown state": OPEN, "bounds run out": OPEN, "guard: served, not kept": UNKEPT_STOP,
     "guard: open, asked again, answered": ANSWERED, "guard: open, asked again, runs out": OPEN,
+    # The file's place lives: the next plain `upload` sends it there.  None does: the next
+    # one is a purchase, and the ending has said so beside the payment already made.
+    **{row: (1, False, "closed delivered", "pays" if "place" in spec else "no payment")
+       for row, spec in UPLOAD_ROWS.items()},
 }
 OWED_VARIANTS = ("none", "paid", "unpaid")
 # The door's first answer on the run under test, before the 409: not final, and naming a
@@ -185,6 +207,7 @@ NOT_PAYING = {
     "handshake": "opens a session",
     "session": "lists or clears sessions",
     "auth": "an authenticated request with no payment (imports a refund a door serves)",
+    "retry-upload": "sends a paid upload's file again to the place its payment bought",
     "import-refund": "imports a saved refund: money comes in, none goes out",
     "execute-action": "a wallet action the caller confirmed, with no door and no record: "
                       "it has no ending with a record",
@@ -244,7 +267,7 @@ def test_every_ending_of_the_code_has_a_row():
     """A new row of STATUS_ANSWERS (an ending added later) with no row here fails."""
     assert set(EXPECTED) == set(ROWS)
     covered = {row["covers"] for row in ROWS.values()}
-    assert covered == {row[0] for row in payment_status.STATUS_ANSWERS} | set(GUARD_STOPS)
+    assert covered == {row[0] for row in payment_status.STATUS_ANSWERS} | set(GUARD_STOPS) | {"upload"}
 
 
 def _documents(text: str) -> list:
@@ -316,26 +339,36 @@ UPLOADED = {"uploadURL": "https://storage.example.test/bucket/cdn/id1", "require
 class _AsUpload(list):
     """A queue of the door's answers, as a storage door gives them: a paid answer (and a
     kept one) is an upload's answer, its link to PUT the file to."""
+    place = UPLOADED
 
     def pop(self, index=-1):
         status, body, signed, extra = super().pop(index)
         if isinstance(body, dict) and status == 200 and "ok" in body:
             body = UPLOADED
         elif isinstance(body, dict) and isinstance(body.get("answer"), dict):
-            body = dict(body, answer={"body": UPLOADED, "status": 200})
+            body = dict(body, answer={"body": self.place, "status": 200})
         return status, body, signed, extra
+
+
+def _storage(monkeypatch, outcome) -> None:
+    """What storage does with the next file: an error raised, or a status answered."""
+    from conftest import FakeResponse
+
+    def put(url, **kwargs):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return FakeResponse(outcome)
+    monkeypatch.setattr(requests, "put", put)
 
 
 def _as_command(command, door, monkeypatch, tmp_path) -> list:
     """Set the door up for ``command``: its plain run, and the argv it is run with."""
     if command == "upload":
-        import requests
         import test_payment_status
-        from conftest import FakeResponse
         from lib import upload
         monkeypatch.setattr(test_payment_status, "URL", SERVER + "/upload")
         door.paid, door.status = _AsUpload(door.paid), _AsUpload(door.status)
-        monkeypatch.setattr(requests, "put", lambda url, **kw: FakeResponse(200))
+        _storage(monkeypatch, 200)
         stored = tmp_path / "stored.txt"
         stored.write_bytes(b"hello")
         door.plain = lambda: upload.do_upload(str(stored), SERVER, verify=False)
@@ -358,6 +391,7 @@ def _first_retry(door, owed):
 RETRY = {"unconfirmed": OPEN, "not_known twice": OPEN, "route absent": OPEN}
 CASES = [(row, owed, entry, command) for command in PAYING for row in ROWS
          if not (command == "retry-payment" and row in GUARD_ROWS)
+         and not (command != "upload" and row in UPLOAD_ROWS)
          for owed in OWED_VARIANTS for entry in ("helpers", "cli")]
 
 
@@ -378,11 +412,24 @@ def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase
     door.status.extend(spec["status"](owed))
     door.owed.append(answer(200, {"settled": True, "refund": RECEIPT}) if owed == "paid"
                      else UNSETTLED)
+    if row in UPLOAD_ROWS:
+        door.status.place = spec.get("place", UPLOADED)
+        _storage(monkeypatch, spec.get("put", 200))
     capsys.readouterr()
     code = _main(monkeypatch, entry, *argv)
     captured = capsys.readouterr()
     seen = _ending(entry, code, captured.out, captured.err)
     where, kept = _record()
+    if row in UPLOAD_ROWS:
+        # The payment, its record and the next step, on stdout and in the message.
+        record = str(payment.PENDING_DIR.parent / "closed" / f"{TXID}.json")
+        resend = None if "place" in spec else str(
+            payment._recovery_command(record, "retry-upload"))
+        (named,) = [d["upload"] for d in _documents(captured.out) if "upload" in d]
+        assert named == {"record": record, "command": resend}
+        assert f"payment {TXID}" in seen["message"] and record in seen["message"]
+        assert (resend or "a new `upload` is a new purchase") in seen["message"]
+        _storage(monkeypatch, 200)
     then = _next_plain_pay(door)
     facts = (command, row, owed, entry, seen["exit"], seen["answered"], where, then)
     # RULE 2: never a non-zero exit after the answer when a plain `pay` next would pay.
@@ -399,7 +446,8 @@ def test_every_ending_names_its_refund_links_and_never_invites_a_second_purchase
     assert not re.search(r"[^.!?\s]\s+The door named this request", seen["message"]), facts
     # And a non-zero exit only where the next plain `pay` stops, or nothing was taken,
     # or it was refunded.
-    if seen["exit"] != 0 and then == "pays" and row not in {"upload": UPLOAD}.get(command, {}):
+    if seen["exit"] != 0 and then == "pays" and row not in {
+            "upload": {**UPLOAD, **UPLOAD_ROWS}}.get(command, {}):
         assert where in ("closed not-credited", "closed refunded"), facts
     expected = {"upload": UPLOAD, "retry-payment": RETRY}.get(command, {}).get(row, EXPECTED[row])
     assert (seen["exit"], seen["answered"], where, then) == expected, facts
