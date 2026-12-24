@@ -87,8 +87,8 @@ IMPOSSIBLE = [
      and f["state"] not in ("refund-not-imported", UNKEPT)),
     ("a saved refund with no send, or outside presenting: it is saved from a door's answer "
      "to a send, while the record is presenting, and retry-payment refuses such a record "
-     "(a record with no state is 1.1.4's, which counted no sends: a row); one whose answer "
-     "has not been given is presented again, so a door may have stopped it since",
+     "(a record with no state is 1.1.4's, which counted no sends: a row); one saved with an "
+     "answer not yet given may come from the door's route, asked after a stop",
      lambda f: f["refund"] and f["state"] is not None and f["state"] != "refund-not-imported"
      and (not f["sends"] or f["state"] not in (
          ("presenting", *STOPPED) if f["refund"] == "ungiven" else ("presenting",)))),
@@ -160,6 +160,9 @@ TABLE = [
      lambda f: f["slot"] == "none" and not f["bought_again"]),
     ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
      lambda f: f["closed"] or f["bought_again"]),
+    ("Served, its answer saved with a refund and not given yet (`ungiven`), not bought again "
+     "on purpose", RESUME,
+     lambda f: f["refund"] == "ungiven"),
     ("Served, and its answer given: a saved refund (imported or not)", IGNORE,
      lambda f: f["refund"] in ("saved", "imported")),
     ("A transaction the door answered and did not take (`terminal-unresolved`, "
@@ -206,7 +209,7 @@ TABLE = [
      "and the wallet cannot be asked now", STOP,
      lambda f: True),
 ]
-CLOSES = TABLE[16][0]          # the row whose record is closed as no-payment-found
+CLOSES = TABLE[17][0]          # the row whose record is closed as no-payment-found
 
 
 def _expected(f):
@@ -240,7 +243,7 @@ def _build(f) -> dict:
         if f["refund"] == "imported":
             record["refund_imported"] = True
         elif f["refund"] == "ungiven":
-            record["ungiven"] = True
+            record["ungiven"] = {"status": 200, "headers": {}, "body": "", "recovered": None}
     if f["undelivered"]:
         record = {"UNDELIVERED": "Your wallet made payment ...", **record}
     if f["bought_again"]:

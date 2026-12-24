@@ -728,9 +728,10 @@ CLOSED_KEEPS = (
 # plain run of that request still finds it (_same_request).
 UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
-# BEEF carries your coins' ancestry; ``transport`` says one was made) and a saved
-# refund answer (a record holding one is never closed: import-refund keeps it).
-CLOSED_DROPS = ("payment", "response")
+# BEEF carries your coins' ancestry; ``transport`` says one was made), a saved
+# refund answer (a record is closed only once the wallet took that refund in) and an
+# answer saved until it is given (closed only once it is).
+CLOSED_DROPS = ("payment", "response", "ungiven")
 
 # The members of a record (and of the ``pay`` command's ``payment`` output)
 # that say how the payment travelled.
@@ -866,12 +867,16 @@ def _close_answered(record: dict, path: Path, state: str, status: int) -> Path:
     return _closed_dir() / path.name
 
 
-def _ungiven(record: dict, path: Path) -> None:
-    """A served answer's refund is about to be saved in its record: until the answer is
-    written the record is still an open one (``_refund_saved``)."""
+def _ungiven(record: dict, path: Path, response, recovered: str | None) -> None:
+    """A served answer's refund is about to be saved in its record: the answer is saved
+    with it, as ``ungiven``, until it is written.  A record holding one is given from the
+    disk (``payment_status.give_saved``): no door is asked about it."""
     if not _waits(record):
+        record.pop("ungiven", None)             # given when the call returns
         return
-    record["ungiven"] = True
+    record["ungiven"] = {
+        "status": response.status_code, "headers": dict(response.headers),
+        "body": base64.b64encode(response.content).decode("ascii"), "recovered": recovered}
 
     def given():
         try:
@@ -881,11 +886,6 @@ def _ungiven(record: dict, path: Path) -> None:
         except (OSError, ValueError) as exc:
             log.warning("Could not update record %s: %s", own(path), exc)
     _HANDOVER[0].steps.append(given)
-
-
-def _refund_saved(record: dict) -> bool:
-    """The record holds a refund to import, and any answer beside it has been given."""
-    return "response" in record and not record.get("ungiven")
 
 
 def _waiting_refund(record: dict):
@@ -1820,9 +1820,6 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
     # Keep a journal when a refund cannot be imported, so it can be recovered.
     from lib.refund import parse_refund, process_refund
     refund = parse_refund(parsed) if isinstance(parsed, dict) else None
-    in_answer = refund is not None
-    if refund is None and status == 200:    # one saved by a run that did not give its answer
-        refund = _waiting_refund(record)
     served = status < 400
     if status == 200:
         _keep_slot(record, parsed)
@@ -1843,15 +1840,15 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
                     "satoshis": refund.satoshis, "txid": refund.txid,
                 }
                 if served:
-                    _came_back(record, refund.txid, refund.satoshis, in_answer)
+                    _came_back(record, refund.txid, refund.satoshis, in_answer=True)
         except Exception as exc:
-            if in_answer:
-                record["response"] = {
-                    "status": status, "headers": dict(response.headers),
-                    "body": base64.b64encode(response.content).decode("ascii"),
-                }
+            record["response"] = {
+                "status": status, "headers": dict(response.headers),
+                "body": base64.b64encode(response.content).decode("ascii"),
+            }
+            record.pop("refund_imported", None)     # of one saved here before it
             if served:
-                _ungiven(record, path)
+                _ungiven(record, path, response, recovered)
             record["terminal_at"] = time.time()
             command = _recovery_command(path, "import-refund")
             error = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
@@ -2530,7 +2527,9 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
         return {"no-slot": STOP, "slot-expired": IGNORE}.get(slot, RESUME), slot
     if record.get("closed_at") is not None:
         return IGNORE, "closed"
-    if _refund_saved(record):
+    if "ungiven" in record:
+        return RESUME, "ungiven"                   # its answer is on disk, and is given from it
+    if "response" in record:
         return IGNORE, "saved-refund"              # the door answered, with a refund
     state = record.get("state", "presenting")
     if state in SERVED_STATES:
@@ -3294,7 +3293,7 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
                 _say(record, "closed", fmt("{} Record: {}.", _money(record, look),
                                            own(closed or path)))
                 continue
-            if ((why == "saved-refund" or answer == STOP and record.get("ungiven"))
+            if ((why == "saved-refund" or why == "ungiven" and pay_again)
                     and not record.get("refund_imported")):
                 # The buyer's refund waits in this record: said before anything else.
                 _say(record, "refund", fmt("{}.", words(NEXT, "import_waiting", (
@@ -3415,7 +3414,10 @@ def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Res
     if "payment" not in record:
         # The wallet's answer was lost: find the payment and, inside the quote, present it.
         return _find_and_present(record, path, MAX_PAYMENT_ATTEMPTS)
-    if _refund_saved(record):
+    if "ungiven" in record:
+        from lib.payment_status import give_saved
+        return give_saved(record, path)
+    if "response" in record:
         raise PaymentError(
             fmt("Payment {}: the door's answer is saved at {}; {}", _txid(record["txid"]),
                 own(path),
