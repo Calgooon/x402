@@ -39,7 +39,8 @@ AXES = {
                  for txid in (TXID, ""))),
     "call": (None, "no-answer", "unreachable", "refused"),
     "sends": (0, 2),
-    "refund": (None, "saved", "imported"),
+    # "ungiven": saved beside a served answer that has not been written yet (_ungiven).
+    "refund": (None, "saved", "imported", "ungiven"),
     "undelivered": (False, True),
     "bought_again": (False, True),
     "closed": (False, True),
@@ -86,9 +87,17 @@ IMPOSSIBLE = [
      and f["state"] not in ("refund-not-imported", UNKEPT)),
     ("a saved refund with no send, or outside presenting: it is saved from a door's answer "
      "to a send, while the record is presenting, and retry-payment refuses such a record "
-     "(a record with no state is 1.1.4's, which counted no sends: a row)",
+     "(a record with no state is 1.1.4's, which counted no sends: a row); one whose answer "
+     "has not been given is presented again, so a door may have stopped it since",
      lambda f: f["refund"] and f["state"] is not None and f["state"] != "refund-not-imported"
-     and (not f["sends"] or f["state"] != "presenting")),
+     and (not f["sends"] or f["state"] not in (
+         ("presenting", *STOPPED) if f["refund"] == "ungiven" else ("presenting",)))),
+    ("an answer not given on a record with no state: 1.1.10 writes it only while it hands an "
+     "answer over, on a record in presenting",
+     lambda f: f["refund"] == "ungiven" and f["state"] is None),
+    ("an answer not given on an upload's record: that record keeps the answer itself "
+     "(slot_of), so it is never marked (_waits)",
+     lambda f: f["refund"] == "ungiven" and f["slot"]),
     ("UNDELIVERED with a transaction: _present_payment removes UNDELIVERED when the "
      "transaction joins (test_review3_fix1_...); or without a found sent payment and its "
      "txid: _undelivered is written only for such a payment",
@@ -151,8 +160,8 @@ TABLE = [
      lambda f: f["slot"] == "none" and not f["bought_again"]),
     ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
      lambda f: f["closed"] or f["bought_again"]),
-    ("Served: a saved refund (imported or not)", IGNORE,
-     lambda f: f["refund"] is not None),
+    ("Served, and its answer given: a saved refund (imported or not)", IGNORE,
+     lambda f: f["refund"] in ("saved", "imported")),
     ("A transaction the door answered and did not take (`terminal-unresolved`, "
      "`replayed-unconfirmed`, `expired-unclaimed`, `expired-after-send`, `window-closed`)", STOP,
      lambda f: f["payment"] and f["state"] in STOPPED),
@@ -230,6 +239,8 @@ def _build(f) -> dict:
         record["response"] = {"status": 200, "headers": {}, "body": ""}
         if f["refund"] == "imported":
             record["refund_imported"] = True
+        elif f["refund"] == "ungiven":
+            record["ungiven"] = True
     if f["undelivered"]:
         record = {"UNDELIVERED": "Your wallet made payment ...", **record}
     if f["bought_again"]:

@@ -49,7 +49,7 @@ require_requests()
 import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
-from lib.payment import paid_request, retry_payment, import_refund
+from lib.payment import handing_over, paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
@@ -287,7 +287,8 @@ def main():
 
 def run():
     try:
-        main()
+        with handing_over():        # a paid answer counts as given once it is written
+            main()
     except SystemExit:
         raise
     except Exception as e:

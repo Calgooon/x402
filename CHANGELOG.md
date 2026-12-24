@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.10
+
+**Who it is for.** Everyone who pays per use, and everyone whose tools stop a command that takes too long.
+
+- **A served call says it was served.** When the door's signed answer below 400 is handed over, `payment.state` is `delivered` and the message says "The request was served; record closed". When part of the payment came back beside it, as it does from a call priced on usage, the message says how much: "The request was served, and 794 of the 889 sats paid came back as a refund; record closed". When the wallet did not take that refund in, the message says the request was served first, then how to import it. `refunded` is said only of a request that was not served and whose payment came back.
+- **The closed record says the same.** It is closed as `delivered` and keeps the txid and satoshis of what came back, and a later command that reads it says so. A record closed by an earlier version as `refunded` beside a served answer is read as `delivered`. What a later `pay` does is as before: a request served or refunded is settled, and asking again is a new purchase.
+- **An answer counts as given once it is written.** `pay` and `retry-payment` close a payment's record after the answer is on stdout, through both scripts. A run stopped before that leaves the record open and whole; the next `pay` of the same request, or `retry-payment` on the record, goes on from that same payment and makes no new one, and gives the door's kept copy where the door keeps one. The answer waits in memory only, and the record stays locked until it is written. A program that calls the library has the answer when the call returns, and the record closes then, as before.
+- **A link the door's `owed` answer names is kept** in the record from the moment it is given, whatever the later questions of that run answer.
+- **Three rules now held by tests.** A link in an unsigned answer to the payment presented again is not kept; the HTTP library's log is restored when sending a file fails; escapes in storage's error message are undone before the signed address is left out of it.
+
 ## 1.1.9
 
 **Who it was broken for.** A buyer whose paid call ended with no signed final answer: the answer was lost, the client timed out, the door answered a 5xx or a 409, or `ERR_QUOTE_EXPIRED` to a payment presented again. 1.1.8 could only stop and send the record to the door's operator, or the buyer paid again.

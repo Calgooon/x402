@@ -68,7 +68,8 @@ STATUS_ANSWERS = (
      "`refund_owed` at its `owed_url` (paid there, now or before, the link is not kept), and "
      "one not paid when asked is kept in the record "
      "(`door_routes`) and in the `refund` result (`processed: false`, `owed_url`)",
-     "closed as `delivered` (or `refunded`, with a refund)"),
+     "closed as `delivered`, with or without a refund (the message says how many of the "
+     "satoshis paid came back), once the answer is written on stdout"),
     ("`served`, `answer_kept: false`",
      "Says the door served this payment and keeps no copy of the answer, with its `detail`. "
      "For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the "
@@ -284,10 +285,12 @@ def receipt(value):
                       value["senderIdentityKey"], sats, value["txid"])
 
 
-def _take_refund(record: dict, path: Path, said: _Said, refund) -> dict | None:
+def _take_refund(record: dict, path: Path, said: _Said, refund,
+                 answered: bool = False) -> dict | None:
     """Import a route's receipt.  Refused or failed: the route's answer is saved in
     the record (``import-refund`` reads it there) and the record stays open.  None:
-    this wallet identity took that refund in before, and the wallet was not asked."""
+    this wallet identity took that refund in before, and the wallet was not asked.
+    ``answered``: a served answer is handed over beside it."""
     from lib.refund import process_refund
     try:
         result = process_refund(refund)
@@ -301,6 +304,8 @@ def _take_refund(record: dict, path: Path, said: _Said, refund) -> dict | None:
         failure = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
     record["response"] = {"status": said.status, "headers": dict(said.response.headers),
                           "body": base64.b64encode(said.response.content).decode("ascii")}
+    if answered:
+        payment._ungiven(record, path)
     try:
         payment._save_pending(record, path)
     except OSError as exc:
@@ -416,7 +421,7 @@ def settle(record: dict, path: Path):
     payment was never presented, the door names no ``paymentStatus``, the route
     is absent, or the wallet is another identity."""
     if not (payment.valid_txid(record.get("txid")) and "payment" in record
-            and record.get("sends", 0) >= 1 and "response" not in record
+            and record.get("sends", 0) >= 1 and not payment._refund_saved(record)
             and not record.get("UNDELIVERED")):
         return None
     route = status_route(record)
@@ -464,6 +469,7 @@ def settle(record: dict, path: Path):
         if said.status == 503 or state in ("owed", "unavailable"):
             if state not in (None, "owed", "unavailable") or said.status != 503:
                 raise _open_stop(record, path, said, budget, "status_unread")
+            _keep_routes(record, said.body)         # a later question may get no answer
             if not budget.wait(BOUNDS.default_wait if said.retry_after is None
                                else said.retry_after):
                 raise _open_stop(record, path, said, budget)
@@ -573,18 +579,20 @@ def _owed_after_quote(record: dict, path: Path, said: _Said, budget: _Budget):
     raise _open_stop(record, path, said, budget)
 
 
-def _refund_fields(record: dict, path: Path, said: _Said, budget: _Budget, answered=None):
+def _refund_fields(record: dict, path: Path, said: _Said, budget: _Budget, answered=None,
+                   given: bool = True):
     """``refund`` and ``refund_owed`` beside ``served`` or ``job``: (refund result or
     None, a stop to raise or None).  A ``refund`` that is not a receipt is never
     imported.  One the paid answer's own body carries too (the same refund txid) is
-    left to that body, which imports it as any paid answer's refund: once."""
+    left to that body, which imports it as any paid answer's refund: once.  ``given``:
+    an answer is handed over."""
     result = None
     if "refund" in said.body:
         refund = receipt(said.body["refund"])
         if refund is None:
             return None, _open_stop(record, path, said, budget, "status_unread")
         if _refund_txid(answered) != refund.txid:
-            result = _take_refund(record, path, said, refund)
+            result = _take_refund(record, path, said, refund, given)
     if "refund_owed" in said.body:
         owed = said.body["refund_owed"]
         link = door_link(record, owed.get("owed_url")) if isinstance(owed, dict) else None
@@ -635,7 +643,7 @@ def _served(record: dict, path: Path, said: _Said, budget: _Budget):
         response = _read_once(record, path, budget, link)
     else:
         response = None
-    refund, stop = _refund_fields(record, path, said, budget, response)
+    refund, stop = _refund_fields(record, path, said, budget, response, response is not None)
     if stop is not None:
         raise stop
     if _waiting(refund):
@@ -689,9 +697,12 @@ def _finish(record: dict, path: Path, said: _Said, response, refund,
         response.refund_result = refund
     if _waiting(refund):
         payment._save_or_name(record, path)
-        payment._state(response, record, path, refund["error"])
+        payment._state(response, record, path, fmt("{}; {}", words(HELPER, "served"),
+                                                   own(refund["error"])))
         payment._say_recovered(response, how)
         return response
+    if refund is not None and refund.get("accepted"):
+        payment._came_back(record, refund["txid"], refund["satoshis"], in_answer=False)
     settled = payment._answer(record, path, response, 200, _json(response), None, None, False,
                               ask=False, recovered=how)
     if refund is not None and getattr(settled, "refund_result", None) is None:
