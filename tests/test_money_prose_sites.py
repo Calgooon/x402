@@ -1,7 +1,7 @@
 """No sentence about the buyer's money is written outside the one registry.
 
 Every string literal and f-string part in the helper's code (lib/payment.py,
-lib/upload.py, lib/refund.py, cli.py and scripts/) that holds a money word
+lib/upload.py, lib/refund.py, lib/action.py, cli.py and scripts/) that holds a money word
 must be (a) inside payment.MONEY_CLAUSES, or (b) an exact string in
 tests/money_prose_allowed.json, each with a one-word reason (a record key, a
 header, a flag, a command, a log line, help text, the README's table, a label,
@@ -19,7 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "x402"
 FILES = [SKILL / "lib" / "payment.py", SKILL / "lib" / "payment_status.py",
-         SKILL / "lib" / "upload.py", SKILL / "lib" / "refund.py",
+         SKILL / "lib" / "upload.py", SKILL / "lib" / "refund.py", SKILL / "lib" / "action.py",
          SKILL / "cli.py", *sorted((SKILL / "scripts").glob("*.py"))]
 MONEY = re.compile(r"(?i)\b(pay|paid|paying|pays|payments?|coins?|sats|refunds?|refunded|money|"
                    r"operators?|operator's|sent|deliver\w*|held|lost|funds?|balances?|charged|credited|"

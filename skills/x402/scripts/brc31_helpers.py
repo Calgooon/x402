@@ -14,13 +14,16 @@ Usage:
                                                    Auth + payment request; resumes an open
                                                    record of the same request instead of paying
   brc31_helpers.py retry-payment <saved-file> [--sign-multipart off|on|auto | --sign-multipart-whole]
-                                                   Present the identical saved payment again
+                                                   Present the identical saved payment again; on a
+                                                   record already served, get the door's kept answer
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
   brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL] [--pay-again]
                                                    UHRP file upload (pay /upload + PUT + public URL)
   brc31_helpers.py retry-upload <saved-file>       Send a paid upload's file again to the place its
                                                    payment bought, or give its result; never pays
-  brc31_helpers.py execute-action <json>           Execute a pending action template (broadcasts tx)
+  brc31_helpers.py execute-action <json> [--again]
+                                                   Execute a pending action template once (broadcasts
+                                                   tx); --again asks the wallet for it anew
 """
 import sys
 
@@ -262,33 +265,21 @@ def main():
         given(result)
 
     elif cmd == "execute-action":
-        action_json = sys.argv[2]
-        action_data = json.loads(action_json)
-        from lib.metanet import _call as wallet_call
-        action_result = wallet_call("createAction", {
-            "description": action_data.get("description", "Agent action"),
-            "outputs": action_data["outputs"],
-            "options": action_data.get("options", {}),
-            "labels": action_data.get("labels", ["app:x402"]),
-        })
-        txid = action_result.get("txid")
+        from lib.action import execute
+        rest = sys.argv[2:]
+        action_data = json.loads([a for a in rest if a != "--again"][0])
+        result = execute(action_data, again="--again" in rest)
         try:
-            data({
-                "txid": txid,
-                "inscription_id": f"{txid}_0" if txid else None,
-                "description": action_data.get("description"),
-            })
+            data({**result, "description": action_data.get("description")})
         except Unwritten as cut:
             from lib.payment import HELPER, NEXT, _txid, valid_txid, words
+            txid = result["txid"]
             named = _txid(txid) if valid_txid(txid) else None
             if (action_data.get("options") or {}).get("noSend"):
                 cut.lines.append(fmt("{}.", words(HELPER, "action_unsent", named)))
-            elif named:
+            else:
                 cut.lines.append(fmt("{}. {}.", words(HELPER, "action_sent", named),
                                      words(NEXT, "not_again")))
-            else:
-                cut.lines.append(fmt("{}. {}.", words(HELPER, "action_unnamed"),
-                                     words(NEXT, "look_first")))
             raise
 
     else:

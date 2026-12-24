@@ -55,12 +55,15 @@ class MetaNetClientError(Exception):
     it is False the answer was lost (a timeout, a dropped connection, an
     unreadable body) and the wallet may have acted, unless ``unreachable``
     is True: the connection was never made, so the wallet never got the call.
+    ``failed``: the answer was an HTTP 5xx, the wallet's own failure.
     """
 
-    def __init__(self, message: str, answered: bool = False, unreachable: bool = False):
+    def __init__(self, message: str, answered: bool = False, unreachable: bool = False,
+                 failed: bool = False):
         super().__init__(message)
         self.answered = answered
         self.unreachable = unreachable
+        self.failed = failed
 
 
 
@@ -141,7 +144,7 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
         raise MetaNetClientError(
             fmt("MetaNet Client /{} returned HTTP {}: {}", own(method_name), resp.status_code,
                 _quoted(error_msg)),
-            answered=True,
+            answered=True, failed=resp.status_code >= 500,
         )
 
     # Some wallet errors come back as 200 with an error field

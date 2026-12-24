@@ -542,5 +542,17 @@
  [
   "table",
   "closed as `delivered`, with or without a refund (the message says how many of the satoshis paid came back), once the answer is written on stdout"
+ ],
+ [
+  "key",
+  "action-sent"
+ ],
+ [
+  "key",
+  "action-not-sent"
+ ],
+ [
+  "key",
+  "SENT"
  ]
 ]

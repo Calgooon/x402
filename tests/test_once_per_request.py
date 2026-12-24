@@ -278,7 +278,7 @@ def test_pay_and_retry_payment_at_once_present_once(server, net, monkeypatch):
     outcomes.append(OK)
     assert payment.retry_payment(path).status_code == 200      # the one presentation
     # The run that waited reads the record again: closed, nothing written back.
-    with pytest.raises(payment.PaymentError, match="has been closed"):
+    with pytest.raises(payment.PaymentError, match="is closed"):
         payment.retry_payment(path)
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     assert len(calls) == 2 and len(actions) == 1

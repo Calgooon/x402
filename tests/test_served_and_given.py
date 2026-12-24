@@ -80,8 +80,8 @@ def test_a_served_call_with_a_part_back_says_served_and_how_much_came_back(
     assert (where, record["state"]) == ("closed", "delivered")
     # What a later command says of the record.
     code, out, said = _run(monkeypatch, capsys, entry, "retry-payment", str(_closed_path()))
-    assert code == 1 and "is closed (delivered)" in said and "served the request" in said
-    assert f"{back} of the 5 sats paid came back" in said and "will make a new payment" in said
+    assert code == 1 and "is closed (delivered)" in said and "request was served" in said
+    assert f"{back} of the 5 sats paid came back" in said and "a new purchase" in said
     # Settled, as before: asking again is a new purchase.
     door.quotes, door.txids = 1, ["34" * 32]
     door.paid.append(answer(200, {"ok": True}))
@@ -155,7 +155,7 @@ def test_a_record_an_older_version_closed_with_the_old_word_is_read_rightly(
     _closed_path().write_text(json.dumps({**record, "state": "refunded", **more}))
     code, _, said = _run(monkeypatch, capsys, entry, "retry-payment", str(_closed_path()))
     assert code == 1 and f"is closed ({read})" in said
-    assert ("served the request" in said) == (read == "delivered")
+    assert ("request was served" in said) == (read == "delivered")
     assert ("answered with a refund" in said) == (read == "refunded")
     # The same decision whatever the word: a new purchase.
     assert payment.earlier_answer(json.loads(_closed_path().read_text()), door.now[0],

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.12
+
+- **An action is asked of the wallet once.** `execute-action` writes the action's record before it asks the wallet, waits five minutes for an approval, and says whether the transaction was sent, was not sent, or may still be sent. Run again while the record is open or says it was sent, it tells what the record knows and asks nothing; only `--again`, the user's word, asks anew.
+- **A paid answer can be asked for again.** `retry-payment` on the record of a served request asks the service for the answer it kept and gives it as the first time, or its job's link, or one line saying there is no copy. It pays nothing, presents nothing and leaves the record as it is.
+- **What a closed record keeps.** Also the public key of the service that was paid, so that only its own word is taken as the kept answer.
+- **Plainer words.** A run after an answer that was not written out says so; `retry-payment` on a paid upload's closed record names the `retry-upload` command that finishes it; `import-refund` names both refunds when neither was taken in.
+
 ## 1.1.11
 
 - **A door's asked wait is kept.** A wait that a signed answer to a presentation asked for is kept while the payment can still be presented at the end of it; when it cannot, the helper goes on as if no wait had been asked.
