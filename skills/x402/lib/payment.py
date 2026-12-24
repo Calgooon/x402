@@ -2139,6 +2139,17 @@ def _wallet_lists(record: dict, window: int, keep: bool = True,
     return LISTS_NOTHING, where, look
 
 
+def _read_deep(record: dict, matches=None) -> tuple[str, str, str]:
+    """THE ONE READ that says whether the wallet holds a transaction it did not answer with,
+    for a payment and for an action alike: ``_wallet_lists``, as deep as a scan goes (the
+    helper's own cap) and within STOP_LOOK_BUDGET.  It shows it, shows nothing, or it is
+    not known (LISTS_UNKNOWN: the list could not be read, or not to its end in time).  After
+    the wallet was asked and reached, it is asked again without the user's word only on a
+    read that shows nothing."""
+    from lib.metanet import SCAN_CAP
+    return _wallet_lists(record, SCAN_CAP, budget=STOP_LOOK_BUDGET, matches=matches)
+
+
 def _connect_seen(exc: BaseException):
     """What the helper saw of the connection to the wallet, from the exception's
     cause chain: "refused", "timed_out" (no answer to the connect), or None
@@ -2166,13 +2177,18 @@ def _found(record: dict):
     return _status_class(record.get("wallet_status"))
 
 
-def _ask_wallet(record: dict, answered: bool = False, window: int = WALLET_LOOKBACK) -> str:
+def _ask_wallet(record: dict, answered: bool = False) -> str:
     """Ask the wallet (listActions, matched by the payee script) what it did. Read-only.
+
+    A look whose nothing would settle the record is ``_read_deep``: one after a refusal
+    (``answered``), and one for an unsent payment listed before.  Any other reads the
+    newest WALLET_LOOKBACK and every action since the first look.
 
     Updates ``record`` and returns the look (one of LOOKS); the words are
     ``_money(record, look)``.  A finding is kept as ``_wallet_lists`` says.
     """
-    listed, _, look = _wallet_lists(record, window)
+    listed, _, look = (_read_deep(record) if answered or _found(record) == LISTS_UNSENT
+                       else _wallet_lists(record, WALLET_LOOKBACK))
     if record.get("wallet_answer") == "found":
         return look
     if listed == LISTS_UNKNOWN:
@@ -2435,7 +2451,7 @@ def _find_and_present(record: dict, path: Path, max_attempts: int, cause=None,
         return _present_found(record, path, max_attempts, look)
     if cause is not None:
         lead = (words(WALLET, "error", (cause, record.get("terminal_at")))
-                if record.get("wallet_call") == "refused"
+                if getattr(cause, "answered", False)
                 else words(HELPER, "lost_answer", cause))
         message = (fmt("{}. {} The record of what was asked ({}) is {}. Ask your wallet again "
                        "with: {}", lead, _money(record, look), _record_amount(record), own(path),
@@ -2453,7 +2469,8 @@ def _after_wallet_error(record: dict, path: Path, exc: Exception,
                         max_attempts: int) -> requests.Response:
     """createAction raised. Never call it again for this request: find, present or stop."""
     cause = exc.__cause__ if exc.__cause__ is not None else exc
-    answered = bool(getattr(cause, "answered", False))
+    # An error that may stand beside a transaction is no refusal, whatever the list shows.
+    answered = getattr(cause, "answered", False) and not getattr(cause, "stands", False)
     record["wallet_call"] = ("refused" if answered else "unreachable"
                              if getattr(cause, "unreachable", False) else "no-answer")
     look = None
@@ -2676,7 +2693,8 @@ def _status_class(status) -> str:
 def _wallet_call(record: dict) -> str:
     """How the one createAction call ended: ``refused`` (the wallet answered no),
     ``unreachable`` (the connection was never made) or ``no-answer`` (a timeout,
-    a dropped connection, a killed run, or a record from before 1.1.8)."""
+    a dropped connection, a killed run, an error that may stand beside a
+    transaction, or a record from before 1.1.8)."""
     call = record.get("wallet_call")
     return call if call in ("refused", "unreachable") else "no-answer"
 
@@ -2738,9 +2756,11 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
     # The wallet cannot be asked now.
     if seen == LISTS_UNSENT:
         return (RESUME, "open") if quote_open else (STOP, "unsent-unknown")
-    if call != "no-answer":
-        return IGNORE, "no-sheet"                   # it refused, or never got the call
-    return (WAIT, "sheet") if ended < SHEET_GRACE else (STOP, "unknown")
+    if call == "unreachable":
+        return IGNORE, "no-sheet"                   # it never got the call
+    if call == "no-answer" and ended < SHEET_GRACE:
+        return WAIT, "sheet"
+    return STOP, "unknown"                          # refused, or no answer: not confirmed
 
 
 # A look made before a stop speaks (earlier_answer's, or the one bounded read)
@@ -2752,18 +2772,13 @@ STOP_LOOK_BUDGET = 30
 
 def _lists_now(record: dict) -> str:
     """What the wallet lists now for the record's payee script, read as deep as it allows."""
-    return _wallet_lists(record, _scan_cap(), budget=STOP_LOOK_BUDGET)[0]
-
-
-def _scan_cap() -> int:
-    from lib.metanet import SCAN_CAP
-    return SCAN_CAP
+    return _read_deep(record)[0]
 
 
 def _lists_now_into(record: dict, looked: list):
     """``lists_now`` for earlier_answer that also keeps the look, for the words."""
     def lists_now() -> str:
-        listed, _, look = _wallet_lists(record, _scan_cap(), budget=STOP_LOOK_BUDGET)
+        listed, _, look = _read_deep(record)
         looked.append(look)
         return listed
     return lists_now
@@ -3139,9 +3154,11 @@ MONEY_CLAUSES = {
         "action_not_sent": lambda h, x: "the transaction was NOT SENT",
         "action_not_made": lambda h, x: "the transaction was NOT MADE",
         "action_not_asked": lambda h, x: "this run did not ask your wallet",
-        # x is the txids.
-        "action_named": lambda h, x: (fmt("your wallet has named txid {} for this action",
-                                          joined(" and ", map(own, x)))),
+        # x is the txid, the only one named.
+        "action_named": lambda h, x: fmt("your wallet has named txid {} for this action", own(x)),
+        # x is the txids: of several named, which are this action's is the wallet's to say.
+        "action_named_some": lambda h, x: (fmt("your wallet's answers have named txid {}",
+                                               joined(" and ", map(own, x)))),
         "action_unlisted": lambda h, x: (fmt("this helper could not read your wallet's list of "
                                              "actions to see whether it is there ({})", x)),
         # x is (the minutes, the record).

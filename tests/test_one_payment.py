@@ -235,8 +235,9 @@ def test_lost_wallet_answer_never_pays_again(server, monkeypatch, listed):
 
 def test_wallet_refusal_it_confirms_closes_the_record(server, monkeypatch):
     error, actions, calls, lists = _lost_wallet(server, monkeypatch, [], answered=True)
-    # The count, then the newest 50 from each end (BRC-100 promises no order).
-    assert len(actions) == 1 and len(calls) == 1 and len(lists) == 3
+    # The count, then the whole list of 120, a page at a time (a refusal is read deep).
+    assert len(actions) == 1 and len(calls) == 1
+    assert [(asked["offset"], asked["limit"]) for asked in lists[1:]] == [(70, 50), (20, 50), (0, 20)]
     assert "answered that it refused to make the payment" in str(error)
     assert list(payment.PENDING_DIR.glob("*.json")) == []
     [closed] = list((payment.PENDING_DIR.parent / "closed").glob("*.json"))

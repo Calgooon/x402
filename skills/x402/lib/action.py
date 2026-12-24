@@ -9,7 +9,7 @@ closed as sent (or made, under ``noSend``), the action is not asked for again: o
 
 It is closed as NOT SENT only when the wallet was never reached, or when it answered an error
 that cannot stand beside a transaction (``metanet._beside_a_transaction``) AND its own list of
-actions, asked then as `pay` asks it (``payment._wallet_lists``), shows none that is this one
+actions, read deep then as `pay` reads it (``payment._read_deep``), shows none that is this one
 (``_is_listed``).  Every other ending but an answer in full leaves it open, with every txid the
 wallet named.
 """
@@ -49,10 +49,15 @@ def _plain(value):
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def _script(value) -> str:
+    """A locking script as the wallet stores it: no space round it, in small letters."""
+    return str(value or "").strip().lower()
+
+
 def _canonical(params: dict) -> dict:
     """What the wallet is asked, in one form: two spellings of one action are one.  Options at
-    their default are left out, labels are in order, scripts in small letters.  The order of
-    the outputs stays: it makes another transaction."""
+    their default are left out, labels are in order, scripts as the wallet stores them.  The
+    order of the outputs stays: it makes another transaction."""
     asked = _plain(params)
     if isinstance(asked["options"], dict):
         asked["options"] = {key: value for key, value in asked["options"].items()
@@ -61,7 +66,7 @@ def _canonical(params: dict) -> dict:
         asked["labels"] = sorted(asked["labels"], key=str)
     for output in asked["outputs"] if isinstance(asked["outputs"], list) else ():
         if isinstance(output, dict) and "lockingScript" in output:
-            output["lockingScript"] = str(output["lockingScript"]).lower()
+            output["lockingScript"] = _script(output["lockingScript"])
     return asked
 
 
@@ -120,10 +125,12 @@ def _ask(params: dict, record: dict, path: Path, earlier: list) -> dict:
         lead = words(WALLET, "error", (exc, time.time()))
         _name(record, path, exc.txids)
         if not (stands or exc.failed):          # its own failure does not say what it did
-            listed = _is_listed(params, path)
-            if listed is None:
+            seen, listed = _is_listed(params)
+            if seen == payment.LISTS_NOTHING:
                 raise _not_sent(record, path, earlier, exc, True) from exc
             lead = fmt("{}. {}", lead, listed)
+            if seen != payment.LISTS_UNKNOWN:       # it may be another: the user can tell
+                raise _not_known(earlier, record, path, lead, again=True) from exc
         raise _not_known(earlier, record, path, lead) from exc
     finally:
         notice.cancel()
@@ -157,13 +164,13 @@ def _name(record: dict, path, txids) -> None:
             pass
 
 
-def _is_listed(params: dict, path: Path):
-    """None when the wallet's own list of actions, asked now, shows none that is this action;
-    else what it shows, or that it could not be read.
+def _is_listed(params: dict) -> tuple:
+    """Whether the wallet's own list of actions, read deep now, shows this action: the look
+    (LISTS_NOTHING, LISTS_UNKNOWN when it could not be read, else it does), and its words.
 
     An action in the list is this one when it has this description and holds every output
     asked for (satoshis and locking script, each as many times as asked; the wallet adds its
-    own change).  Where the list does not tell the outputs or a script, it may be this one.
+    own change).  Where the list tells no outputs, or not a script, it may be this one.
     One whose txid the wallet named for any action before is not: this request's is new."""
     known = set()
     for folder in (payment.PENDING_DIR, payment._closed_dir()):
@@ -172,16 +179,16 @@ def _is_listed(params: dict, path: Path):
                 known.update(txid.lower() for txid in _txids(json.loads(file.read_text())))
             except (OSError, ValueError, AttributeError):
                 continue
-    wanted = [(output.get("satoshis"), str(output.get("lockingScript") or "").lower())
+    wanted = [(output.get("satoshis"), _script(output.get("lockingScript")))
               for output in params["outputs"] if isinstance(output, dict)]
 
     def matches(action: dict) -> bool:
         if (action.get("description") != params["description"]
                 or str(action.get("txid")).lower() in known):
             return False
-        if not isinstance(action.get("outputs"), list):
+        if not action.get("outputs") or not isinstance(action["outputs"], list):
             return True
-        left = [(output.get("satoshis"), str(output.get("lockingScript") or "").lower())
+        left = [(output.get("satoshis"), _script(output.get("lockingScript")))
                 for output in action["outputs"] if isinstance(output, dict)]
         for satoshis, script in wanted:
             found = next((each for each in ((satoshis, script), (satoshis, "")) if each in left),
@@ -193,16 +200,15 @@ def _is_listed(params: dict, path: Path):
 
     look = {}
     try:
-        listed, why, seen = payment._wallet_lists(look, payment.WALLET_LOOKBACK, matches=matches,
-                                                  budget=payment.STOP_LOOK_BUDGET)
+        _, why, seen = payment._read_deep(look, matches=matches)
     except KeyboardInterrupt as exc:
-        listed, why, seen = payment.LISTS_UNKNOWN, type(exc).__name__, None
+        why, seen = type(exc).__name__, payment.LISTS_UNKNOWN
     if seen == payment.LISTS_NOTHING:
-        return None
-    if listed == payment.LISTS_UNKNOWN:
-        return words(HELPER, "action_unlisted", why)
+        return seen, own("")
+    if seen == payment.LISTS_UNKNOWN:
+        return seen, words(HELPER, "action_unlisted", why)
     txid = look.get("txid")
-    return words(WALLET, "action_listed", (txid if valid_txid(txid) else None,
+    return seen, words(WALLET, "action_listed", (txid if valid_txid(txid) else None,
                                            look.get("wallet_status", "failed"), time.time()))
 
 
@@ -241,11 +247,12 @@ def _not_sent(record, path, earlier, exc, refused) -> ActionStop:
     return ActionStop(fmt("{} {} Record: {}.", said, _known(earlier), own(earlier[0][0])))
 
 
-def _not_known(earlier: list, record: dict, path: Path, lead) -> ActionStop:
-    """No answer that says what came of it: the record stays open."""
+def _not_known(earlier: list, record: dict, path: Path, lead, again=False) -> ActionStop:
+    """No answer that says what came of it: the record stays open.  ``again``: name --again."""
     before = [found for found in earlier if found[1].get("state") != ASKED]
-    return ActionStop(fmt("{}{}. {} Record: {}.", fmt("{} ", _known(before)) if before else own(""),
-                          lead, _open_words(record), own(path)))
+    return ActionStop(fmt("{}{}. {} Record: {}.{}", fmt("{} ", _known(before)) if before else
+                          own(""), lead, _open_words(record), own(path),
+                          fmt(" {}.", words(NEXT, "action_again")) if again else own("")))
 
 
 def _earlier(path: Path, no_send: bool) -> list:
@@ -277,22 +284,27 @@ def said(record: dict) -> own:
         txid = record.get("txid")
         named = own(txid) if valid_txid(txid) else None
         form = "action_sent" if state == SENT and named else "action_unsent"
-        return fmt("{}. {}. {}{}.", lead, words(HELPER, form, named), _named(
-            [each for each in _txids(record) if each != txid]), words(NEXT, "not_again"))
+        return fmt("{}. {}. {}{}.", lead, words(HELPER, form, named),
+                   _named(record, txid), words(NEXT, "not_again"))
     if state == NOT_SENT:
         return fmt("{}. {}.", lead, words(HELPER, "action_not_made" if record["action"]["no_send"]
                                           else "action_not_sent"))
     return fmt("{}. {}", lead, _open_words(record))
 
 
-def _named(txids: list) -> own:
-    txids = list(dict.fromkeys(txids))
-    return fmt("{}. ", words(HELPER, "action_named", txids)) if txids else own("")
+def _named(record: dict, said=None) -> own:
+    """The txids the wallet named, but the one already ``said``."""
+    txids = list(dict.fromkeys(_txids(record)))
+    left = [txid for txid in txids if txid != said]
+    if not left:
+        return own("")
+    return fmt("{}. ", words(HELPER, "action_named", *left) if len(txids) == 1
+               else words(HELPER, "action_named_some", left))
 
 
 def _open_words(record: dict) -> own:
     kept = record["action"]
     named = kept["description"]
     return fmt("{}. {}{}. {}.", words(COND, "action_may_be", own(
-        "MADE" if kept["no_send"] else "SENT")), _named(_txids(record)), words(NEXT, "action_look", fmt(
+        "MADE" if kept["no_send"] else "SENT")), _named(record), words(NEXT, "action_look", fmt(
             " (described as {})", str(named)) if named else own("")), words(NEXT, "not_again"))
