@@ -30,7 +30,6 @@ import base64
 import calendar
 import hashlib
 import logging
-import math
 import requests
 import time
 import shlex
@@ -109,7 +108,7 @@ PAID_ANSWERS = (
      'Stops. A paid send never follows a redirect; names the target',
      'kept; `retry-payment` presents the same payment while the window is open'),
     ('408 or 429 (signed or not), or a signed 503 with `retryable: true`, `ERR_PAYMENT_UNAVAILABLE` or `ERR_HEADER_SERVICE_UNAVAILABLE` (`retryable` is read on a 503 only)',
-     'Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open',
+     'Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open (a wait that ends after the window: "A wait the door asked for", below)',
      'kept'),
     ('401',
      'One fresh handshake, then the SAME payment; a 401 after that stops, as the 4xx row below; for a multipart payment the stop names the `X402_SIGN_MULTIPART_BOUNDARY` switch and `retry-payment --sign-multipart`, and under `auto` an unsigned 401 first gets the SAME payment once more, signed in the other form',
@@ -130,7 +129,7 @@ PAID_ANSWERS = (
      'Stops. Never pays again; names the txid and the record',
      'kept; `retry-payment` presents the same payment while the window is open'),
     ('Signed 202',
-     'Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows; keeps any `prediction_id`, `job_id`, `poll_url` or `owed_url` it names',
+     'Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows (a wait that ends after the window: "A wait the door asked for", below); keeps any `prediction_id`, `job_id`, `poll_url` or `owed_url` it names',
      'kept, with those fields'),
     ('A signed body carrying `refund` or `excessRefund`',
      'Imports the refund into the wallet (one this wallet identity already took in is not '
@@ -720,7 +719,7 @@ CLOSED_KEEPS = (
     "undelivered_later_why", "undelivered_later_detail",
     # What the door answered when asked what happened to the payment (1.1.9).
     "door_status",
-    # A paid upload's file and the place its answer named for it (1.1.9, _keep_slot).
+    # A paid upload's file and the place its answer named for it (1.1.9, _in_hand).
     "upload",
     # What came back beside a served answer (1.1.10, _came_back).
     "refunds",
@@ -889,9 +888,7 @@ def _ungiven(record: dict, path: Path, response, recovered: str | None) -> None:
     if "upload" in record:
         record.pop("ungiven", None)             # its record keeps the answer (slot_of)
         return
-    record["ungiven"] = {
-        "status": response.status_code, "headers": dict(response.headers),
-        "body": base64.b64encode(response.content).decode("ascii"), "recovered": recovered}
+    record["ungiven"] = {**_saved_answer(response), "recovered": recovered}
     if not _waits(record):
         return                                  # given when the call returns
 
@@ -1225,13 +1222,31 @@ def upload_slot(parsed, facts: dict) -> dict | None:
             "hosted_until": _hosting_ends(facts, headers), "requiredHeaders": headers}
 
 
-def _keep_slot(record: dict, parsed) -> None:
-    """A paid upload's answer: the place it names joins the record before the record is
-    closed, so it is on disk before any of the file is sent."""
+def _in_hand(record: dict, path: Path, parsed, *carriers) -> None:
+    """THE one step of every path on which a paid upload's answer comes into hand, before any
+    wallet call or request that follows: the place it names joins the record, and the record
+    is on disk as served, with the first refund of ``carriers`` (the answers that may hold
+    one) that the wallet has not taken in.  The next `upload` of the file goes on from it."""
+    from lib.refund import parse_refund
     slot = (upload_slot(parsed, record["upload"]) if isinstance(record.get("upload"), dict)
             else None)
-    if slot is not None:
-        record["upload"] = slot
+    if slot is None:
+        return
+    record["upload"] = slot
+    kept = {**record, "state": "delivered"}
+    for carrier in carriers:
+        body = carrier.json()
+        if isinstance(body, dict) and parse_refund(body) is not None:
+            kept["response"] = _saved_answer(carrier)
+            kept.pop("refund_imported", None)       # of one saved here before it
+            break
+    _save_or_name(kept, path)
+
+
+def _saved_answer(response) -> dict:
+    """An answer as a record keeps it."""
+    return {"status": response.status_code, "headers": dict(response.headers),
+            "body": base64.b64encode(response.content).decode("ascii")}
 
 
 def _slot_until(kept: dict) -> float | None:
@@ -1359,6 +1374,7 @@ def _ending(entry):
     def run(*args, **kwargs):
         _ENDING_RECORD[0] = None
         _ASKED_UNTIL.clear()
+        _UNWAITED.clear()
         try:
             response = entry(*args, **kwargs)
         except BaseException as stop:
@@ -1495,11 +1511,18 @@ def import_refund(path: str | Path) -> dict:
     if not isinstance(record.get("response"), dict):
         raise PaymentError(fmt("{}.", words(HELPER, "no_saved_answer", (
             own(path), checked(_outcome(record), RECORD_STATES)))))
-    refund = parse_refund(json.loads(base64.b64decode(record["response"]["body"])))
+    body = json.loads(base64.b64decode(record["response"]["body"]))
+    refund = parse_refund(body)
     if refund is None:
         raise PaymentError(fmt("{}.", words(HELPER, 'no_refund')))
     result = process_refund(refund, ask_always=True)      # always asks (README, "Refunds")
     if not result.get("accepted", False):
+        raise PaymentError(fmt("{}; the saved answer is kept.",
+                               words(WALLET, 'refund_refused', time.time())))
+    inner = _inner_refund(body)
+    if (inner is not None and inner.txid != refund.txid and valid_txid(inner.txid)
+            and not (PENDING_DIR / f"refund-{inner.txid}.json").exists()
+            and not process_refund(inner).get("accepted", False)):
         raise PaymentError(fmt("{}; the saved answer is kept.",
                                words(WALLET, 'refund_refused', time.time())))
     if record.get("refund_imported"):
@@ -1508,6 +1531,15 @@ def import_refund(path: str | Path) -> dict:
     record["refund_imported"] = True
     _save_pending(record, path)
     return result
+
+
+def _inner_refund(body):
+    """The receipt inside the kept answer that a payment route's saved answer carries, or
+    None: a run stopped before it was offered or saved in its own file left it only here."""
+    from lib.refund import parse_refund
+    answer = body.get("answer")
+    kept = answer.get("body") if isinstance(answer, dict) else None
+    return parse_refund(kept) if isinstance(kept, dict) else None
 
 
 def _refund_printed(path: Path, exc: OSError, refund, error: str) -> str:
@@ -1540,9 +1572,10 @@ def _retry_after(response, default: float = 5) -> float:
 
 
 # The latest time a signed answer of the door asked, in this run, not to be sent a payment
-# before, by the payment's txid; math.inf once the payment was presented without that wait
+# before, by the payment's txid; and the payments this run presented once without such a wait
 # (_may_present).
 _ASKED_UNTIL: dict = {}
+_UNWAITED: set = set()
 
 
 def _hear_wait(record: dict, response) -> None:
@@ -1560,20 +1593,23 @@ def _may_present(record: dict, wait, refused=None) -> bool:
     """THE one rule of every presentation of a payment presented before: no earlier than the
     latest time a signed answer of its door asked for, while it can still be presented then.
     ``wait(seconds)`` waits the time left; False, with nothing waited, when the bounds of the
-    path that presents (the quote's end, ``BOUNDS``) end first.  Then the payment comes
-    before the wait: it is presented at once, one time in a run.  ``refused``: a 401
-    answered before a fresh handshake, heard first."""
+    path that presents (the quote's end, ``BOUNDS``) end first.  Then the payment is presented
+    once more without that wait, and the run goes on; one such presentation in a run, so a
+    second wait that does not fit ends its presentations.  ``refused``: a 401 answered before
+    a fresh handshake, heard first."""
     if refused is not None:
         _hear_wait(record, refused)
         if refused.signature_verdict == "signed":
             record["last_answer"] = {"status": refused.status_code, "signed": True}
     txid = record.get("txid")
-    until = _ASKED_UNTIL.get(txid, 0)
-    left = until - time.time()
+    left = _ASKED_UNTIL.get(txid, 0) - time.time()
     if left < 0.001 or wait(left):          # under a millisecond: a clock's rounding
         return True
-    _ASKED_UNTIL[txid] = math.inf
-    return until != math.inf
+    if txid in _UNWAITED:
+        return False
+    _UNWAITED.add(txid)
+    del _ASKED_UNTIL[txid]
+    return True
 
 
 def _multipart_note(record: dict, sign_whole: bool) -> str:
@@ -1660,7 +1696,9 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                     break
                 ordinary_retries += 1
             if retry_after is not None:
-                time.sleep(min(retry_after, max(0, record["expires_at"] - time.time())))
+                if not wait(retry_after) and (
+                        _ASKED_UNTIL.get(record["txid"], 0) < record["expires_at"]):
+                    break           # this helper's own wait; one the door asked for: below
                 retry_after = None
             else:
                 delay = PAYMENT_BACKOFF[ordinary_retries - 1]
@@ -1797,6 +1835,11 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             last_error = fmt("the door answered HTTP 202 (pending)")
             free_retry = True
             retry_after = max(1, _retry_after(response))
+            if time.time() + retry_after >= record["expires_at"]:
+                # Presented again without its wait, it is one of the six sends below.
+                unavailable_attempts += 1
+                if unavailable_attempts >= MAX_UNAVAILABLE_ATTEMPTS:
+                    break
             continue
         # ``retryable`` is read on a 503 only.  Some doors also set it on a signed
         # 500 that carries an owed claim, where it means the owed refund can be
@@ -1901,10 +1944,10 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
     from lib.refund import parse_refund, process_refund
     refund = parse_refund(parsed) if isinstance(parsed, dict) else None
     served = status < 400
-    if status == 200:
-        _keep_slot(record, parsed)
     if (status == 200 or refund) and recovered is None:
         _final_routes(record, parsed)
+    if status == 200:
+        _in_hand(record, path, parsed, response)
     if status == 200 and recovered is None and record.get("answer_lost"):
         recovered = PRESENTED_AGAIN
     taken_before = False
@@ -1922,10 +1965,7 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
                 if served:
                     _came_back(record, refund.txid, refund.satoshis, in_answer=True)
         except Exception as exc:
-            record["response"] = {
-                "status": status, "headers": dict(response.headers),
-                "body": base64.b64encode(response.content).decode("ascii"),
-            }
+            record["response"] = _saved_answer(response)
             record.pop("refund_imported", None)     # of one saved here before it
             if served and _waits(record):
                 _ungiven(record, path, response, recovered)

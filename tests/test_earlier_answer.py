@@ -120,7 +120,7 @@ IMPOSSIBLE = [
      lambda f: f["state"] == UNKEPT and (f["payment"] or f["wallet"] is not None
                                          or f["call"] is not None or f["refund"] is not None
                                          or f["undelivered"] or not f["sends"])),
-    ("a place for an upload's file on a record that holds no paid answer: _keep_slot writes it "
+    ("a place for an upload's file on a record that holds no paid answer: _in_hand writes it "
      "only from one, which closes the record or saves the refund in it",
      lambda f: f["slot"] and f["slot"] != "none" and not (
          f["state"] in ("delivered", "refunded") and f["closed"]

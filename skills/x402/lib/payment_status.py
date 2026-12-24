@@ -315,10 +315,11 @@ def _take_refund(record: dict, path: Path, said: _Said, refund, answered=None,
         failure = words(payment.WALLET, "refund_refused", time.time(), cap=False)
     except Exception as exc:
         failure = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
-    record["response"] = {"status": said.status, "headers": dict(said.response.headers),
-                          "body": base64.b64encode(said.response.content).decode("ascii")}
+    record["response"] = payment._saved_answer(said.response)
     if answered is not None:
         payment._ungiven(record, path, answered, how)
+    elif how is not None:                   # served, no copy kept: a plain `pay` stops on it
+        record["state"] = payment.SERVED_UNKEPT
     try:
         payment._save_pending(record, path)
     except OSError as exc:
@@ -600,15 +601,18 @@ def _refund_fields(record: dict, path: Path, said: _Said, budget: _Budget, answe
     imported.  One the paid answer's own body carries too (the same refund txid) is
     left to that body, which imports it as any paid answer's refund: once.  ``answered``:
     the answer handed over (None: there is none), and ``how`` it was got."""
-    result = None
+    result, parsed = None, _json(answered) if answered is not None else None
     if isinstance(said.body.get("refund_owed"), dict):
         _keep_routes(record, said.body["refund_owed"])      # on disk before it is asked
+    payment._in_hand(record, path, parsed, said.response, answered)
     if "refund" in said.body:
         refund = receipt(said.body["refund"])
         if refund is None:
             return None, _open_stop(record, path, said, budget, "status_unread")
         if _refund_txid(answered) != refund.txid:
             result = _take_refund(record, path, said, refund, answered, how)
+            if not _waiting(result):        # taken in: the answer's own may still wait
+                payment._in_hand(record, path, parsed, answered)
     if "refund_owed" in said.body:
         owed = said.body["refund_owed"]
         link = door_link(record, owed.get("owed_url")) if isinstance(owed, dict) else None
@@ -708,7 +712,6 @@ def _finish(record: dict, path: Path, said: _Said, response, refund,
     copy, or (a job) by asking the door."""
     _note(record, said, final=said)
     payment._keep_door_routes(record, _json(response))
-    payment._keep_slot(record, _json(response))
     return _hand_over(record, path, response, refund, how)
 
 
