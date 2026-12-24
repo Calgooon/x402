@@ -20,11 +20,13 @@ The same faked door as tests/test_payment_status.py.  No socket is reached.
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 import pytest
 import requests
 
+from conftest import FileResponse
 from lib import payment, payment_status
 from test_payment_status import (JOB, NOT_KNOWN, RECEIPT, SERVED, SERVER, TXID, URL, _closed,
                                  _open, answer, door)  # noqa: F401  (the fixture)
@@ -36,10 +38,14 @@ def _main(monkeypatch, entry: str, *argv) -> int:
     """Run an entry point as its process runs: brc31_helpers.py's ``run`` (its stop
     printed as the JSON error object), cli.py's ``main``.  The exit code."""
     import sys
-    if entry == "cli":
+    if entry in ("cli", "cli -v"):
         import cli
-        monkeypatch.setattr(sys, "argv", ["cli.py", *argv])
-        return cli.main()
+        monkeypatch.setattr(sys, "argv", ["cli.py", *entry.split()[1:], *argv])
+        level = logging.getLogger().level
+        try:
+            return cli.main()
+        finally:
+            logging.getLogger().setLevel(level)
     monkeypatch.setattr(sys, "argv", ["brc31_helpers.py", *argv])
     helpers = _helpers()
     try:
@@ -124,9 +130,10 @@ ROWS = {
         covers="`not_credited`",
         status=lambda o: [answer(200, _with({"txid": TXID, "state": "not_credited",
                                              "detail": "nothing was taken"}, o))]),
-    "not_known twice": dict(
+    "not_known": dict(
         covers="404 whose signed body says `state: \"not_known\"`",
-        status=lambda o: [answer(404, _with(NOT_KNOWN, o))] * 2),
+        status=lambda o: [answer(404, _with(NOT_KNOWN, o))] * 30,
+        paid=[answer(409, {"code": "ERR_PAYMENT_REPLAYED"})]),
     "route absent": dict(
         covers="Any other signed 404 (no `state`)",
         status=lambda o: [answer(404, {"error": "not found"})]),
@@ -175,8 +182,8 @@ UPLOAD_ROWS = {
             "uploadURL": LIVE, "requiredHeaders": {
                 "x-amz-meta-custom-time": "1970-01-01T00:10:00.000Z"}}),
         "the place has expired, the file there": dict(
-            put=requests.Timeout("timed out"), place={"uploadURL": EXPIRED}, get={SLOT: 200},
-            ends="given"),
+            put=requests.Timeout("timed out"), place={"uploadURL": EXPIRED},
+            get={SLOT: FileResponse(b"hello")}, ends="given"),
         "interrupted reading the manifest": dict(
             get={SERVER + "/.well-known/x402-info": KeyboardInterrupt()}, ends="interrupted"),
         "interrupted checking the address": dict(get={SLOT: KeyboardInterrupt()},
@@ -209,7 +216,7 @@ EXPECTED = {
     "served with answer": ANSWERED, "served, not kept": UNKEPT_STOP, "job": ANSWERED,
     "unconfirmed": ANSWERED, "refunded": (1, False, "closed refunded", "pays"),
     "owed": OPEN, "not_credited": (1, False, "closed not-credited", "pays"),
-    "not_known twice": AS_1_1_8, "route absent": AS_1_1_8, "no signed answer": OPEN,
+    "not_known": OPEN, "route absent": AS_1_1_8, "no signed answer": OPEN,
     "unknown state": OPEN, "bounds run out": OPEN, "guard: served, not kept": UNKEPT_STOP,
     "guard: open, asked again, answered": ANSWERED, "guard: open, asked again, runs out": OPEN,
     **{row: UPLOAD_ENDS[spec.get("ends", "live")] for row, spec in UPLOAD_ROWS.items()},
@@ -391,7 +398,8 @@ def _addresses(monkeypatch, outcomes: dict) -> None:
             return door_get(url, **kwargs)
         if isinstance(outcomes[url], BaseException):
             raise outcomes[url]
-        return FakeResponse(outcomes[url])
+        outcome = outcomes[url]
+        return outcome if isinstance(outcome, FakeResponse) else FakeResponse(outcome)
     monkeypatch.setattr(requests, "get", get)
 
 
@@ -400,6 +408,9 @@ def _storage(monkeypatch, outcome) -> None:
     from conftest import FakeResponse
 
     def put(url, **kwargs):
+        # As the HTTP library logs every request it makes, at its debug level.
+        logging.getLogger("urllib3.connectionpool").debug(
+            '%s://%s:%s "%s %s %s" %s %s', "https", "storage", 443, "PUT", url, "HTTP/1.1", 0, 0)
         if isinstance(outcome, BaseException):
             raise outcome
         return FakeResponse(outcome)
@@ -433,11 +444,12 @@ def _first_retry(door, owed):
 
 # `retry-payment` after the quote presents nothing and marks nothing: the record stays
 # open as it was, and a plain `pay` stops on it.
-RETRY = {"unconfirmed": OPEN, "not_known twice": OPEN, "route absent": OPEN}
+RETRY = {"unconfirmed": OPEN, "route absent": OPEN}
 CASES = [(row, owed, entry, command) for command in PAYING for row in ROWS
          if not (command == "retry-payment" and row in GUARD_ROWS)
          and not (command != "upload" and row in UPLOAD_ROWS)
-         for owed in OWED_VARIANTS for entry in ("helpers", "cli")]
+         for owed in OWED_VARIANTS for entry in ("helpers", "cli", "cli -v")
+         if entry != "cli -v" or owed == "none"]            # every ending once with -v
 
 
 @pytest.mark.parametrize("row,owed,entry,command", CASES)

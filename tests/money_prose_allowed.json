@@ -389,6 +389,10 @@
  ],
  [
   "label",
+  "Payment {}: {}. {} Saved payment: {}.{} {}"
+ ],
+ [
+  "label",
   "Payment {}: a send starts only once the record says so on disk{}. {}.{}"
  ],
  [
@@ -469,7 +473,7 @@
  ],
  [
   "table",
-  "Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 says it. Never leads to a new payment"
+  "Presents the SAME payment again first, once in a run, while the quote is open; then asks again each minute within the bounds. If the door still does not know it, the stop names the operator and the `retry-payment` command that asks again later. Never leads to a new payment"
  ],
  [
   "table",

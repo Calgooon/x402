@@ -183,3 +183,5 @@ def install(level: int = logging.WARNING, layout: str = "%(message)s") -> None:
     voice.setFormatter(logging.Formatter(layout))
     root.addHandler(voice)
     root.setLevel(level)
+    # The HTTP library's debug line holds the whole address, a signed one too: never said.
+    logging.getLogger("urllib3").setLevel(max(level, logging.INFO))

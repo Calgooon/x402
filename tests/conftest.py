@@ -84,6 +84,20 @@ class FakeResponse:
         return self._body
 
 
+class FileResponse(FakeResponse):
+    """An address that serves these bytes, in pieces; ``read`` counts what was taken."""
+
+    def __init__(self, content: bytes, status_code=200, piece=4):
+        super().__init__(status_code)
+        self.content, self.piece, self.read = content, piece, 0
+
+    def iter_content(self, chunk_size=1):
+        for at in range(0, len(self.content), self.piece):
+            piece = self.content[at:at + self.piece]
+            self.read += len(piece)
+            yield piece
+
+
 class FakeNet:
     """Routes wallet and server traffic; records every call."""
 

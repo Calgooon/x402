@@ -19,7 +19,7 @@ import pytest
 import requests
 
 import test_payment_status
-from conftest import FakeResponse
+from conftest import FakeResponse, FileResponse
 from lib import payment, upload
 from test_every_ending import _documents, _main
 from test_payment_status import (RECEIPT, SERVER, TXID, _closed, _open, answer,
@@ -57,7 +57,7 @@ class Storage:
                 if url.startswith(start):
                     if isinstance(outcome, BaseException):
                         raise outcome
-                    return FakeResponse(outcome)
+                    return outcome if isinstance(outcome, FakeResponse) else FakeResponse(outcome)
             return door_get(url, **kwargs)
         monkeypatch.setattr(requests, "get", get)
 
@@ -327,7 +327,7 @@ def test_an_expired_place_whose_file_is_at_its_address_is_the_result(
     storage.outcomes.append(requests.Timeout("the answer was lost"))
     assert _run(monkeypatch, capsys, entry, *storage.argv)[0] == 1
     door.now[0] = 1000 + LIVES
-    storage.gets = {STORAGE: 200}
+    storage.gets = {STORAGE: FileResponse(b"hello")}
     argv = storage.argv if again == "upload" else ["retry-upload", str(_closed_path())]
     code, out, said = _run(monkeypatch, capsys, entry, *argv)
     assert code == 0 and out["publicURL"] == STORAGE and out["verified"] is True
@@ -349,7 +349,7 @@ def test_a_place_is_not_used_after_the_hosting_paid_for_has_ended(
     storage.outcomes.append(requests.ConnectionError("dropped"))
     assert _run(monkeypatch, capsys, entry, *storage.argv)[0] == 1
     door.now[0] = 1000 + 3600
-    storage.gets = {STORAGE: 200}           # past its hosting, a file there is not the result
+    storage.gets = {STORAGE: FileResponse(b"hello")}    # past its hosting, a file there is not the result
     code, out, said = _run(monkeypatch, capsys, entry, "retry-upload", str(_closed_path()))
     assert code == 1 and len(storage.puts) == 1
     assert "expired at 1970-01-01 01:16:40 UTC" in said and "is a new purchase" in said

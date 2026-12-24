@@ -489,12 +489,12 @@ def test_not_credited_closes_and_a_fresh_payment_may_be_sent(door):
     assert [r for r in _open(door)] == []
 
 
-def test_not_known_asks_once_more_after_60_seconds_then_it_is_the_operator_s(door, capsys):
-    door.status.extend([answer(404, NOT_KNOWN), answer(404, NOT_KNOWN)])
+def test_not_known_is_asked_each_minute_then_it_is_the_operator_s(door):
+    door.status.extend([answer(404, NOT_KNOWN)] * 30)
     with pytest.raises(payment.PaymentError) as stop:
         _pay(door)
-    assert len(door.asked()) == 2 and door.sleeps.count(60) == 1
-    assert "does not know" in capsys.readouterr().err
+    assert len(door.asked()) == 10 and door.sleeps.count(60) == 9
+    assert "does not know" in str(stop.value) and "retry-payment" in str(stop.value)
     assert "operator" in str(stop.value) and TXID in str(stop.value)
     assert len(door.actions) == 1 and len(_open(door)) == 1
 
@@ -622,14 +622,14 @@ def test_a_record_left_open_is_asked_about_again_by_a_later_pay(door, how):
 
 
 @pytest.mark.parametrize("how", ["bounds ran out", "first run stopped"])
-def test_a_later_pay_says_the_operator_only_after_not_known_twice(door, how, capsys):
+def test_a_later_pay_says_the_operator_only_after_minutes_of_not_known(door, how):
     asked, sends = _left_open(door, how)
-    door.status.extend([answer(404, NOT_KNOWN), answer(404, NOT_KNOWN)])
+    door.status.extend([answer(404, NOT_KNOWN)] * 30)
     with pytest.raises(payment.PaymentError) as stop:
         _pay_later(door)
-    assert len(door.asked()) == asked + 2 and "does not know" in capsys.readouterr().err
-    assert "An earlier record for this request is not settled" in str(stop.value)
-    assert "operator" in str(stop.value)
+    assert len(door.asked()) == asked + 10 and "does not know" in str(stop.value)
+    assert "operator" in str(stop.value) and "retry-payment" in str(stop.value)
+    assert len([r for r in door.requests if r[1] == URL]) == sends     # no quote, no send
     assert len(door.actions) == 1 and len(_open(door)) == 1
 
 

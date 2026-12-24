@@ -17,8 +17,8 @@ record is closed only on a final word: ``served``, ``refunded``,
 helper does not read the job, and does not judge a job's state from a poll's
 words).  Every refund receipt the door gives is imported once.  ``door_link`` is
 the one check of a link a door names.  Nothing here calls createAction: the
-only payment it presents is the record's own (``payment._present_again``), and
-``not_known`` leads to no payment of any kind.
+only payment it presents is the record's own (``payment._present_again``), on
+``unconfirmed`` and, once in a run, on ``not_known``; neither leads to a new one.
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class Bounds(NamedTuple):
     seconds: float          # from the first question to the last, in one run
     longest_wait: float     # a door's Retry-After longer than this is waited as this
     shortest_wait: float    # and one shorter (zero, negative) as this
-    not_known_wait: float   # the one wait before asking again after `not_known`
+    not_known_wait: float   # the wait before each question after `not_known`
     default_wait: float     # the wait when the door names none, or did not answer
 
 
@@ -110,8 +110,10 @@ STATUS_ANSWERS = (
      "Says the door did not credit this payment and took nothing; `pay` makes a new payment",
      "closed as `not-credited`"),
     ("404 whose signed body says `state: \"not_known\"`",
-     "Asks once more after 60 seconds; a second `not_known` is the operator's case, as 1.1.8 "
-     "says it. Never leads to a new payment",
+     "Presents the SAME payment again first, once in a run, while the quote is open; then asks "
+     "again each minute within the bounds. If the door still does not know it, the stop names "
+     "the operator and the `retry-payment` command that asks again later. Never leads to a new "
+     "payment",
      "kept"),
     ("Any other signed 404 (no `state`)",
      "The route is absent on that build: reads the manifest again and does what 1.1.8 does",
@@ -412,7 +414,7 @@ def settle(record: dict, path: Path):
     (the record closed on a final word, or kept open with the command to ask
     again); returns None when nothing here applies and 1.1.8's stop follows: the
     payment was never presented, the door names no ``paymentStatus``, the route
-    is absent, the wallet is another identity, or it is the operator's case."""
+    is absent, or the wallet is another identity."""
     if not (payment.valid_txid(record.get("txid")) and "payment" in record
             and record.get("sends", 0) >= 1 and "response" not in record
             and not record.get("UNDELIVERED")):
@@ -429,7 +431,7 @@ def settle(record: dict, path: Path):
     txid = record["txid"].lower()
     budget = _Budget(record)
     said = None
-    not_known_once = False
+    not_known = 0               # how many times the door has said so in this run
     while True:
         if not budget.take():
             raise _open_stop(record, path, said, budget)
@@ -450,11 +452,14 @@ def settle(record: dict, path: Path):
                 return None
             if state != "not_known":
                 raise _open_stop(record, path, said, budget, "status_unread")
-            if not_known_once:
-                return _operator(record, path, said, "not_known", ("", time.time()))
-            not_known_once = True
+            not_known += 1
+            if not_known == 1:                  # the same payment first, before any wait
+                presented = payment._present_again(record, path)
+                if presented is not None:
+                    return presented
             if not budget.wait(BOUNDS.not_known_wait):
-                raise _open_stop(record, path, said, budget)
+                raise (_operator(record, path, said, not_known) if not_known > 1
+                       else _open_stop(record, path, said, budget))
             continue
         if said.status == 503 or state in ("owed", "unavailable"):
             if state not in (None, "owed", "unavailable") or said.status != 503:
@@ -494,13 +499,20 @@ def settle(record: dict, path: Path):
         raise _open_stop(record, path, said, budget, "status_unread")
 
 
-def _operator(record: dict, path: Path, said: _Said, form: str, x) -> None:
-    """The operator's case, as 1.1.8 says it: one line of what the door answered,
-    then 1.1.8's stop (returns None)."""
-    _note(record, said, form)
-    payment._save_or_name(record, path)
-    say("{}.", words(DOOR, form, x, h=_h(record)))
-    return None
+def _operator(record: dict, path: Path, said: _Said, times: int) -> PaymentError:
+    """The door said ``times`` times, to the end of the bounds, that it does not know the
+    payment: the stop is the record's own (the operator, once its quote is over) and the
+    command that asks again later; the record stays open."""
+    _note(record, said, "not_known")
+    unsaved = payment._save_or_name(record, path)
+    h = _h(record)
+    return PaymentError(fmt("Payment {}: {}. {} Saved payment: {}.{} {}",
+                            payment._txid(record["txid"]),
+                            words(DOOR, "not_known", (times, time.time()), h=h),
+                            payment._stop_sentence(record, path, payment._look(record)),
+                            own(path), unsaved,
+                            words(NEXT, "ask_later",
+                                  payment._recovery_command(path, "retry-payment"), h=h)))
 
 
 def _share_line(record: dict, refund) -> str:

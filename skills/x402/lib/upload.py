@@ -347,17 +347,34 @@ def _public_url(stored: dict) -> str | None:
                               None if base else _fetch_manifest(stored["server"]))
 
 
+def _serves(url: str, size: int, sha256: str) -> bool:
+    """``url`` answers 200 with exactly these bytes; nothing is read past ``size``."""
+    answer = requests.get(url, timeout=25, stream=True)
+    try:
+        if answer.status_code != 200:
+            return False
+        seen, digest = 0, hashlib.sha256()
+        for piece in answer.iter_content(65536):
+            seen += len(piece)
+            if seen > size:
+                return False
+            digest.update(piece)
+        return digest.hexdigest() == sha256
+    finally:
+        answer.close()
+
+
 def found_stored(record: dict, path: Path) -> bool:
     """A place whose address has expired, its hosting not over, the file not known stored:
-    one look at the file's public address (free, and read as ``_result`` reads it).  True:
-    the file is there, and ``record`` and its file now say so."""
+    one look at the file's public address (free).  True: the bytes there are the file's own,
+    by the record's size and sha256, and ``record`` and its file now say so."""
     kept = record["upload"]
     if (payment.slot_of(record, time.time()) != "slot-expired" or "stored_at" in kept
             or kept["hosted_until"] is not None and time.time() >= kept["hosted_until"]):
         return False
     try:
         url = _public_url({**kept, "object_url": payment.unsigned(kept["uploadURL"])})
-        if url is None or requests.get(url, timeout=25).status_code != 200:
+        if url is None or not _serves(url, kept["size"], kept["sha256"]):
             return False
     except Exception:
         return False

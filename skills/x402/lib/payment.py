@@ -790,7 +790,9 @@ def _transport_facts(record: dict, payment_json: str | None = None,
 
 
 def _close_record(record: dict, path: Path, state: str, status: int | None = None) -> Path | None:
-    """Move a finished record out of pending/, keeping its identifiers for the audit window."""
+    """Move a finished record out of pending/, keeping its identifiers for the audit window.
+    An upload's record that cannot be moved stays in pending/, closed and whole: it is the
+    only copy of the place its payment bought, or of the stored file's result."""
     closed = _closed_dir()
     try:
         closed.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -806,7 +808,10 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
         return target
     except OSError as exc:
         log.warning("Could not close payment record %s: %s", own(path), exc)
-        if path.parent.resolve() != closed.resolve():
+        if "upload" in record:
+            record.update(state=state, closed_at=time.time(), closed_status=status)
+            _save_or_name(record, path)
+        elif path.parent.resolve() != closed.resolve():
             path.unlink(missing_ok=True)
         return None
 
@@ -1632,7 +1637,7 @@ def _ask_door(record: dict, path: Path):
 
 def _present_again(record: dict, path: Path):
     """One more send of the SAME payment while its quote is open (the door's
-    ``unconfirmed``), counted on disk before it starts as every send is.  A signed
+    ``unconfirmed`` or ``not_known``), counted on disk before it starts as every send is.  A signed
     200, or a signed body carrying a refund, settles as 1.1.8 settles it; any other
     answer, or none, is None and the door is asked again.  Never asks the door
     itself, never calls createAction."""
@@ -2714,8 +2719,9 @@ MONEY_CLAUSES = {
         "not_credited": lambda h, x: (fmt("{} answered that it did not credit {} and took "
                                           "nothing ({}): {}", h.host, _t(h), _at(x[1]),
                                           _quoted(x[0]))),
-        "not_known": lambda h, x: (fmt("{} answered twice, a minute apart, that it does not know "
-                                       "{} (last {})", h.host, _t(h), _at(x[1]))),
+        "not_known": lambda h, x: (fmt("{} answered {}, each a minute or more after the last, "
+                                       "that it does not know {} (last {})", h.host,
+                                       _times(x[0]), _t(h), _at(x[1]))),
         "owed_open": lambda h, x: (fmt("{} answered that a refund for {} is owed at {} and did "
                                        "not settle it when asked ({})", h.host, _t(h), x[0],
                                        _at(x[1]))),
