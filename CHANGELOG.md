@@ -2,7 +2,7 @@
 
 ## 1.1.11
 
-- **A door's asked wait is kept.** A wait that a signed answer to a presentation asked for is kept while the payment can still be presented at the end of it; when it cannot, the helper goes on as if no wait had been asked. No asked wait ends a run.
+- **A door's asked wait is kept.** A wait that a signed answer to a presentation asked for is kept while the payment can still be presented at the end of it; when it cannot, the helper goes on as if no wait had been asked.
 - **An upload's place is on disk at once.** The place a paid answer names for the file is in the payment's record before any wallet call or request that follows, so an `upload` that was stopped goes on from its payment when it is run again.
 - **Each receipt is offered.** Of two different refund receipts given with one answer, each is offered to the wallet and taken in once, and `import-refund` names each one it took and the one it did not.
 - **A transaction that was sent is always named.** When the result of `execute-action` cannot be written to stdout, stderr says that it was sent, its txid and inscription id, and that the action must not be executed again; under `noSend`, that it was made and not sent.
