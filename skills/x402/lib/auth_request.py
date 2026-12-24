@@ -137,7 +137,7 @@ def authenticated_request(
         - 200: success
         - 402: payment required (caller should use payment.py)
         - 401: session expired or invalid (caller may retry with fresh session)
-        ``_again``: asked with a 401 before the one re-send; False: it is not re-sent.
+        ``_again``: called with a 401 before the one re-send, and waits what it asked for.
 
     Raises:
         AuthRequestError: If the request cannot be constructed or signed
@@ -312,10 +312,8 @@ def authenticated_request(
         say("Response: {} {}", response.status_code, own(response.signature_verdict))
 
     if response.status_code == 401 and _allow_session_refresh:
-        if _again is not None and not _again(response):
-            closed = QuoteWindowClosed("The wait the server asked for ends too late to send again.")
-            closed.after_send = True          # the send answered 401 did reach the door
-            raise closed
+        if _again is not None:
+            _again(response)
         log.info(
             "Got 401 from %s — clearing stale session and re-handshaking once.",
             server_base,

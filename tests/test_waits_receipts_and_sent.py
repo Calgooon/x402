@@ -2,8 +2,8 @@
 
 A DOOR'S ASKED WAIT IS KEPT: a payment presented before is presented again no earlier
 than the latest time a signed answer of its door asked for, by every path of the run, while
-it can still be presented at that time; when it cannot, it is presented once more without the
-wait, one time in a run.
+it can still be presented at that time; when it cannot, the run goes on as if no wait had
+been asked.
 
 THE SECOND RECEIPT IS OFFERED: of two receipts given with one answer, one the wallet
 refuses does not keep the other from being offered; each is taken in once, and each one
@@ -91,8 +91,8 @@ ASKED = {
 @pytest.mark.parametrize("how", ASKED)
 def test_the_same_payment_is_not_presented_before_the_time_a_signed_answer_asked_for(
         door, presented, monkeypatch, capsys, entry, how, seconds):  # noqa: F811
-    """While the payment can still be presented at that time; when it cannot (``LONG``), it is
-    presented once more without the wait, and the next wait is kept."""
+    """While the payment can still be presented at that time; when it cannot (``LONG``), the
+    run goes on as if no wait had been asked, and the next wait is kept."""
     paid, status, sends = ASKED[how](seconds)
     door.paid.extend([*paid, DONE])
     door.status.extend(status)
@@ -184,21 +184,46 @@ def test_six_signed_answers_whose_last_wait_ends_past_the_quote_are_served_at_th
     assert _gaps(presented) == [55] * 5 + [0] and door.now[0] == presented[-1]
 
 
+# The signed answers to the payment, each with a wait that ends past the quote; the route's
+# word; and the times of the sends, the last one served.  Their count is 1.1.10's.
+BODYLESS = (503, None, True, {"Retry-After": "400"})
+GOES_ON = {
+    "three 503 with no body": ([BODYLESS] * 3, UNKNOWN, [0, 2, 7, 17]),
+    "a 401 to the route's send": (
+        [_asks(503, 55)] * 6 + [LONG], UNKNOWN, [0, 55, 110, 165, 220, 275, 275, 275]),
+    "two sends of the route's": (
+        [_asks(503, 55)] * 7, answer(200, UNCONFIRMED), [0, 55, 110, 165, 220, 275, 275, 280]),
+}
+
+
+@ENTRIES
+@pytest.mark.parametrize("how", GOES_ON)
+def test_a_run_goes_on_past_each_wait_that_does_not_fit(
+        door, presented, monkeypatch, capsys, entry, how):  # noqa: F811
+    paid, route, times = GOES_ON[how]
+    door.paid.extend([*paid, DONE])
+    door.status.extend([route] * 9)
+    code, _, said = _run(monkeypatch, capsys, entry, *PAY)
+    assert code == 0 and KEPT["result"]["title"] in said and len(door.actions) == 1
+    assert [at - 1000 for at in presented] == times
+
+
 @ENTRIES
 @pytest.mark.parametrize("route", ["not_known", "unconfirmed", "no route"])
 @pytest.mark.parametrize("last", ["served", "asks again"])
 def test_six_signed_answers_asking_60_seconds_get_a_sixth_send_and_no_sleep_to_the_quote_s_end(
         door, presented, monkeypatch, capsys, entry, route, last):  # noqa: F811
-    """The fifth wait ends with the quote: the sixth send is made at once, and is the last."""
-    door.paid.extend([_asks(503, 60)] * 5 + [DONE if last == "served" else _asks(503, 60)])
+    """The fifth wait ends with the quote: the sixth send is made after this helper's own 5
+    seconds, and the route's send at once."""
+    door.paid.extend([_asks(503, 60)] * (5 if last == "served" else 6) + [DONE])
     if route == "no route":
         door.manifest = None
-    door.status.extend([UNKNOWN if route == "not_known" else answer(200, UNCONFIRMED)] * 30)
+    door.status.append(UNKNOWN if route == "not_known" else answer(200, UNCONFIRMED))
     code, _, _ = _run(monkeypatch, capsys, entry, *PAY)
-    assert code == (0 if last == "served" else 1) and len(door.actions) == 1
-    assert _gaps(presented) == [60] * 4 + [0]
-    if last == "served" or route == "no route":
-        assert door.now[0] == presented[-1]
+    served = last == "served" or route != "no route"
+    assert code == (0 if served else 1) and len(door.actions) == 1
+    assert _gaps(presented) == [60] * 4 + [5] + ([0] if last != "served" and served else [])
+    assert door.now[0] == presented[-1]
 
 
 @ENTRIES
@@ -207,7 +232,7 @@ def test_six_signed_answers_asking_60_seconds_get_a_sixth_send_and_no_sleep_to_t
     ("a wait of its own", [requests.ConnectionError("lost")], [], [0, 2]),
     ("the route's send", [_asks(500, 5, **OFF)], [answer(200, UNCONFIRMED)], [0, 5]),
 ], ids=lambda then: then[0])
-def test_after_the_presentation_without_its_wait_a_wait_that_fits_is_kept(
+def test_after_a_wait_that_does_not_fit_a_wait_that_fits_is_kept(
         door, presented, monkeypatch, capsys, entry, then):  # noqa: F811
     _, paid, status, gaps = then
     door.paid.extend([_asks(401, 400, code="ERR_AUTH"), *paid, DONE])
@@ -217,15 +242,18 @@ def test_after_the_presentation_without_its_wait_a_wait_that_fits_is_kept(
     assert _gaps(presented) == gaps and len(door.actions) == 1
 
 
-@pytest.mark.parametrize("kind", ["503", "429", "202", "401", "503 naming no wait",
-                                  "unsigned 429"])
+@pytest.mark.parametrize("kind", ["503", "429", "202", "401", "503 with no body",
+                                  "503 naming no wait", "unsigned 429"])
 @pytest.mark.parametrize("asked", [45, 400])
-def test_the_paid_call_never_sleeps_toward_a_time_at_which_it_could_not_present(
-        door, presented, monkeypatch, kind, asked):  # noqa: F811
-    """No sleep follows the last send, whatever asked for it (no route is asked here)."""
-    monkeypatch.setattr(payment, "QUOTE_WINDOW", 4 if "no wait" in kind else 40)
+@pytest.mark.parametrize("quote", [4, 40])
+def test_every_sleep_of_the_paid_call_is_followed_by_a_send(
+        door, presented, monkeypatch, kind, asked, quote):  # noqa: F811
+    """Whatever asked for it: no sleep follows the last send (no route is asked here), and a
+    signed wait that ends past the quote gives the sends of an answer that named none."""
+    monkeypatch.setattr(payment, "QUOTE_WINDOW", quote)
     door.manifest = None
     door.paid.extend([{"503 naming no wait": answer(503, BUSY),
+                       "503 with no body": (503, None, True, {"Retry-After": str(asked)}),
                        "unsigned 429": _asks(429, asked, signed=False),
                        "401": _asks(401, asked, code="ERR_AUTH")}.get(kind) or
                       _asks(int(kind), asked)] * 9)
@@ -233,8 +261,11 @@ def test_the_paid_call_never_sleeps_toward_a_time_at_which_it_could_not_present(
         payment.paid_request("POST", URL, body="{}")
     except payment.PaymentError:
         pass
-    once_more = kind in ("503", "429", "202", "401")
-    assert presented == [1000] * (2 if once_more else 1) and door.sleeps == []
+    six = [0, 5, 10, 15, 20, 25]
+    long, short = {"401": ([0, 0], [0, 0]), "503 with no body": ([0, 2, 7, 17], [0, 2, 7]),
+                   "202": ([*six, 30, 35], [0]), "unsigned 429": ([0], [0])}.get(kind, (six, [0]))
+    assert [at - 1000 for at in presented] == (long if quote == 40 else short)
+    assert door.now[0] == presented[-1]
 
 
 # The most sends one run can make, as in 1.1.10: one a second while the quote is open (a
@@ -318,26 +349,14 @@ def test_the_helper_never_sleeps_toward_a_time_past_the_quote_s_end(
 
 
 @ENTRIES
-def test_the_payment_is_presented_without_the_wait_one_time_in_a_run(
+def test_the_route_s_sends_go_on_past_each_wait_that_does_not_fit(
         door, presented, monkeypatch, capsys, entry):  # noqa: F811
-    door.paid.extend([_asks(500, 45, **OFF)] * 2)
+    """At the route's own pace, while the quote is open."""
+    door.paid.extend([_asks(500, 45, **OFF)] * 5 + [DONE])
     monkeypatch.setattr(payment, "QUOTE_WINDOW", 40)
-    door.status.extend([answer(200, UNCONFIRMED)] * 8 + [answer(200, SERVED)])
+    door.status.extend([answer(200, UNCONFIRMED)] * 8)
     assert _run(monkeypatch, capsys, entry, *PAY)[0] == 0
-    assert presented == [1000, 1000] and len(door.actions) == 1
-
-
-@ENTRIES
-def test_a_stop_after_a_signed_401_says_which_answer_arrived(
-        door, presented, monkeypatch, capsys, entry):  # noqa: F811
-    door.manifest = None
-    door.paid.extend([(503, None, True, {"Retry-After": "400"}),
-                      _asks(401, 400, code="ERR_AUTH")])
-    code, out, said = _run(monkeypatch, capsys, entry, *PAY)
-    message = out["message"] if entry == "helpers" else said
-    assert code == 1 and len(presented) == 2 and "HTTP 401" in message
-    assert "no answer" not in message and _record()[1]["last_answer"] == {
-        "status": 401, "signed": True}
+    assert presented == [1000, 1000, 1005, 1010, 1015, 1020] and len(door.actions) == 1
 
 
 def test_a_quote_that_ends_during_the_handshake_after_a_signed_401_says_the_401(
@@ -380,6 +399,7 @@ class Wallet:
 
     def __init__(self, monkeypatch):
         self.offered, self.taken, self.refuses, self.away = [], [], set(), False
+        self.door = None
         original = requests.post
 
         def post(url, **kwargs):
@@ -399,7 +419,9 @@ class Wallet:
 def wallet(door, monkeypatch):  # noqa: F811
     door.paid.append(REPLAYED)
     door.status.append(TWO)
-    return Wallet(monkeypatch)
+    made = Wallet(monkeypatch)
+    made.door = door
+    return made
 
 
 FIRST, OTHER = RECEIPT["txid"], BESIDE["txid"]
@@ -455,6 +477,57 @@ def test_a_receipt_taken_in_is_not_offered_again_with_the_saved_answer(
     assert code == 0 and wallet.offered == [FIRST, OTHER, FIRST]
     assert wallet.taken == [OTHER, FIRST] and _record()[0] == "closed"
     assert "4 of the 5 sats paid came back" in out["payment"]["message"]
+
+
+def _both_wait(wallet, monkeypatch, capsys):
+    """A record left with both receipts inside its saved answer alone; nothing offered since."""
+    wallet.refuses = {FIRST, OTHER}
+    assert _run(monkeypatch, capsys, "helpers", *PAY)[0] == 0
+    (payment.PENDING_DIR / f"refund-{OTHER}.json").unlink()
+    wallet.refuses = set()
+    del wallet.offered[:]
+
+
+def test_import_refund_does_not_offer_a_receipt_the_record_says_was_taken(
+        wallet, monkeypatch, capsys):
+    """One whose transaction this helper cannot name has no note, only the record's word."""
+    unnamed = dict(BESIDE, transaction="AQID", txid="5e" * 32)
+    monkeypatch.setitem(NAMES, b"\x01\x02\x03", unnamed["txid"])
+    wallet.refuses = {FIRST}
+    both = answer(200, dict(SERVED, refund=RECEIPT, answer={
+        "status": 200, "body": dict(KEPT, refund=unnamed)}))
+    wallet.door.status[:] = [both]
+    assert _run(monkeypatch, capsys, "helpers", *PAY)[0] == 0
+    assert wallet.taken == [unnamed["txid"]]
+    wallet.refuses = {unnamed["txid"]}
+    assert _import(monkeypatch, capsys, _pending()) == 0
+    assert wallet.offered == [FIRST, unnamed["txid"], FIRST]
+    assert _record()[1]["refund_imported"] is True
+
+
+def test_import_refund_names_each_receipt_it_took(wallet, monkeypatch, capsys):
+    _both_wait(wallet, monkeypatch, capsys)
+    code, out, _ = _run(monkeypatch, capsys, "helpers", "import-refund", str(_pending()))
+    assert code == 0 and wallet.taken == [FIRST, OTHER]
+    assert out == {"accepted": True, "txid": FIRST, "also_taken_in": OTHER}
+
+
+@pytest.mark.parametrize("taken,refused", [(FIRST, OTHER), (OTHER, FIRST)],
+                         ids=["the first is taken", "the other is taken"])
+def test_import_refund_says_which_receipt_was_taken_and_which_refused(
+        wallet, monkeypatch, capsys, taken, refused):
+    _both_wait(wallet, monkeypatch, capsys)
+    wallet.refuses = {refused}
+    code, _, said = _run(monkeypatch, capsys, "helpers", "import-refund", str(_pending()))
+    assert code == 1 and wallet.offered == [FIRST, OTHER] and wallet.taken == [taken]
+    assert f"took in the refund {taken} and did not take in the refund {refused}" in said
+    kept = _record()[1]
+    assert [refund["txid"] for refund in kept["refunds"]] == [taken]
+    assert "refund_imported" not in kept
+    # Run again: the refused one is taken, and the other is not taken in a second time inside.
+    wallet.refuses = set()
+    assert _import(monkeypatch, capsys, _pending()) == 0
+    assert wallet.taken.count(OTHER) == 1 and _record()[1]["refund_imported"] is True
 
 
 class Cut:

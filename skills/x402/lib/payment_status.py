@@ -229,7 +229,7 @@ class _Budget:
 
     def wait_to_present(self, seconds: float) -> bool:
         """The time a door asked for before the payment is presented again
-        (``payment._may_present``): within the quote too, else False and nothing waited."""
+        (``payment._keep_wait``): within the quote too, else False and nothing waited."""
         seconds = min(seconds, BOUNDS.longest_wait)
         return (time.time() + seconds < self.record["expires_at"]
                 and self._sleep(seconds, "asked_wait", math.ceil(seconds)))
@@ -737,7 +737,7 @@ def _hand_over(record: dict, path: Path, response, refund, how: str | None):
     if refund is not None:
         response.refund_result = refund
     if _waiting(refund):
-        # On disk before the wallet is asked again: what the next command goes on from.
+        # On disk before the wallet is asked again, with the links the final word names.
         payment._save_or_name(record, path)
         # The answer's own receipt, when it is another one, is offered now too; one the
         # wallet does not take in is saved in a file of its own, with its command.

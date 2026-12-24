@@ -62,6 +62,12 @@ def _listed(f):
     return {"unproven": "sent", "unsigned": "unsent", "failed": "failed"}[w[1]]
 
 
+def _in_hand(f):
+    """An upload's paid answer in hand, its record not closed yet (payment._in_hand)."""
+    return (f["state"] == "delivered" and f["slot"] not in (None, "none") and f["payment"]
+            and f["sends"] and not f["closed"])
+
+
 # --- the families the helper never writes, each with the reason ---
 
 IMPOSSIBLE = [
@@ -73,8 +79,10 @@ IMPOSSIBLE = [
      "and 1.1.4 wrote records only with a transaction",
      lambda f: not f["payment"] and f["state"] in (None, "presenting", *STOPPED)),
     ("a closed state in pending/: _close_record writes it only into closed/, or beside "
-     "its closed_at (an upload's record that cannot be moved); a record carrying one is IGNORE through closed_at, below",
-     lambda f: f["state"] in (*SERVED, UNKEPT) and not f["closed"]),
+     "its closed_at (an upload's record that cannot be moved); a record carrying one is IGNORE "
+     "through closed_at, below; an upload's paid answer with a place is on disk as delivered "
+     "before the record closes (_in_hand): a row",
+     lambda f: f["state"] in (*SERVED, UNKEPT) and not f["closed"] and not _in_hand(f)),
     ("a transaction with a wallet answer other than a sent payment with its txid: only a "
      "found, sent payment with a txid is presented (_find_and_present)",
      lambda f: f["payment"] and f["wallet"] is not None
@@ -90,7 +98,7 @@ IMPOSSIBLE = [
      "(a record with no state is 1.1.4's, which counted no sends: a row); one saved with an "
      "answer not yet given may come from the door's route, asked after a stop",
      lambda f: f["refund"] and f["state"] is not None and f["state"] != "refund-not-imported"
-     and (not f["sends"] or f["state"] not in (
+     and not (_in_hand(f) and f["sends"] and f["refund"] != "ungiven") and (not f["sends"] or f["state"] not in (
          ("presenting", *STOPPED) if f["refund"] == "ungiven" else ("presenting",)))),
     ("an answer not given on a record with no state: 1.1.10 writes it only while it hands an "
      "answer over, on a record in presenting",
@@ -121,9 +129,9 @@ IMPOSSIBLE = [
                                          or f["call"] is not None or f["refund"] is not None
                                          or f["undelivered"] or not f["sends"])),
     ("a place for an upload's file on a record that holds no paid answer: _in_hand writes it "
-     "only from one, which closes the record or saves the refund in it",
+     "only from one, which is on disk as delivered, or saves the refund in it",
      lambda f: f["slot"] and f["slot"] != "none" and not (
-         f["state"] in ("delivered", "refunded") and f["closed"]
+         f["state"] in ("delivered", "refunded") and f["closed"] or _in_hand(f)
          or f["refund"] and f["state"] == "presenting")),
     ("an upload's paid answer that named no place, on a record not closed as delivered: any "
      "other record of an upload is a row of its own state",
@@ -158,8 +166,9 @@ TABLE = [
     ("An `upload` paid for whose answer named no place for its file and carried no new "
      "refund, not bought again on purpose", STOP,
      lambda f: f["slot"] == "none" and not f["bought_again"]),
-    ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
-     lambda f: f["closed"] or f["bought_again"]),
+    ("Closed (`closed_at`), an `upload` answered with a place that has expired, or already "
+     "bought again on purpose (`bought_again_at`)", IGNORE,
+     lambda f: f["closed"] or f["bought_again"] or _in_hand(f)),
     ("Served, its answer saved with a refund and not given yet (`ungiven`), not bought again "
      "on purpose", RESUME,
      lambda f: f["refund"] == "ungiven"),
