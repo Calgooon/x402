@@ -53,7 +53,7 @@ from lib.payment import handing_over, paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
-from lib.channels import Unwritten, data, ended, install, own, say
+from lib.channels import Unwritten, data, ended, fmt, install, own, say
 
 
 def discover(manifest_url):
@@ -302,7 +302,12 @@ def _run():
         # (the /x402 skill) can always parse stdout. Common cases: wallet
         # not running, wallet approval timeout, network errors.
         error = {"error": type(e).__name__, "message": str(e)}
-        data({**error, **stop_fields(e)})
+        try:
+            data({**error, **stop_fields(e)})
+        except Unwritten as cut:        # no answer was in hand: ``ended`` says the message itself
+            cut.lines = [fmt("The message below could not be written to stdout: {}.", cut),
+                         fmt("{}", e)]
+            raise
         sys.exit(1)
 
 

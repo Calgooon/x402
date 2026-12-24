@@ -3096,8 +3096,8 @@ MONEY_CLAUSES = {
         "send_file": lambda h, x: (fmt("send the file to the place this payment bought, with no "
                                        "new payment: {}", x)),
         # An answer that could not be written out (handing_over).
-        "get_answer": lambda h, x: (fmt("the payment is recorded; this command gets its answer "
-                                        "and pays nothing more: {}", x)),
+        "get_answer": lambda h, x: (fmt("the payment is recorded; this command asks for its "
+                                        "answer and pays nothing more: {}", x)),
         "read_job": lambda h, x: fmt("the job's result, and any refund it carries, are read with {}",
                                      x),
     },
