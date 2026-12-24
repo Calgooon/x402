@@ -1611,7 +1611,7 @@ def _keep_wait(record: dict, wait, refused=None) -> None:
     end of it; when it cannot, this helper goes on as if no wait had been asked.
     ``wait(seconds)`` waits the time left; False, with nothing waited, when the bounds of the
     path that presents (the quote's end, ``BOUNDS``) end first.  Either way the payment is
-    presented next, so no asked wait ends a run.  ``refused``: a 401 answered before a fresh
+    presented next.  ``refused``: a 401 answered before a fresh
     handshake, heard first."""
     if refused is not None:
         _hear_wait(record, refused)
