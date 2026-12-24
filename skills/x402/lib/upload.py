@@ -446,6 +446,8 @@ def _result(stored: dict, record: Path | None, verify: bool) -> dict:
         "storageHost": urllib.parse.urlparse(stored["object_url"]).netloc,
         "record": str(record) if record else None,
     }
+    if record:
+        payment.got_again_by(record, "retry-upload")
     if public_url is None and not interrupted:
         result["note"] = (
             "Uploaded, but the public URL can't be auto-derived: this server "

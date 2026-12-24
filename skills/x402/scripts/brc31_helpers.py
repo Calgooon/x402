@@ -53,7 +53,7 @@ from lib.payment import handing_over, paid_request, retry_payment, import_refund
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
-from lib.channels import data, install, own, say
+from lib.channels import Unwritten, data, ended, install, own, say
 
 
 def discover(manifest_url):
@@ -286,10 +286,16 @@ def main():
 
 
 def run():
+    code = ended(_run)
+    if code:
+        sys.exit(code)
+
+
+def _run():
     try:
         with handing_over():        # a paid answer counts as given once it is written
             main()
-    except SystemExit:
+    except (SystemExit, Unwritten):         # Unwritten: said by ``ended``
         raise
     except Exception as e:
         # Emit a clean JSON error instead of a raw traceback so callers

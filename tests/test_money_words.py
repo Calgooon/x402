@@ -274,7 +274,9 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "share_more", "share_unknown", "slot_resumed",
               "stored_resumed", "unread", "send_file", "read_result",
               # A served answer's outcome.
-              "served", "served_part", "served_back"}
+              "served", "served_part", "served_back",
+              # An answer that could not be written out.
+              "get_answer"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)
