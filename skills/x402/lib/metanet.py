@@ -52,7 +52,7 @@ class MetaNetClientError(Exception):
 
     ``answered`` is True only when the wallet sent back an error (an HTTP
     error status or an error body).  That alone does not say nothing was
-    done: its own list of actions does (``payment._wallet_lists``).  When
+    done: its own list of actions, read deep, does (``payment._read_deep``).  When
     it is False the answer was lost (a timeout, a dropped connection, an
     unreadable body) and the wallet may have acted, unless ``unreachable``
     is True: the connection was never made, so the wallet never got the call.
@@ -180,9 +180,7 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
         raise MetaNetClientError(
             fmt("MetaNet Client /{} error: {}", own(method_name),
                 _quoted(data.get("error") or data.get("message") or resp.text)),
-            # `pay` takes ``answered`` for a refusal once the list shows nothing: an isError
-            # body that may stand beside a transaction is none.
-            answered=bool(data.get("error")) or not stands, stands=stands, txids=txids,
+            answered=True, stands=stands, txids=txids,
         )
 
     return data

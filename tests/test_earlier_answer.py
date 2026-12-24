@@ -211,9 +211,10 @@ TABLE = [
     ("No transaction, its quote ended less than 15 minutes ago, the call ended with no answer, "
      "and the wallet lists nothing or cannot be asked", WAIT,
      lambda f: _no_answer(f) and not _late(f)),
-    ("No transaction, the call was refused or never reached the wallet, and the wallet cannot "
-     "be asked now", IGNORE,
-     lambda f: not _no_answer(f)),
+    ("No transaction, the call never reached the wallet, and the wallet cannot be asked now", IGNORE,
+     lambda f: f["call"] == "unreachable"),
+    ("No transaction, the call was refused, and the wallet cannot be asked now", STOP,
+     lambda f: f["call"] == "refused"),
     ("No transaction, its quote ended 15 minutes ago or more, the call ended with no answer, "
      "and the wallet cannot be asked now", STOP,
      lambda f: True),
