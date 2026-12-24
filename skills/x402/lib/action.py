@@ -8,7 +8,7 @@ closed as sent (or made, under ``noSend``), the action is not asked for again: o
 ``again``, the user's word, asks anew.  Every sentence is from ``payment.MONEY_CLAUSES``.
 
 It is closed as NOT SENT only when the wallet was never reached, or when it answered an error
-that cannot stand beside a transaction (``metanet._beside_a_transaction``) AND its own list of
+that is a refusal (``MetaNetClientError.refused``, as for a payment) AND its own list of
 actions, read deep then as `pay` reads it (``payment._read_deep``), shows none that is this one
 (``_is_listed``).  Every other ending but an answer in full leaves it open, with every txid the
 wallet named.
@@ -117,20 +117,18 @@ def _ask(params: dict, record: dict, path: Path, earlier: list) -> dict:
         notice.cancel()
         if getattr(exc, "unreachable", False):
             raise _not_sent(record, path, earlier, exc, False) from exc
-        stands = getattr(exc, "stands", False)
-        if not (stands or getattr(exc, "answered", False)):
+        if not (getattr(exc, "stands", False) or getattr(exc, "answered", False)):
             raise _not_known(earlier, record, path, words(HELPER, "action_no_answer", (
                 payment._at(record["created_at"]),
                 exc if str(exc) else type(exc).__name__))) from exc
         lead = words(WALLET, "error", (exc, time.time()))
         _name(record, path, exc.txids)
-        if not (stands or exc.failed):          # its own failure does not say what it did
+        if exc.refused:
             seen, listed = _is_listed(params)
             if seen == payment.LISTS_NOTHING:
                 raise _not_sent(record, path, earlier, exc, True) from exc
-            lead = fmt("{}. {}", lead, listed)
-            if seen != payment.LISTS_UNKNOWN:       # it may be another: the user can tell
-                raise _not_known(earlier, record, path, lead, again=True) from exc
+            raise _not_known(earlier, record, path, fmt("{}. {}", lead, listed),
+                             again=True) from exc    # the user can tell what the list cannot
         raise _not_known(earlier, record, path, lead) from exc
     finally:
         notice.cancel()

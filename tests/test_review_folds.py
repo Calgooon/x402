@@ -99,7 +99,7 @@ def test_m1_answered_refusal_alone_says_no_payment(server, monkeypatch):
     def create(now, params):
         return FakeResponse(400, {"error": "Insufficient funds"})
 
-    _wallet(monkeypatch, server, create, lambda now, actions: (3, []))
+    _wallet(monkeypatch, server, create, lambda now, actions: (3, [{"status": "completed"}] * 3))
     with pytest.raises(payment.PaymentError, match="answered that it refused to make the payment"):
         payment.paid_request("POST", URL)
 

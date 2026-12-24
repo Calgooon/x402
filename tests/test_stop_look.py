@@ -43,7 +43,7 @@ def test_a_deep_look_at_a_slow_wallet_stops_at_its_budget(server, net, monkeypat
     def slow(now_, actions_):                     # each call takes 10 seconds
         asked.append(1)
         clock[0] += 10
-        return 10_000, []
+        return 10_000, [{"status": "completed"}] * 10_000
 
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     _wallet(monkeypatch, server, _lost, slow)

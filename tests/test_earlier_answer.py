@@ -37,7 +37,7 @@ AXES = {
     "wallet": (None, ("not-found-yet",), ("unavailable",), ("none",),
                *(("found", status, txid) for status in ("unproven", "unsigned", "failed")
                  for txid in (TXID, ""))),
-    "call": (None, "no-answer", "unreachable", "refused"),
+    "call": (None, "no-answer", "unreachable", "refused", payment.STANDS),
     "sends": (0, 2),
     # "ungiven": saved beside a served answer that has not been written yet (_ungiven).
     "refund": (None, "saved", "imported", "ungiven"),
@@ -153,6 +153,10 @@ def _no_answer(f):
     return f["call"] in (None, "no-answer")
 
 
+def _stands(f):
+    return f["call"] == payment.STANDS
+
+
 TABLE = [
     ("Closed as `served-not-kept` (the door served the payment and keeps no copy of the "
      "answer), not bought again on purpose", STOP,
@@ -187,19 +191,23 @@ TABLE = [
     ("No transaction; the wallet listed the payment as sent, earlier or now; its quote open",
      RESUME,
      lambda f: _open(f) and (_listed(f) == "sent" or (
-         not _no_answer(f) and f["now"] == payment.LISTS_SENT))),
+         not _no_answer(f) and not _stands(f) and f["now"] == payment.LISTS_SENT))),
     ("No transaction; the wallet listed the payment as sent, earlier or now; its quote over",
      STOP,
      lambda f: not _open(f) and (_listed(f) == "sent" or f["now"] == payment.LISTS_SENT)),
     ("No transaction, its quote open, and the wallet call ended with no answer (a timeout, a "
-     "dropped connection, a killed run)", RESUME,
-     lambda f: _open(f) and _no_answer(f)),
+     "dropped connection, a killed run, the wallet's own HTTP 5xx) or with an error that may "
+     "stand beside a transaction", RESUME,
+     lambda f: _open(f) and (_no_answer(f) or _stands(f))),
     ("No transaction, its quote open, and the wallet holds an unsent payment for it (or listed "
      "one and cannot be asked now)", RESUME,
      lambda f: _open(f) and (f["now"] == payment.LISTS_UNSENT or (
          _listed(f) == "unsent" and f["now"] == payment.LISTS_UNKNOWN))),
     ("No transaction, its quote over, and the wallet holds an unsent payment for it", STOP,
      lambda f: not _open(f) and f["now"] == payment.LISTS_UNSENT),
+    ("No transaction, its quote over, the wallet answered with an error that may stand beside "
+     "a transaction (it names one, says how one was sent, is the review-actions error or is a "
+     "timeout, HTTP 408), and the wallet lists nothing or cannot be asked", STOP, _stands),
     ("No transaction, its quote over, and the wallet listed an unsent payment and cannot be "
      "asked now", STOP,
      lambda f: not _open(f) and _listed(f) == "unsent" and f["now"] == payment.LISTS_UNKNOWN),
@@ -219,7 +227,7 @@ TABLE = [
      "and the wallet cannot be asked now", STOP,
      lambda f: True),
 ]
-CLOSES = TABLE[17][0]          # the row whose record is closed as no-payment-found
+CLOSES = TABLE[18][0]          # the row whose record is closed as no-payment-found
 
 
 def _expected(f):
