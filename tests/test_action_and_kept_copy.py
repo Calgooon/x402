@@ -3,7 +3,8 @@
 ONE ACTION, ONE REQUEST: `execute-action` writes the action's record before the wallet is
 asked, waits as long as `pay` gives a person to approve, says each ending as it is known, and
 run again asks nothing while the record is open or says the transaction was sent; only
-``--again`` asks anew.  ``ENDINGS`` is the table: every ending, its words, its exit code, its
+``--again`` asks anew.  A wallet's error is NOT SENT only when it names no transaction and the
+wallet's own list shows none for this action.  ``ENDINGS`` is the table: every ending, its words, its exit code, its
 record, and what a second run does.
 
 THE KEPT COPY: `retry-payment` on a closed, delivered record asks the door's payment route for
@@ -37,17 +38,25 @@ SECOND = "34" * 32
 
 class Asked:
     """The wallet's createAction: ``how`` it ends, ``after`` how many seconds.  An answer
-    later than the helper waits is a timeout there, and the transaction is sent all the same."""
+    later than the helper waits is a timeout there, and the transaction is sent all the same.
+    ``listed``: the actions its listActions shows (None: it answers an error)."""
 
     def __init__(self, monkeypatch):
         self.how, self.after = {"txid": TXID}, 0
-        self.waits, self.sent, self.disk = [], 0, []
+        self.waits, self.sent, self.disk, self.listed, self.bodies = [], 0, [], [], []
         post = requests.post
 
         def asked(url, **kwargs):
+            if url.endswith("/listActions"):
+                if self.listed is None:
+                    return FakeResponse(400, {"message": "not now"})
+                at = kwargs["json"].get("offset", 0)
+                return FakeResponse(body={"totalActions": len(self.listed), "actions":
+                                          self.listed[at:at + kwargs["json"]["limit"]]})
             if not url.endswith("/createAction"):
                 return post(url, **kwargs)
             self.waits.append(kwargs["timeout"])
+            self.bodies.append(kwargs["json"])
             self.disk.append([json.loads(f.read_text()) for f in _files("pending")])
             if isinstance(self.how, BaseException):
                 raise self.how
@@ -106,15 +115,60 @@ WAS_SENT = [f"The transaction WAS SENT: txid {TXID}, inscription {TXID}_0",
 WAS_MADE = [f"MADE AND NOT SENT, as noSend asked: txid {TXID}", "Do not execute this action again"]
 REFUSAL = ["The transaction was NOT SENT", "User denied the request"]
 UNREACHED = ["The transaction was NOT SENT", "never got the request"]
+REVIEW = {"isError": True, "code": 5, "name": "WERR_REVIEW_ACTIONS", "txid": SECOND,
+          "sendWithResults": [{"txid": SECOND, "status": "sending"}],
+          "reviewActionResults": [{"txid": SECOND, "status": "serviceError"}]}
+NAMED_TXID = f"has named txid {SECOND}"
+
+
+def _listed(action=ACTION, **changed):
+    """``action`` as the wallet lists it, beside its own change."""
+    own = [{"outputIndex": i, "satoshis": o["satoshis"], "lockingScript": o["lockingScript"]}
+           for i, o in enumerate(action["outputs"])]
+    return {"txid": SECOND, "status": "sending", "description": action["description"],
+            "outputs": [{"outputIndex": 9, "satoshis": 77, "lockingScript": "76a9"}, *own],
+            **changed}
+
+
 LATE = requests.ReadTimeout("late")
 DROPPED = requests.ConnectionError("reset")
 AWAY = requests.ConnectTimeout("away")
+SHOWN = [*UNKNOWN, "User denied the request", f"lists an action with this description and these "
+         f"outputs (txid {SECOND}, status sending"]
+# What the wallet's own list shows after the error: nothing, but in these.
+LISTS = {"an error, and the action in the list": [_listed()],
+         "an error in a 200, and the action in the list": [_listed()],
+         "an error, and the action in the list as failed": [_listed(status="failed")],
+         "an error, and no list": None,
+         "noSend: an error, and the action in the list": [_listed(status="nosend")]}
 # (the action, how the wallet ends): exit code, its words, the record, what a second run says
 # (None: it asks the wallet).
 ENDINGS = {
     "sent": (ACTION, {"txid": TXID}, 0, [], SENT, WAS_SENT),
     "refused": (ACTION, REFUSED, 1, REFUSAL, NOT_SENT, None),
     "refused, in a 200": (ACTION, {"error": "User denied the request"}, 1, REFUSAL, NOT_SENT, None),
+    "refused, by isError in a 200": (ACTION, {"isError": True, "message": "User denied the request"},
+                                     1, REFUSAL, NOT_SENT, None),
+    "an error, and the action in the list": (ACTION, REFUSED, 1, SHOWN, OPEN, UNKNOWN),
+    "an error in a 200, and the action in the list": (
+        ACTION, {"error": "User denied the request"}, 1, SHOWN, OPEN, UNKNOWN),
+    "an error, and the action in the list as failed": (
+        ACTION, REFUSED, 1, [*UNKNOWN, "status failed"], OPEN, UNKNOWN),
+    "an error, and no list": (ACTION, REFUSED, 1, [
+        *UNKNOWN, "User denied the request", "could not read your wallet's list"], OPEN, UNKNOWN),
+    "the review-actions answer": (ACTION, FakeResponse(400, REVIEW), 1, [
+        *UNKNOWN, NAMED_TXID, "WERR_REVIEW_ACTIONS"], OPEN, [*UNKNOWN, NAMED_TXID]),
+    "the review-actions code alone": (ACTION, FakeResponse(400, {"code": 5, "message": "review"}),
+                                      1, [*UNKNOWN, "review"], OPEN, UNKNOWN),
+    "an error that names a txid": (ACTION, FakeResponse(400, {"message": "no", "txid": SECOND}), 1,
+                                   [*UNKNOWN, NAMED_TXID], OPEN, [*UNKNOWN, NAMED_TXID]),
+    "isError in a 200, with a txid": (ACTION, REVIEW, 1, [*UNKNOWN, NAMED_TXID], OPEN,
+                                      [*UNKNOWN, NAMED_TXID]),
+    "the wallet's own timeout (408)": (ACTION, FakeResponse(408, {"message": "timed out"}), 1,
+                                       [*UNKNOWN, "Your wallet answered", "timed out"], OPEN,
+                                       UNKNOWN),
+    "an error that is no object": (ACTION, FakeResponse(400, ["no"]), 1, [
+        *UNKNOWN, "Your wallet answered", "HTTP 400"], OPEN, UNKNOWN),
     "the wallet is not reached": (ACTION, AWAY, 1, UNREACHED, NOT_SENT, None),
     "no answer in time": (ACTION, LATE, 1, UNKNOWN, OPEN, UNKNOWN),
     "the connection is lost": (ACTION, DROPPED, 1, UNKNOWN, OPEN, UNKNOWN),
@@ -130,6 +184,7 @@ ENDINGS = {
     "noSend: made, no txid": (NO_SEND, {"txid": None}, 0, [], MADE, [
         "MADE AND NOT SENT, as noSend asked: the wallet named no txid"]),
     "noSend: refused": (NO_SEND, REFUSED, 1, ["The transaction was NOT MADE"], NOT_SENT, None),
+    "noSend: an error, and the action in the list": (NO_SEND, REFUSED, 1, UNMADE, OPEN, UNMADE),
     "noSend: not reached": (NO_SEND, AWAY, 1, ["The transaction was NOT MADE"], NOT_SENT, None),
     "noSend: no answer in time": (NO_SEND, LATE, 1, UNMADE, OPEN, UNMADE),
 }
@@ -138,6 +193,7 @@ ENDINGS = {
 @pytest.mark.parametrize("ending", ENDINGS)
 def test_every_ending_of_execute_action(asked, monkeypatch, capsys, ending):
     action, asked.how, code, words, record, second = ENDINGS[ending]
+    asked.listed = LISTS.get(ending, [])
     ended, out, said = _execute(monkeypatch, capsys, action)
     assert ended == code and all(word in out.get("message", "") for word in words), said
     assert _state() == record and len(asked.waits) == 1
@@ -174,6 +230,52 @@ def test_again_asks_the_wallet_anew_and_says_first_what_that_makes(
     assert code == 1 and SECOND in out["message"] and len(asked.waits) == 2
 
 
+def test_the_record_keeps_every_txid_in_order(asked, monkeypatch, capsys):
+    third = "56" * 32
+    _execute(monkeypatch, capsys)
+    asked.how = FakeResponse(400, REVIEW)
+    assert _execute(monkeypatch, capsys, ACTION, "--again")[0] == 1
+    asked.how = {"txid": third}
+    assert _execute(monkeypatch, capsys, ACTION, "--again")[0] == 0
+    record = json.loads(_files("closed")[0].read_text())
+    assert (record["txid"], record["txids"]) == (third, [TXID, SECOND, third])
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and len(asked.waits) == 3 and f"WAS SENT: txid {third}" in out["message"]
+    assert f"has named txid {TXID} and {SECOND} for this action" in out["message"]
+
+
+# What the wallet lists after a plain refusal, and whether it is this action.
+TWICE = dict(ACTION, outputs=ACTION["outputs"] * 2)
+LISTED = {
+    "the action": (ACTION, _listed(), True),
+    "its script in capitals": (dict(ACTION, outputs=[{"satoshis": 1, "lockingScript": "ab"}]),
+                               _listed(outputs=[{"satoshis": 1, "lockingScript": "AB"}]), True),
+    "its script not told": (ACTION, _listed(outputs=[{"satoshis": 1}]), True),
+    "its outputs not told": (ACTION, _listed(outputs=None), True),
+    "another description": (ACTION, _listed(description="another"), False),
+    "another script": (ACTION, _listed(outputs=[{"satoshis": 1, "lockingScript": "52"}]), False),
+    "other satoshis": (ACTION, _listed(outputs=[{"satoshis": 2, "lockingScript": "51"}]), False),
+    "one output of its two": (TWICE, _listed(), False),
+}
+
+
+@pytest.mark.parametrize("listed", LISTED)
+def test_an_action_is_known_in_the_wallet_s_list_by_its_description_and_outputs(
+        asked, monkeypatch, capsys, listed):
+    action, entry, same = LISTED[listed]
+    asked.how, asked.listed = REFUSED, [entry]
+    _execute(monkeypatch, capsys, action)
+    assert _state() == (OPEN if same else NOT_SENT)
+
+
+def test_a_transaction_known_as_another_action_s_is_not_this_one(asked, monkeypatch, capsys):
+    asked.how = {"txid": SECOND}
+    assert _execute(monkeypatch, capsys, TWICE)[0] == 0
+    asked.how, asked.listed = REFUSED, [_listed(TWICE)]     # it holds all of ACTION's outputs
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and "The transaction was NOT SENT" in out["message"]
+
+
 @pytest.mark.parametrize("first,record,words", [
     ("sent", SENT, WAS_SENT), ("no answer in time", OPEN, UNKNOWN)])
 def test_a_second_request_refused_leaves_what_the_first_one_s_record_knows(
@@ -206,16 +308,51 @@ def test_again_with_no_earlier_request_says_nothing_of_one(asked, monkeypatch, c
     assert code == 0 and "second transaction" not in said
 
 
-@pytest.mark.parametrize("same,action", [
-    (True, {"outputs": [{"lockingScript": "51", "satoshis": 1}], "description": "inscribe"}),
-    (True, dict(ACTION, costs={"total": 3}, options={}, labels=["app:x402"])),
-    (False, dict(ACTION, description="another")),
-    (False, dict(ACTION, outputs=[{"satoshis": 2, "lockingScript": "51"}])),
-    (False, NO_SEND)], ids=["another key order", "what the wallet is not asked", "a description",
-                            "an output", "an option"])
-def test_the_same_action_is_what_the_wallet_is_asked(asked, monkeypatch, capsys, same, action):
-    _execute(monkeypatch, capsys)
-    assert _execute(monkeypatch, capsys, action)[0] == (1 if same else 0)
+def test_a_template_with_no_outputs_that_the_wallet_refuses_ends_in_words(
+        asked, monkeypatch, capsys):
+    asked.how = REFUSED
+    for outputs in (None, [], ["51"]):
+        code, out, _ = _execute(monkeypatch, capsys, dict(ACTION, outputs=outputs), "--again")
+        assert code == 1 and "The transaction was NOT SENT" in out["message"]
+
+
+def _with(**changed):
+    return dict(ACTION, **changed)
+
+
+TWO_OUTPUTS = [{"satoshis": 1, "lockingScript": "51"}, {"satoshis": 2, "lockingScript": "ab"}]
+PAIRS = {
+    "another key order": (True, ACTION, {
+        "outputs": [{"lockingScript": "51", "satoshis": 1}], "description": "inscribe"}),
+    "what the wallet is not asked": (True, ACTION, _with(costs={"total": 3})),
+    "1 and 1.0": (True, ACTION, _with(outputs=[{"satoshis": 1.0, "lockingScript": "51"}])),
+    "no options and none set": (True, ACTION, _with(options={})),
+    "no options and null": (True, ACTION, _with(options=None)),
+    "noSend absent and false": (True, ACTION, _with(options={"noSend": False})),
+    "every option absent and at its default": (True, ACTION, _with(options={
+        "signAndProcess": True, "acceptDelayedBroadcast": True, "randomizeOutputs": True,
+        "returnTXIDOnly": False, "noSend": False, "knownTxids": [], "noSendChange": [],
+        "sendWith": [], "trustSelf": None})),
+    "labels absent and the helper's own": (True, ACTION, _with(labels=["app:x402"])),
+    "labels absent and null": (True, ACTION, _with(labels=None)),
+    "labels in another order": (True, _with(labels=["a", "b"]), _with(labels=["b", "a"])),
+    "a script in capitals": (True, _with(outputs=TWO_OUTPUTS), _with(outputs=[
+        TWO_OUTPUTS[0], dict(TWO_OUTPUTS[1], lockingScript="AB")])),
+    "outputs in another order": (False, _with(outputs=TWO_OUTPUTS),
+                                 _with(outputs=TWO_OUTPUTS[::-1])),
+    "a description": (False, ACTION, _with(description="another")),
+    "an output": (False, ACTION, _with(outputs=[{"satoshis": 2, "lockingScript": "51"}])),
+    "other labels": (False, ACTION, _with(labels=["a"])),
+    "noSend": (False, ACTION, NO_SEND),
+    "acceptDelayedBroadcast": (False, ACTION, _with(options={"acceptDelayedBroadcast": False})),
+}
+
+
+@pytest.mark.parametrize("pair", PAIRS)
+def test_the_same_action_is_what_the_wallet_is_asked(asked, monkeypatch, capsys, pair):
+    same, first, second = PAIRS[pair]
+    assert _execute(monkeypatch, capsys, first)[0] == 0
+    assert _execute(monkeypatch, capsys, second)[0] == (1 if same else 0)
     assert len(asked.waits) == (1 if same else 2)
 
 
@@ -468,6 +605,20 @@ def test_after_an_answer_not_written_out_the_next_run_says_that(
     code, out, said = _run(monkeypatch, capsys, entry, *_next(command))
     assert code == 0 and out["payment"]["recovered"] == "door_kept_copy"
     assert "did not arrive" not in said and "The first answer was not written out" in said
+
+
+@ENTRIES
+@pytest.mark.parametrize("command", ["pay", "retry-payment"])
+def test_after_no_answer_at_all_the_next_run_says_that(
+        door, monkeypatch, capsys, entry, command):  # noqa: F811
+    door.paid.extend([requests.ConnectionError("lost")] * 10)
+    door.status.extend([requests.ConnectionError("lost")] * 30)
+    assert _run(monkeypatch, capsys, entry, *PAY)[0] == 1
+    door.now[0] = json.loads(_pending().read_text())["created_at"] + 60
+    door.paid[:], door.status[:] = [REPLAYED], [answer(200, SERVED)]
+    code, out, said = _run(monkeypatch, capsys, entry, *_next(command))
+    assert code == 0 and out["payment"]["recovered"] == "door_kept_copy"
+    assert "The first answer did not arrive" in said and "not written out" not in said
 
 
 @ENTRIES
