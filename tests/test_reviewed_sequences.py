@@ -454,7 +454,7 @@ def test_x_a_wallet_slower_than_the_stop_look_budget_could_not_be_asked(buyer, m
 
     def slow(now, actions):
         clock[0] += payment.STOP_LOOK_BUDGET + 1
-        return 5000, []
+        return 5000, [{"status": "completed"}] * 5000
     b.wallet(made, listing([slow], mode))
     b.step(b.pay_argv, P("wallet.answered helper.presented helper.lost wallet.unknown if.network "
                          "next.stop helper.no_request next.pay_again"))

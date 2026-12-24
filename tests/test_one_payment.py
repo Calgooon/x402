@@ -186,7 +186,10 @@ def _lost_wallet(server, monkeypatch, listed, answered=False):
             script = actions[0]["outputs"][0]["lockingScript"]
             older = [{"txid": "cd" * 32, "status": "completed", "outputs": [{"lockingScript": "76a914" + "00" * 20 + "88ac"}]}]
             found = [dict(a, outputs=[{"lockingScript": script}]) for a in listed]
-            return FakeResponse(body={"totalActions": 120, "actions": older + found})
+            asked = kwargs["json"]
+            rows = [*older * (120 - len(found)), *found]
+            return FakeResponse(body={"totalActions": 120, "actions": rows[
+                asked.get("offset", 0):][:asked["limit"]]})
         return real_post(url, **kwargs)
 
     monkeypatch.setattr(requests, "post", post)

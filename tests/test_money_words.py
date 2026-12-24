@@ -52,6 +52,12 @@ def _histories():
     base = dict(sats=5, host="door.example.test", expires_at=EXP, made_at=MADE_AT)
     for call in ("refused", "unreachable", "no-answer"):
         yield History("none", call=call, **base)
+    # An error that may stand beside a transaction: the txids it named, if any.
+    for txids in ((TXID,), (TXID, "cd" * 32), ()):
+        stands = dict(base, call=payment.STANDS, txids=txids)
+        yield History("none", **stands)
+        yield History("unsent", txid=TXID, status="unsigned", seen_at=SEEN_AT, **stands)
+        yield History("gone", status="gone", seen_at=SEEN_AT, **stands)
     for txid in (TXID, ""):
         yield History("unsent", txid=txid, status="unsigned", seen_at=SEEN_AT, **base)
     for status in ("failed", "gone"):
@@ -106,7 +112,8 @@ def _record_of(h: History) -> dict:
     """The record this history is read from (payment._history)."""
     record = {"request_id": "r", "server": f"https://{h.host}", "url": f"https://{h.host}/x",
               "satoshis": h.sats, "expires_at": h.expires_at, "created_at": h.made_at,
-              "wallet_call": h.call if h.call != "no-answer" else None, "sends": h.sends}
+              "wallet_call": h.call if h.call != "no-answer" else None, "sends": h.sends,
+              "txids": list(h.txids) or None}
     if h.kind == "made":
         record.update(payment={"transaction": "AA=="}, txid=h.txid, state=STATE_OF_DOOR[h.door],
                       answer_lost=h.lost, terminal_at=h.door_at, transport="header")
@@ -159,7 +166,8 @@ def _said(h, look, clock):
 
 
 # A STOP whose record holds no payment, and what it says to do instead.
-DO_FOR_STOP = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent"}
+DO_FOR_STOP = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent",
+               payment.STANDS: "stop_stands"}
 STOP_WITHOUT_PAYMENT = set(DO_FOR_STOP)
 # A paid upload whose result has not been given: what to do.
 DO_FOR_SLOT = {"slot": "slot", "stored": "stored", "slot-expired": "slot_expired", "no-slot": "no_slot"}
@@ -180,6 +188,8 @@ def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
         out.add((WALLET, "gone_failed" if h.status == "failed" else "gone_nowhere"))
     if h.kind == "none" and h.call == "refused":
         out.add((WALLET, "refused"))
+    if h.call == payment.STANDS and h.kind in ("none", "unsent", "gone"):
+        out.add((WALLET, payment.STANDS))
     if h.kind in ("sent", "made") and h.failed_at is not None and look != LOOK_FAILED:
         out.add((WALLET, "failed_at"))
     # DID: what the helper did with it; SEEN: the door's and the source's words.

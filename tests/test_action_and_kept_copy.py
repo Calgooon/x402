@@ -40,12 +40,13 @@ class Asked:
     """The wallet's createAction: ``how`` it ends, ``after`` how many seconds.  An answer
     later than the helper waits is a timeout there, and the transaction is sent all the same.
     ``listed``: the actions its listActions shows (None: it answers an error), or what
-    gives them from the script the wallet was asked to pay."""
+    gives them from the script the wallet was asked to pay.  ``turn(look, rows, limit)`` is
+    called before each look is answered: it may change the rows, or give the answer."""
 
     def __init__(self, monkeypatch):
         self.how, self.after = {"txid": TXID}, 0
         self.waits, self.sent, self.disk, self.listed, self.bodies = [], 0, [], [], []
-        self.looks = 0
+        self.looks, self.turn = 0, None
         post = requests.post
 
         def asked(url, **kwargs):
@@ -56,8 +57,12 @@ class Asked:
                 if callable(listed):
                     listed = listed(self.bodies[0]["outputs"][0]["lockingScript"])
                 self.looks += 1
+                limit = kwargs["json"]["limit"]
+                given = self.turn(self.looks, listed, limit) if self.turn else None
+                if isinstance(given, FakeResponse):
+                    return given
                 return FakeResponse(body={"totalActions": len(listed), "actions":
-                                          listed[at:at + kwargs["json"]["limit"]]})
+                                          listed[at:at + limit], **(given or {})})
             if not url.endswith("/createAction"):
                 return post(url, **kwargs)
             self.waits.append(kwargs["timeout"])
@@ -161,7 +166,8 @@ ENDINGS = {
     "an error, and the action in the list as failed": (
         ACTION, REFUSED, 1, [*UNKNOWN, AGAIN, "status failed"], OPEN, UNKNOWN),
     "an error, and no list": (ACTION, REFUSED, 1, [
-        *UNKNOWN, "User denied the request", "could not read your wallet's list"], OPEN, UNKNOWN),
+        *UNKNOWN, AGAIN, "User denied the request", "could not read your wallet's list"], OPEN,
+        UNKNOWN),
     "the review-actions answer": (ACTION, FakeResponse(400, REVIEW), 1, [
         *UNKNOWN, NAMED_TXID, "WERR_REVIEW_ACTIONS"], OPEN, [*UNKNOWN, NAMED_TXID]),
     "the review-actions code alone": (ACTION, FakeResponse(400, {"code": 5, "message": "review"}),
@@ -432,6 +438,191 @@ def test_an_error_that_may_stand_beside_a_payment_is_no_refusal(
     assert code == 1 and "refused" not in said and "Your wallet answered (" in said
     assert _run(monkeypatch, capsys, "helpers", *PAY)[0] == 1 and len(paying.waits) == 1
     assert len(list(payment.PENDING_DIR.glob("*.json"))) == 1
+
+
+# --- a read of the list that missed anything is not "nothing" ----------------------------------
+
+ROWS = [{"txid": f"{i:064x}", "status": "completed", "description": "other", "outputs": []}
+        for i in range(1, 301)]
+
+
+def _at(look, act):
+    """``act`` on the rows (and the limit), at that one look."""
+    return lambda now, rows, limit: act(rows, limit) if now == look else None
+
+
+def _place(at, look, act):
+    """The transaction among 99 others at ``at`` (None: not yet); ``act`` at that one look."""
+    def build(ours):
+        rows = ROWS[:99] if at is not None else ROWS[:100]
+        if at is not None:
+            rows.insert(at, ours)
+        return rows, _at(look, lambda rows, limit: act(rows, limit, ours))
+    return build
+
+
+def _leaves(ours):
+    return [*ROWS[:50], ours, *ROWS[50:]], _at(5, lambda rows, limit: rows.__delitem__(0))
+
+
+def _short(ours):
+    return [*ROWS[:75], ours, *ROWS[75:99]], lambda look, rows, limit: (
+        {"actions": ROWS[:min(limit, 20)]})
+
+
+def _true(ours):
+    return [*ROWS[:75], ours, *ROWS[75:99]], lambda look, rows, limit: {"totalActions": True}
+
+
+def _changing(ours):
+    return ROWS[:100], lambda look, rows, limit: rows.append(ROWS[look % 300])
+
+
+# How the list is and what happens as it is read, and whether the read then finds the
+# transaction (else it is not known).  Look 1 is the count, look 2 the page from 50 on,
+# look 3 the page from 0 on; with ``_leaves`` four pages, two from each end.
+MISSED = {
+    "newest first, one more between two pages": (
+        _place(49, 3, lambda rows, limit, ours: rows.insert(0, ROWS[200])), True),
+    "oldest first, one more right after the count": (
+        _place(None, 2, lambda rows, limit, ours: rows.append(ours)), True),
+    "an entry leaves between two pages": (_leaves, True),
+    "every page shorter than asked": (_short, False),
+    "an empty page in the middle": (
+        _place(75, 2, lambda rows, limit, ours: {"actions": []}), True),
+    "a page of entries that are no objects": (
+        _place(75, 2, lambda rows, limit, ours: {"actions": ["x"] * limit}), True),
+    "a total that is true": (_true, False),
+    "a page with another total": (
+        _place(75, 2, lambda rows, limit, ours: {"totalActions": 101, "actions": ROWS[:limit]}),
+        True),
+    "a page that fails after the count": (
+        _place(25, 3, lambda rows, limit, ours: FakeResponse(400, {"message": "not now"})), False),
+    "a list that never stops changing": (_changing, False),
+}
+
+
+@pytest.mark.parametrize("asks", ["execute-action", "pay"])
+@pytest.mark.parametrize("missed", MISSED)
+def test_a_read_that_missed_anything_is_not_nothing(
+        paying, door, monkeypatch, capsys, missed, asks):  # noqa: F811
+    monkeypatch.setattr("test_payment_status.URL", URL)
+    monkeypatch.setattr(metanet, "SCAN_CAP", 100)
+    # The clock that bounds the read: each look takes a tenth of a second, a pause its length.
+    monkeypatch.setattr(metanet.time, "monotonic", lambda: door.now[0] + paying.looks / 10)
+    build, found = MISSED[missed]
+    rows = []
+
+    def listed(script):
+        if not rows:
+            made, paying.turn = build(_listed() if asks != "pay" else {
+                "txid": SECOND, "status": "unsigned",
+                "outputs": [{"satoshis": 5, "lockingScript": script}]})
+            rows.extend(made)
+        return rows
+    paying.how, paying.listed = REFUSED, listed
+    argv = PAY if asks == "pay" else ["execute-action", json.dumps(ACTION)]
+    began = door.now[0]
+    code, _, said = _run(monkeypatch, capsys, "helpers", *argv)
+    looks, took = paying.looks, door.now[0] - began + paying.looks / 10
+    assert code == 1 and _run(monkeypatch, capsys, "helpers", *argv)[0] == 1
+    assert len(paying.waits) == 1               # two runs, asked once
+    [record] = payment.PENDING_DIR.glob("*.json")
+    if asks != "pay":
+        assert ("lists an action with this description" if found else
+                "could not read your wallet's list") in said
+    else:
+        assert ("not yet sent" if found else "could not be asked") in said
+    assert looks < 200 and took < 32            # the reads are bounded, and so is their time
+
+
+def test_a_list_that_settles_is_read_again_and_shows_nothing(asked, door, monkeypatch, capsys):  # noqa: F811
+    asked.how, asked.listed = REFUSED, ROWS[:100]
+    asked.turn = _at(3, lambda rows, limit: rows.append(ROWS[200]))
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and "NOT SENT" in out["message"] and _state() == NOT_SENT
+    assert asked.looks == 3 + 4                 # the count and its pages, twice
+
+
+# --- an error that may stand beside a payment, and a wallet's own failure ----------------------
+
+STANDS = {"the review-actions answer": (FakeResponse(400, REVIEW), [SECOND]),
+          "the review-actions code alone": (FakeResponse(400, {"code": 5, "message": "no"}), []),
+          "a txid": ({"error": "no", "txid": SECOND}, [SECOND]),
+          "a txid in a 5xx": (FakeResponse(500, {"message": "no", "txid": SECOND}), [SECOND]),
+          "two txids": (FakeResponse(400, dict(REVIEW, txid=OTHER_TXID)), [OTHER_TXID, SECOND]),
+          "the wallet's timeout": (FakeResponse(408, {"message": "timed out"}), []),
+          "the wallet's timeout, no JSON": (FakeResponse(408), []),
+          "the wallet's timeout, naming one": (
+              FakeResponse(408, {"message": "timed out", "txid": SECOND}), [SECOND])}
+
+
+@BUYS
+@pytest.mark.parametrize("error", STANDS)
+def test_after_an_error_that_may_stand_beside_a_payment_only_the_user_s_word_pays(
+        paying, door, storage, monkeypatch, capsys, error, buys):  # noqa: F811
+    if buys == "pay":
+        monkeypatch.setattr("test_payment_status.URL", URL)
+    argv = _buy(buys, storage)
+    paying.how, txids = STANDS[error]           # and the list shows nothing
+    code, _, said = _run(monkeypatch, capsys, "helpers", *argv)
+    assert code == 1 and all(txid in said for txid in txids)
+    [path] = payment.PENDING_DIR.glob("*.json")
+    assert json.loads(path.read_text()).get("txids", []) == txids
+    for later in (400, 2000, 90_000):           # the quote just over, long over, a day over
+        door.now[0] += later
+        for command in (argv, ["retry-payment", str(path)]):
+            code, _, said = _run(monkeypatch, capsys, "helpers", *command)
+            assert code == 1 and len(paying.waits) == 1, said
+            assert all(txid in said for txid in txids) and "will make a new payment" not in said
+            assert "Do not pay again" in said and "look in your wallet" in said
+            assert "`retry-payment` on this record looks again" in said and "--pay-again" in said
+    assert path.is_file()
+    _run(monkeypatch, capsys, "helpers", *argv, "--pay-again")
+    assert len(paying.waits) == 2
+
+
+def test_a_payment_named_then_listed_unsent_then_gone_still_waits_for_the_user(
+        paying, door, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setattr("test_payment_status.URL", URL)
+    paying.how = STANDS["a txid"][0]
+    paying.listed = lambda script: [{"txid": SECOND, "status": "unsigned", "outputs": [
+        {"satoshis": 5, "lockingScript": script}]}]
+    _run(monkeypatch, capsys, "helpers", *PAY)
+    [path] = payment.PENDING_DIR.glob("*.json")
+    door.now[0] += 400
+    code, _, said = _run(monkeypatch, capsys, "helpers", *PAY)
+    assert code == 1 and "`pay` makes a new payment" not in said and "--pay-again" in said
+    paying.listed = []
+    for command in (["retry-payment", str(path)], PAY):
+        code, _, said = _run(monkeypatch, capsys, "helpers", *command)
+        assert code == 1 and SECOND in said and path.is_file()
+    assert len(paying.waits) == 1
+
+
+@BUYS
+@pytest.mark.parametrize("error", [FakeResponse(500, {"message": "internal error"}),
+                                   FakeResponse(503, {"error": "storage"}),
+                                   FakeResponse(400, ["no"])],
+                         ids=["500", "503", "no object"])
+def test_a_wallet_s_own_failure_is_no_refusal_of_a_payment(
+        paying, door, storage, monkeypatch, capsys, error, buys):  # noqa: F811
+    if buys == "pay":
+        monkeypatch.setattr("test_payment_status.URL", URL)
+    argv = _buy(buys, storage)
+    paying.how = error                          # and the list shows nothing
+    code, _, said = _run(monkeypatch, capsys, "helpers", *argv)
+    [path] = payment.PENDING_DIR.glob("*.json")
+    assert code == 1 and "refused" not in said and "Your wallet answered (" in said
+    for command in (argv, ["retry-payment", str(path)]):
+        assert _run(monkeypatch, capsys, "helpers", *command)[0] == 1
+        assert len(paying.waits) == 1 and path.is_file()
+    # As after a lost answer: a payment that appears is found.
+    paying.listed = lambda script: [{"txid": SECOND, "status": "unsigned", "outputs": [
+        {"satoshis": 5, "lockingScript": script}]}]
+    door.now[0] += 2000
+    code, _, said = _run(monkeypatch, capsys, "helpers", *argv)
+    assert code == 1 and "not yet sent" in said and len(paying.waits) == 1
 
 
 def test_a_transaction_known_as_another_action_s_is_not_this_one(asked, monkeypatch, capsys):
