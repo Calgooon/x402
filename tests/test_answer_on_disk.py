@@ -5,7 +5,7 @@ payment route's `served`, an answer given later from the record), the run is end
 call it makes after the answer: each wallet call, each request, each write of the result.
 The calls are found by wrapping the stand-ins, so a call added later is a case too.  After
 each, the plain command run again makes no second payment, the file goes to the place the
-first payment bought, and every refund receipt is taken in or held by a record that
+first payment bought (the quote over and the door silent by then: only the disk knows it), and every refund receipt is taken in or held by a record that
 `import-refund` takes.
 
 The same faked door as tests/test_payment_status.py.  No socket is reached.
@@ -125,6 +125,13 @@ class World:
             except Ended:
                 return None
 
+    def goes_silent(self):
+        """The quote is over and the door answers nothing about this payment again."""
+        self.door.now[0] += payment.QUOTE_WINDOW + 100
+        self.door.manifest = None
+        self.door.paid = Always([requests.ConnectionError("silent")])
+        self.door.status = Always([requests.ConnectionError("silent")])
+
     def held(self):
         """The receipts some record holds for `import-refund`."""
         found = set()
@@ -168,6 +175,9 @@ def test_a_run_ended_at_any_call_after_the_answer_goes_on_from_its_payment(
         with pytest.MonkeyPatch.context() as patch:
             this = world(patch, str(at))
             assert this.run(capsys, entry, stop_at=at, given=later) is None
+            # The first call after an answer arrives checks its signature: not in hand before.
+            if command == "upload" and (at or later):
+                this.goes_silent()
             code, out, said = this.run(capsys, entry)
             right = len(this.door.actions) == 1
             if command == "upload":
@@ -187,15 +197,21 @@ def test_a_run_ended_at_any_call_after_the_answer_goes_on_from_its_payment(
 
 
 @ENTRIES
+@pytest.mark.parametrize("refuses", [True, False], ids=["the first refused", "the first taken in"])
+@pytest.mark.parametrize("stopped", ["after the first offer", "at the second offer"])
 def test_import_refund_takes_every_receipt_a_stopped_run_left_in_the_record(
-        net, tmp_path, monkeypatch, capsys, entry):
-    this = World(net, monkeypatch, tmp_path / "one", "upload", "route", True, "not paid")
+        net, tmp_path, monkeypatch, capsys, entry, refuses, stopped):
+    """One taken in before the stop is not offered again."""
+    this = World(net, monkeypatch, tmp_path / "one", "upload", "route", refuses, "not paid")
     this.run(capsys, entry)
     offers = [at for at, call in enumerate(this.calls) if "internalize" in call]
-    this = World(net, monkeypatch, tmp_path / "two", "upload", "route", True, "not paid")
-    assert this.run(capsys, entry, stop_at=offers[-1]) is None      # the second one's offer
+    this = World(net, monkeypatch, tmp_path / "two", "upload", "route", refuses, "not paid")
+    assert this.run(capsys, entry, stop_at=(
+        offers[0] + 1 if stopped == "after the first offer" else offers[-1])) is None
     this.refuses, this.stop_at = False, None
     command = ["import-refund", str(payment.PENDING_DIR / f"{TXID}.json")]
     assert _run(monkeypatch, capsys, "helpers", *command)[0] == 0
     assert this.taken == [RECEIPT["txid"], BESIDE["txid"]] and not this.held()
+    assert this.offered == [RECEIPT["txid"]] * refuses + this.taken
+    this.goes_silent()
     assert this.run(capsys, entry)[0] == 0 and len(this.door.actions) == 1

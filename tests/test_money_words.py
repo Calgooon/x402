@@ -260,7 +260,8 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "retry_by_hand", "import_cmd", "read_record", "undelivered", "boundary", "unsaved",
               "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "no_saved_answer",
               "multipart_both",
-              "multipart_form", "both_forms", "refund_refused", "import_saved_cmd", "check_open",
+              "multipart_form", "both_forms", "refund_refused", "refund_one_of_two", "import_saved_cmd",
+              "check_open",
               "one_form", "other_form", "not_askable", "timed_out", "refund_not_saved", "import_waiting",
               "refund_keep",
               # The door's answers to "what happened to this payment" (lib/payment_status.py).

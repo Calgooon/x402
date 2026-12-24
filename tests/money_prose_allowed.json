@@ -13,7 +13,7 @@
  ],
  [
   "table",
-  "Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open (a wait that ends after the window: \"A wait the door asked for\", below)"
+  "Presents the SAME payment again after `Retry-After` (seconds or an HTTP date; 5 s without it), up to six sends, while the window is open (a wait that ends after the window: after 5 s if the answer is signed, and no more sends if it is not; \"A wait the door asked for\", below)"
  ],
  [
   "table",
@@ -49,7 +49,7 @@
  ],
  [
   "table",
-  "Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows (a wait that ends after the window: \"A wait the door asked for\", below); keeps any `prediction_id`, `job_id`, `poll_url` or `owed_url` it names"
+  "Presents the SAME payment again after `Retry-After` (at least 1 s), as often as the quote window allows (a wait that ends after the window: after 5 s; \"A wait the door asked for\", below); keeps any `prediction_id`, `job_id`, `poll_url` or `owed_url` it names"
  ],
  [
   "table",
