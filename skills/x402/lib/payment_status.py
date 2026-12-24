@@ -805,6 +805,7 @@ def give_saved(record: dict, path: Path):
         return _answered(record, path, kept["status"], base64.b64decode(kept["body"]),
                          kept["headers"])
     response, how = saved(record["ungiven"]), record["ungiven"]["recovered"]
+    record["answered"] = True
     waiting, refund = payment._waiting_refund(record), None
     if waiting is not None and waiting.txid != _refund_txid(response):
         # It came beside the answer.  One in the answer's own body is taken in with it.
@@ -837,7 +838,7 @@ def _hand_over(record: dict, path: Path, response, refund, how: str | None):
         if _waiting(other):
             said = fmt("{}. {}. {}", said, _import_line(refund), _import_line(other))
         payment._state(response, record, path, said)
-        payment._say_recovered(response, how)
+        payment._say_recovered(response, how, payment._first(record))
         return response
     if refund is not None and refund.get("accepted"):
         payment._came_back(record, refund["txid"], refund["satoshis"], in_answer=False)

@@ -40,7 +40,7 @@ from typing import NamedTuple
 from email.utils import parsedate_to_datetime
 import re
 
-from lib.metanet import get_public_key, create_action, find_actions_paying, scan_actions_paying  # noqa: F401
+from lib.metanet import get_public_key, create_action, find_actions_paying, scan_actions, scan_actions_paying  # noqa: F401
 from lib.auth_request import authenticated_request, QuoteWindowClosed
 from lib.handshake import get_or_create_session
 from lib.channels import (QUOTE_LIMIT, Unwritten, _quoted, capital, checked, fmt,  # noqa: F401
@@ -742,8 +742,9 @@ CLOSED_KEEPS = (
     # The door that was paid, by its public key: only its word is a kept copy (1.1.12,
     # payment_status.give_again).
     "server_identity_key",
-    # An action the wallet was asked for (1.1.12, lib/action.py).
-    "action",
+    # An action the wallet was asked for, and every txid it named for it, in order
+    # (1.1.12, lib/action.py).
+    "action", "txids",
 )
 # What a record closed as served-not-kept, or as a paid upload whose result has not been
 # given (slot_of), keeps besides: who paid for which request (a digest, never the body), so a
@@ -896,6 +897,11 @@ def _close_answered(record: dict, path: Path, state: str, status: int) -> Path:
         return _close_record(record, path, state, status) or path
     if "refunds" in record:                 # taken in already: said again if this run stops
         _save_or_name(record, path)
+    try:                                    # an answer came: a later run says so (_first)
+        saved = json.loads(path.read_text())
+        _save_pending({**saved, "answered": True}, path)
+    except (OSError, ValueError) as exc:
+        log.warning("Could not update record %s: %s", own(path), exc)
     _noted({**record, "state": state})
     got_again_by(path, "retry-payment")
     _HANDOVER[0].steps.append(lambda: _close_record(record, path, state, status))
@@ -1169,21 +1175,24 @@ DOOR_ASKED = "door_asked"
 RECOVERED_FORMS = {PRESENTED_AGAIN: "recovered_again", DOOR_KEPT_COPY: "recovered_kept",
                    DOOR_ASKED: "recovered_asked"}
 RECOVERED_WORD = {DOOR_ASKED: DOOR_KEPT_COPY}
-# What became of the first answer, said before how this one was got: lost in this run; not
-# written out by an earlier one, whatever ended it; or given, and asked for again.
+# What became of the first answer, said before how this one was got: it did not arrive; it
+# did and an earlier run did not write it out (the record's ``answered``); or it was given,
+# and is asked for again.
 FIRST_LOST, FIRST_UNWRITTEN, FIRST_GIVEN = "first_lost", "first_unwritten", "first_given"
-# Whether this run made the payment it is about (``_ending`` clears it, ``_pay_once`` sets it).
-_PAID_NOW: list = [False]
 
 
-def _say_recovered(response, how: str | None, first: str | None = None) -> None:
+def _first(record: dict) -> str:
+    """What became of the first answer of a record that is still open."""
+    return FIRST_UNWRITTEN if record.get("answered") else FIRST_LOST
+
+
+def _say_recovered(response, how: str | None, first: str) -> None:
     """A recovered answer says so: one line on the message channel and one fixed word
     in the payment's outcome object.  An ordinary answer (``how`` None) neither.
-    ``first``: what became of the first answer, when the caller knows."""
+    ``first``: what became of the first answer."""
     if how is None or not isinstance(getattr(response, "payment_state", None), dict):
         return
     response.payment_state["recovered"] = RECOVERED_WORD.get(how, how)
-    first = first or (FIRST_LOST if _PAID_NOW[0] else FIRST_UNWRITTEN)
     say("{}; {}.", words(HELPER, first), words(HELPER, RECOVERED_FORMS[how], cap=False))
 
 
@@ -1403,7 +1412,7 @@ def _ending(entry):
     status route answered.  No ending adds them for itself."""
     @functools.wraps(entry)
     def run(*args, **kwargs):
-        _ENDING_RECORD[0], _PAID_NOW[0] = None, False
+        _ENDING_RECORD[0] = None
         _ASKED_UNTIL.clear()
         try:
             response = entry(*args, **kwargs)
@@ -2031,7 +2040,7 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
                           _txid(record["txid"]), error, own(path), command)
             _state(response, record, path, fmt("{}; {}", words(HELPER, "served"), error)
                    if served else error)
-            _say_recovered(response, recovered if status == 200 else None)
+            _say_recovered(response, recovered if status == 200 else None, _first(record))
             return response
     if ask and status >= 500 and not refund:
         asked = _ask_door(record, path)
@@ -2043,7 +2052,7 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
         closed = _close_answered(record, path, state, status)
         _state(response, {**record, "state": state}, closed, fmt(
             "{}; record closed", _served_words(record) if served else own("payment refunded")))
-        _say_recovered(response, recovered if status == 200 else None)
+        _say_recovered(response, recovered if status == 200 else None, _first(record))
     else:
         said = " ".join(str(x) for x in (code, server_message) if x)
         record.update(state="terminal-unresolved", terminal_at=time.time(),
@@ -2072,8 +2081,9 @@ LOOK_FAILED, LOOK_NOT = "only-failed", "not-looked"
 
 
 def _wallet_lists(record: dict, window: int, keep: bool = True,
-                  budget: float | None = None) -> tuple[str, str, str]:
-    """What the wallet lists now for the record's payee script: the class in
+                  budget: float | None = None, matches=None) -> tuple[str, str, str]:
+    """What the wallet lists now for the record's payee script (or for the action
+    ``matches`` is true of: lib/action.py, which has no payee script): the class in
     one word (LISTS_*), for the sentences how deep it read (or why it could
     not be asked), and the look (one of LOOKS: LISTS_NOTHING split into
     nothing listed and LOOK_FAILED).  The one place an action's status is
@@ -2098,8 +2108,9 @@ def _wallet_lists(record: dict, window: int, keep: bool = True,
         record = {"locking_script": record.get("locking_script"),
                   "wallet_total": record.get("wallet_total")}
     try:
-        actions, total, depth = scan_actions_paying(
-            record["locking_script"], window, record.get("wallet_total"), budget)
+        scan, what = ((scan_actions, matches) if matches
+                      else (scan_actions_paying, record["locking_script"]))
+        actions, total, depth = scan(what, window, record.get("wallet_total"), budget)
     except Exception as exc:
         record.update(wallet_asked_at=time.time(), wallet_connect=_connect_seen(exc))
         return LISTS_UNKNOWN, type(exc).__name__, LISTS_UNKNOWN
@@ -2982,6 +2993,11 @@ MONEY_CLAUSES = {
         "only_failed": lambda h, x: (fmt("your wallet lists a payment for this request only as "
                                          "failed (asked {})", _at(h.asked_at))),
         "unknown": lambda h, x: fmt("your wallet could not be asked ({})", _at(h.asked_at)),
+        # x is (its txid or None, its status, when).
+        "action_listed": lambda h, x: (fmt("your wallet lists an action with this description "
+                                           "and these outputs ({}status {}, asked {})",
+                                           fmt("txid {}, ", own(x[0])) if x[0] else own(""),
+                                           _status_word(x[1]), _at(x[2]))),
         # A site's: x is (the wallet's address, when).
         "unreachable": lambda h, x: (fmt("your wallet at {} could not be reached ({}): it refused "
                                          "the connection", x[0], _at(x[1]))),
@@ -3123,6 +3139,11 @@ MONEY_CLAUSES = {
         "action_not_sent": lambda h, x: "the transaction was NOT SENT",
         "action_not_made": lambda h, x: "the transaction was NOT MADE",
         "action_not_asked": lambda h, x: "this run did not ask your wallet",
+        # x is the txids.
+        "action_named": lambda h, x: (fmt("your wallet has named txid {} for this action",
+                                          joined(" and ", map(own, x)))),
+        "action_unlisted": lambda h, x: (fmt("this helper could not read your wallet's list of "
+                                             "actions to see whether it is there ({})", x)),
         # x is (the minutes, the record).
         "action_waiting": lambda h, x: (fmt("waiting for your wallet, up to {} minutes (approve "
                                             "the action if it asks): the record is {}", x[0],
@@ -3310,8 +3331,9 @@ MONEY_CLAUSES = {
                                      "refund it from this record",
                                      _t(h) if h.txid else _ANY_PAYMENT, h.host)),
         # x is SENT or MADE.
-        "action_may_be": lambda h, x: (fmt("the transaction MAY STILL BE {} if a request for it "
-                                           "is approved in your wallet", x)),
+        "action_may_be": lambda h, x: (fmt("the transaction MAY STILL BE {} if your wallet is "
+                                           "still working on it, or a request for it is approved "
+                                           "there", x)),
     },
 }
 # The only words money_words adds between clauses: they claim nothing.
@@ -3841,7 +3863,6 @@ def _pay_once(method, url, headers, body, payment_req, session, server_base, exp
     """Write the record, call createAction once, present what it made."""
     from urllib.parse import urlparse
     from lib.headers import SIGNING_ON, multipart_signing_state
-    _PAID_NOW[0] = True
     suffix = new_derivation_suffix()
     locking_script = payment_locking_script(
         payment_req.derivation_prefix, suffix, session.server_identity_key)

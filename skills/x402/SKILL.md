@@ -89,7 +89,9 @@ Handshake is automatic - never call it manually before `auth` or `pay`.
    cut off. When the message says the transaction MAY STILL BE SENT, ask the user to reject any
    request for it still open in the wallet and to look there for the transaction. The same command
    run again tells what the record knows and asks the wallet nothing, unless the record says NOT
-   SENT. `--again` asks the wallet anew, and makes a second transaction if the first was sent: only
+   SENT: the wallet was never reached, or it answered an error that names no transaction and its
+   own list of actions shows none for this action. After any other error the message says MAY
+   STILL BE SENT, with any txid the wallet named: look for that one. `--again` asks the wallet anew, and makes a second transaction if the first was sent: only
    when the user, having looked, decides so.
 
 ## File uploads (UHRP)
