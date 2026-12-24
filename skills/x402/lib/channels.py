@@ -137,7 +137,8 @@ def data(value) -> None:
 
 class Unwritten(Exception):
     """Stdout did not take the command's answer (its reader has left, a full disk).
-    ``lines``: what ``ended`` says of it; ``payment.handing_over`` adds the second."""
+    ``lines``: what ``ended`` says of it; ``payment.handing_over`` adds the second,
+    and ``brc31_helpers.py`` puts a stop's own message in their place."""
 
     def __init__(self, exc):
         super().__init__(exc)

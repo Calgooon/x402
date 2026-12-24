@@ -1,9 +1,9 @@
 """One run of an entry point as its own process, against the faked door and wallet of
 tests/test_payment_status.py: ``one_real_run.py <script> <plan.json> <arguments>``.
 
-The plan names the folder the records go to, what the door answers, and whether the
-wallet refuses refunds.  No socket is reached: every connect is refused and counted, and
-the counts are left in ``<folder>/ran.json`` for the test.
+The plan names the folder the records go to, what the door and the file storage answer,
+and whether the wallet refuses refunds.  No socket is reached: every connect is refused
+and counted, and the counts are left in ``<folder>/ran.json`` for the test.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ if plan["upload"]:
 door = test_payment_status.Door(net, patch, folder)
 door.paid, door.status = plan["paid"], plan["status"]
 if plan["upload"]:
-    test_paid_upload_unfinished.Storage(patch)
+    test_paid_upload_unfinished.Storage(patch).outcomes = plan["storage"]
 if plan["refuses"]:
     from test_payment_status_fold import _refusing_wallet
     _refusing_wallet(patch)
