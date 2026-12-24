@@ -279,12 +279,16 @@ def main():
                 "description": action_data.get("description"),
             })
         except Unwritten as cut:
-            if not (action_data.get("options") or {}).get("noSend"):
-                from lib.payment import HELPER, NEXT, _txid, words
-                cut.lines.append(
-                    fmt("{}. {}.", words(HELPER, "action_sent", _txid(txid)),
-                        words(NEXT, "not_again")) if txid else
-                    fmt("{}. {}.", words(HELPER, "action_unnamed"), words(NEXT, "look_first")))
+            from lib.payment import HELPER, NEXT, _txid, valid_txid, words
+            named = _txid(txid) if valid_txid(txid) else None
+            if (action_data.get("options") or {}).get("noSend"):
+                cut.lines.append(fmt("{}.", words(HELPER, "action_unsent", named)))
+            elif named:
+                cut.lines.append(fmt("{}. {}.", words(HELPER, "action_sent", named),
+                                     words(NEXT, "not_again")))
+            else:
+                cut.lines.append(fmt("{}. {}.", words(HELPER, "action_unnamed"),
+                                     words(NEXT, "look_first")))
             raise
 
     else:

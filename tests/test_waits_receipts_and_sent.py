@@ -1,7 +1,8 @@
 """1.1.11, each through both entry points where both have the command.
 
 A DOOR'S ASKED WAIT IS KEPT: a payment presented before is presented again no earlier
-than the latest time a signed answer of its door asked for, by every path of the run.
+than the latest time a signed answer of its door asked for, by every path of the run, while
+it can still be presented at that time; when it cannot, it is presented at once, one time.
 
 THE SECOND RECEIPT IS OFFERED: of two receipts given with one answer, one the wallet
 refuses does not keep the other from being offered; each is taken in once, and each one
@@ -26,7 +27,8 @@ from conftest import FakeResponse
 from lib import payment, payment_status
 from test_answer_not_written import NOT_WRITTEN, STOP_UNREAD, _real_run
 from test_every_ending import _main
-from test_paid_upload_unfinished import ENTRIES, _run
+from test_paid_upload_unfinished import (ENTRIES, KNOWN_HEADERS, _paid, _run, _slot_url,
+                                         storage)  # noqa: F401  (the fixture)
 from test_payment_status import (KEPT, MANIFEST, NOT_KNOWN, RECEIPT, SERVED, SERVER, TXID, URL,
                                  answer, door)  # noqa: F401  (the fixture)
 from test_payment_status_fold import UNCONFIRMED
@@ -85,6 +87,7 @@ ASKED = {
 @pytest.mark.parametrize("how", ASKED)
 def test_the_same_payment_is_not_presented_before_the_time_a_signed_answer_asked_for(
         door, presented, monkeypatch, capsys, entry, how, seconds):  # noqa: F811
+    """While the payment can still be presented at that time (the tests below: when not)."""
     paid, status, sends = ASKED[how](seconds)
     door.paid.extend([*paid, DONE])
     door.status.extend(status)
@@ -162,27 +165,94 @@ def test_a_wait_longer_than_the_cap_is_waited_as_the_cap(door, presented, second
     assert presented == [1000, 1000 + payment_status.BOUNDS.longest_wait]
 
 
+# A wait that ends when the payment can no longer be presented: the payment comes first.
+
 @ENTRIES
 @pytest.mark.parametrize("state", ["not_known", "unconfirmed"])
-def test_a_wait_past_the_run_s_bounds_ends_the_run_with_no_send(
+def test_six_signed_answers_whose_last_wait_ends_past_the_quote_are_served_at_the_seventh_send(
+        door, presented, monkeypatch, capsys, entry, state):  # noqa: F811
+    door.paid.extend([_asks(503, 55)] * 6 + [DONE])
+    door.status.append(UNKNOWN if state == "not_known" else answer(200, UNCONFIRMED))
+    code, _, said = _run(monkeypatch, capsys, entry, *PAY)
+    assert code == 0 and KEPT["result"]["title"] in said and len(door.actions) == 1
+    assert _gaps(presented) == [55] * 5 + [0] and door.now[0] == presented[-1]
+
+
+@ENTRIES
+@pytest.mark.parametrize("route", [True, False], ids=["a route", "no route"])
+def test_a_signed_401_whose_wait_ends_past_the_quote_is_served_at_the_second_send(
+        door, presented, monkeypatch, capsys, entry, route):  # noqa: F811
+    if not route:
+        door.manifest = None
+    door.paid.extend([_asks(401, 400, code="ERR_AUTH"), DONE])
+    code, _, said = _run(monkeypatch, capsys, entry, *PAY)
+    assert code == 0 and KEPT["result"]["title"] in said and len(door.actions) == 1
+    assert presented == [1000, 1000] and sum(door.sleeps) == 0
+
+
+@ENTRIES
+@pytest.mark.parametrize("state", ["not_known", "unconfirmed"])
+def test_a_wait_past_the_run_s_bounds_is_not_waited(
         door, presented, monkeypatch, capsys, entry, state):  # noqa: F811
     monkeypatch.setattr(payment_status, "BOUNDS", payment_status.BOUNDS._replace(seconds=30))
-    door.paid.extend([_asks(500, 45, **OFF)])
-    door.status.extend([UNKNOWN if state == "not_known" else answer(200, UNCONFIRMED)] * 30)
-    code, _, said = _run(monkeypatch, capsys, entry, *PAY)
-    assert code == 1 and "asks it again later" in said and "retry-payment" in said
-    assert len(presented) == 1 and door.now[0] - 1000 < 30 and _record()[0] == "open"
+    door.paid.extend([_asks(500, 45, **OFF), DONE])
+    door.status.append(UNKNOWN if state == "not_known" else answer(200, UNCONFIRMED))
+    assert _run(monkeypatch, capsys, entry, *PAY)[0] == 0
+    assert presented == [1000, 1000] and sum(door.sleeps) == 0
 
 
-@pytest.mark.parametrize("answers", [
-    [_asks(500, 45, **OFF)], [_asks(401, 45, code="ERR_AUTH")]], ids=["the route", "a 401"])
-def test_a_wait_past_the_quote_s_end_is_not_cut_short(
-        door, presented, monkeypatch, answers):  # noqa: F811
+@pytest.mark.parametrize("asked", [45, 200])
+@pytest.mark.parametrize("before", [[], [REPLAYED]], ids=["the first send", "the route's send"])
+@pytest.mark.parametrize("status", [500, 401])
+def test_the_helper_never_sleeps_toward_a_time_past_the_quote_s_end(
+        door, presented, monkeypatch, status, before, asked):  # noqa: F811
     monkeypatch.setattr(payment, "QUOTE_WINDOW", 40)
-    door.paid.extend(answers)
-    door.status.extend([UNKNOWN, answer(200, SERVED)])
+    door.paid.extend([*before, _asks(status, asked, **OFF), DONE])
+    door.status.extend([answer(200, UNCONFIRMED)] * 2)
     assert json.loads(payment.paid_request("POST", URL, body="{}").text) == KEPT
-    assert presented == [1000]
+    assert len(presented) == len(before) + 2 and presented[-1] == presented[-2] + (
+        5 if before and status == 500 else 0)           # the route's own wait between questions
+    assert door.now[0] == presented[-1]
+
+
+@ENTRIES
+def test_the_payment_is_presented_without_the_wait_one_time_in_a_run(
+        door, presented, monkeypatch, capsys, entry):  # noqa: F811
+    door.paid.extend([_asks(500, 45, **OFF)] * 2)
+    monkeypatch.setattr(payment, "QUOTE_WINDOW", 40)
+    door.status.extend([answer(200, UNCONFIRMED)] * 8 + [answer(200, SERVED)])
+    assert _run(monkeypatch, capsys, entry, *PAY)[0] == 0
+    assert presented == [1000, 1000] and len(door.actions) == 1
+
+
+@ENTRIES
+def test_a_stop_after_a_signed_401_says_which_answer_arrived(
+        door, presented, monkeypatch, capsys, entry):  # noqa: F811
+    door.manifest = None
+    door.paid.extend([(503, None, True, {"Retry-After": "400"}),
+                      _asks(401, 400, code="ERR_AUTH")])
+    code, out, said = _run(monkeypatch, capsys, entry, *PAY)
+    message = out["message"] if entry == "helpers" else said
+    assert code == 1 and len(presented) == 2 and "HTTP 401" in message
+    assert "no answer" not in message and _record()[1]["last_answer"] == {
+        "status": 401, "signed": True}
+
+
+def test_a_quote_that_ends_during_the_handshake_after_a_signed_401_says_the_401(
+        door, presented, monkeypatch):  # noqa: F811
+    from lib import auth_request
+    door.manifest = None
+    door.paid.append(_asks(401, 9, code="ERR_AUTH"))
+    clear = auth_request.clear_session
+
+    def late(*args, **kwargs):
+        door.now[0] += 400
+        return clear(*args, **kwargs)
+    monkeypatch.setattr(auth_request, "clear_session", late)
+    with pytest.raises(payment.PaymentError) as stop:
+        payment.paid_request("POST", URL, body="{}")
+    assert "the door's last answer was signed HTTP 401" in str(stop.value)
+    assert "no answer" not in str(stop.value) and presented == [1000]
 
 
 def test_a_wait_is_kept_for_the_run_that_was_asked(door, presented):  # noqa: F811
@@ -285,6 +355,62 @@ def test_a_receipt_taken_in_is_not_offered_again_with_the_saved_answer(
     assert "4 of the 5 sats paid came back" in out["payment"]["message"]
 
 
+class Cut:
+    """The run stops while the wallet is asked to take in the second receipt."""
+
+    def __init__(self, monkeypatch, wallet):
+        post = requests.post
+
+        def cut(url, **kwargs):
+            if url.endswith("/internalizeAction") and wallet.offered == [FIRST]:
+                wallet.offered.append(OTHER)
+                raise KeyboardInterrupt
+            return post(url, **kwargs)
+        monkeypatch.setattr(requests, "post", cut)
+
+
+@ENTRIES
+def test_an_upload_stopped_at_the_second_receipt_goes_on_from_its_payment(
+        door, storage, monkeypatch, capsys, entry):  # noqa: F811
+    place = _slot_url(1000)
+    door.paid.append(REPLAYED)
+    door.status.append(answer(200, dict(SERVED, refund=RECEIPT, answer={"status": 200, "body": {
+        "status": "success", "uploadURL": place, "requiredHeaders": KNOWN_HEADERS, "amount": 5,
+        "refund": BESIDE}})))
+    wallet = Wallet(monkeypatch)
+    wallet.refuses = {FIRST}
+    with monkeypatch.context() as cut:
+        Cut(cut, wallet)
+        assert _main_ended(cut, entry, *storage.argv) == 130
+    assert wallet.offered == [FIRST, OTHER] and storage.puts == []
+    door.quotes, door.txids = 1, ["34" * 32]
+    door.paid.append(_paid(_slot_url(1000) + "0"))
+    code, out, _ = _run(monkeypatch, capsys, entry, *storage.argv)
+    assert len(door.actions) == 1
+    assert code == 0 and out["status"] == "success" and [p[0] for p in storage.puts] == [place]
+
+
+def test_a_library_s_call_stopped_at_the_second_receipt_goes_on_from_its_payment(
+        door, wallet, monkeypatch):  # noqa: F811
+    wallet.refuses = {FIRST}
+    with monkeypatch.context() as cut:
+        Cut(cut, wallet)
+        with pytest.raises(KeyboardInterrupt):
+            payment.paid_request("POST", URL, body="{}")
+    door.quotes, door.txids = 1, ["34" * 32]
+    door.paid.append(DONE)
+    wallet.refuses = set()
+    given = payment.paid_request("POST", URL, body="{}")
+    assert len(door.actions) == 1 and json.loads(given.text)["result"] == KEPT["result"]
+    assert wallet.taken == [FIRST, OTHER] and _record()[0] == "closed"
+
+
+def test_a_library_s_call_that_returned_has_given_its_answer(door, wallet):  # noqa: F811
+    wallet.refuses = {FIRST}
+    payment.paid_request("POST", URL, body="{}")
+    assert _record()[0] == "open" and "ungiven" not in _record()[1]
+
+
 def _interrupted(*_):
     raise KeyboardInterrupt
 
@@ -318,19 +444,39 @@ def test_a_result_that_is_read_says_nothing_on_stderr(tmp_path):
         "txid": TXID, "inscription_id": f"{TXID}_0", "description": "inscribe"}
 
 
-def test_a_transaction_made_and_not_sent_is_not_called_sent(tmp_path):
+def test_a_transaction_made_and_not_sent_is_named_as_not_sent(tmp_path):
     action = dict(ACTION, options={"noSend": True})
-    code, said, _ = _real_run(tmp_path, "helpers", "execute-action", json.dumps(action))
-    assert code == 1 and said.splitlines()[-1].startswith(NOT_WRITTEN) and "SENT" not in said
+    code, said, actions = _real_run(tmp_path, "helpers", "execute-action", json.dumps(action))
+    assert code == 1 and actions == 1 and "WAS SENT" not in said
+    first, second = said.splitlines()[-2:]
+    assert first.startswith(NOT_WRITTEN) and second == (
+        f"The transaction was MADE AND NOT SENT, as noSend asked: txid {TXID}.")
 
 
+NO_TXID = pytest.mark.parametrize("named", [None, "", "  ", "not-a-txid", TXID[:-1], True, 7],
+                                  ids=repr)
+
+
+@NO_TXID
 def test_an_answer_that_names_no_transaction_says_to_look_before_executing_again(
-        door, monkeypatch, capsys):  # noqa: F811
+        door, monkeypatch, capsys, named):  # noqa: F811
     from test_answer_not_written import _stopped_in_place
-    door.txids = [None]
+    door.txids = [named]
     assert _stopped_in_place(monkeypatch, "helpers", "execute-action", json.dumps(ACTION)) == 1
-    said = capsys.readouterr().err
-    assert "WAS SENT" not in said and "Look in your wallet" in said.splitlines()[-1]
+    last = capsys.readouterr().err.splitlines()[-1]
+    assert "WAS SENT" not in last and "the wallet named no txid" in last
+    assert "Look in your wallet" in last
+
+
+@NO_TXID
+def test_a_transaction_not_sent_and_not_named_is_said_so(
+        door, monkeypatch, capsys, named):  # noqa: F811
+    from test_answer_not_written import _stopped_in_place
+    door.txids = [named]
+    action = json.dumps(dict(ACTION, options={"noSend": True}))
+    assert _stopped_in_place(monkeypatch, "helpers", "execute-action", action) == 1
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "The transaction was MADE AND NOT SENT, as noSend asked: the wallet named no txid.")
 
 
 # --- words ----------------------------------------------------------------------------------
