@@ -17,19 +17,22 @@ file is stored the record keeps what its result needs (``_result``), and a plain
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import mimetypes
 import os
+import re
+import threading
 import time
 import urllib.parse
 
 import requests
 
 from lib import registry
-from lib.channels import fmt, joined, own
+from lib.channels import fmt, joined, library_unsaid, own
 from pathlib import Path
 
-from lib import payment
+from lib import payment, payment_status
 from lib.payment import paid_request, PaymentError
 
 # A year, in minutes (UHRP retention is expressed in minutes; 525600 = 365d).
@@ -318,18 +321,45 @@ def _send_file(slot: dict, data: bytes, record: Path | None, verify: bool,
     headers = {**slot["requiredHeaders"], "Content-Type": slot["content_type"]}
     try:
         # No redirect is followed: only the storage's own answer says the file is stored.
-        put = requests.put(upload_url, data=data, headers=headers, timeout=180,
-                           allow_redirects=False)
+        with library_unsaid():
+            put = requests.put(upload_url, data=data, headers=headers, timeout=180,
+                               allow_redirects=False)
     except (Exception, KeyboardInterrupt) as exc:
         # The error's own words can hold the signed address: its kind only.
         return _found_or_stop(fmt("PUT to storage at {} stopped before storage answered ({})",
                                   payment.named_host(storage_host), own(type(exc).__name__)),
                               record, verify, txid)
     if put.status_code not in (200, 201):
-        said = put.text.replace(urllib.parse.urlparse(upload_url).query or upload_url, "...")
-        return _found_or_stop(fmt("PUT to storage failed: HTTP {}: {}", put.status_code, said),
-                              record, verify, txid)
+        return _found_or_stop(fmt("PUT to storage failed: HTTP {}{}", put.status_code,
+                                  _storage_said(put.text, upload_url)), record, verify, txid)
     return _result(payment.slot_stored(record, slot), record, verify)
+
+
+def _storage_said(text: str, upload_url: str) -> own:
+    """What is said of storage's error answer: its code and its message, when ``text`` is
+    storage's error in XML (``<Error>``) or JSON (``code``, ``message``, or those in
+    ``error``), without the signed address's query, signature or credential.  Nothing of
+    any other answer."""
+    if re.match(r"\s*(?:<\?xml[^>]*>\s*)?<Error[\s>]", text):
+        found = [re.search(f"<{name}>([^<]*)</{name}>", text) for name in ("Code", "Message")]
+        fields = [field and field.group(1) for field in found]
+    else:
+        try:
+            body = json.loads(text)
+        except (ValueError, RecursionError):
+            body = None
+        body = body if isinstance(body, dict) else {}
+        body = body["error"] if isinstance(body.get("error"), dict) else body
+        fields = [body.get("code"), body.get("message")]
+    query = urllib.parse.urlparse(upload_url).query
+    signed = {query or upload_url}
+    for name, _, value in (pair.partition("=") for pair in query.split("&")):
+        if value and name.lower().endswith(("signature", "credential")):
+            signed |= {value, urllib.parse.unquote(value)}
+    unsaid = re.compile("|".join(map(re.escape, sorted(signed, key=len, reverse=True))), re.I)
+    said = [unsaid.sub("...", html.unescape(str(field))) for field in fields
+            if isinstance(field, (str, int))]
+    return fmt(": {}", joined(": ", said)) if said else own("")
 
 
 def _found_or_stop(lead: str, path: Path | None, verify: bool, txid) -> dict:
@@ -367,16 +397,26 @@ def _serves(url: str, size: int, sha256: str) -> bool:
 def found_stored(record: dict, path: Path) -> bool:
     """A place whose address has expired, its hosting not over, the file not known stored:
     one look at the file's public address (free).  True: the bytes there are the file's own,
-    by the record's size and sha256, and ``record`` and its file now say so."""
+    by the record's size and sha256, and ``record`` and its file now say so.  The whole look
+    has the bound of one question to a door (``ASK_TIMEOUT``): past it, not found."""
     kept = record["upload"]
     if (payment.slot_of(record, time.time()) != "slot-expired" or "stored_at" in kept
             or kept["hosted_until"] is not None and time.time() >= kept["hosted_until"]):
         return False
-    try:
-        url = _public_url({**kept, "object_url": payment.unsigned(kept["uploadURL"])})
-        if url is None or not _serves(url, kept["size"], kept["sha256"]):
-            return False
-    except Exception:
+    found = []
+
+    def look():
+        try:
+            url = _public_url({**kept, "object_url": payment.unsigned(kept["uploadURL"])})
+            found.append(url is not None and _serves(url, kept["size"], kept["sha256"]))
+        except Exception:
+            pass                                        # not found
+    # Each read has its own timeout, and a server can answer a byte at a time: a look still
+    # running at its bound is left behind.
+    looking = threading.Thread(target=look, daemon=True)
+    looking.start()
+    looking.join(payment_status.ASK_TIMEOUT)
+    if not any(found):
         return False
     record["upload"] = payment.slot_stored(path, kept)
     return True
