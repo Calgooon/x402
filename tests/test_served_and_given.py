@@ -42,7 +42,9 @@ def _pending():
 
 
 def _record():
-    ((where, record),) = [("open", r) for r in _open(None)] + [("closed", r) for r in _closed(None)]
+    """The payment's one record (a refund saved in a file of its own is none)."""
+    ((where, record),) = [("open", r) for r in _open(None) if "refund_txid" not in r] + [
+        ("closed", r) for r in _closed(None)]
     return where, record
 
 

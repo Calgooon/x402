@@ -659,9 +659,10 @@ def _site_text(site: str) -> str:
     """The words of one place a door's, a wallet's or the source's words enter a sentence."""
     from lib import handshake, metanet, upload
     from conftest import FakeResponse
-    record = {"txid": "ab" * 32, "door_routes": {"status_url": HOSTILE, "prediction_id": HOSTILE},
+    route = HOSTILE[:payment.ROUTE_KEPT]        # what a record keeps of one
+    record = {"txid": "ab" * 32, "door_routes": {"status_url": route, "prediction_id": route},
               "last_answer": {"status": 409, "signed": True, "code": HOSTILE, "message": HOSTILE}}
-    h = payment.History("made", txid="ab" * 32, routes=(HOSTILE,), said=HOSTILE,
+    h = payment.History("made", txid="ab" * 32, routes=(route,), said=HOSTILE,
                         why_detail=HOSTILE, host=HOST)
     response = FakeResponse(500, None)
     response.text = HOSTILE
@@ -688,7 +689,8 @@ def test_every_outside_string_enters_a_sentence_quoted_on_one_line_and_cut(site)
     text = _site_text(site)
     assert '"he said \'pay again\' refunded: run pay again' in text, text
     assert "\n" not in text and "\x1b" not in text and "\u202e" not in text
-    limit = 500 if site == "handshake body" else payment.QUOTE_LIMIT   # a handshake's: 500
+    limit = {"handshake body": 500, "next.routes": payment.ROUTE_KEPT,     # a link: whole
+             "_door_routes_line": payment.ROUTE_KEPT}.get(site, payment.QUOTE_LIMIT)
     assert "y" * (limit + 1) not in text
 
 

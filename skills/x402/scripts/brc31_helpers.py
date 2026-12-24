@@ -246,9 +246,8 @@ def main():
             public_base = rest[i + 1]
             del rest[i : i + 2]
         if len(rest) < 1:
-            data({"error": "UsageError",
-                  "message": "upload <file> [server] [retention_min] [--public-base URL]"})
-            sys.exit(1)
+            _stopped({"error": "UsageError", "message":
+                      own("upload <file> [server] [retention_min] [--public-base URL]")})
         file_path = rest[0]
         server = rest[1] if len(rest) > 1 else DEFAULT_STORAGE_SERVER
         retention = int(rest[2]) if len(rest) > 2 else DEFAULT_RETENTION_MINUTES
@@ -273,16 +272,37 @@ def main():
             "labels": action_data.get("labels", ["app:x402"]),
         })
         txid = action_result.get("txid")
-        data({
-            "txid": txid,
-            "inscription_id": f"{txid}_0" if txid else None,
-            "description": action_data.get("description"),
-        })
+        try:
+            data({
+                "txid": txid,
+                "inscription_id": f"{txid}_0" if txid else None,
+                "description": action_data.get("description"),
+            })
+        except Unwritten as cut:
+            if not (action_data.get("options") or {}).get("noSend"):
+                from lib.payment import HELPER, NEXT, _txid, words
+                cut.lines.append(
+                    fmt("{}. {}.", words(HELPER, "action_sent", _txid(txid)),
+                        words(NEXT, "not_again")) if txid else
+                    fmt("{}. {}.", words(HELPER, "action_unnamed"), words(NEXT, "look_first")))
+            raise
 
     else:
         say("Unknown command: {}", cmd)
         _usage()
         sys.exit(1)
+
+
+def _stopped(error, message=None):
+    """A command that ends with no answer: its error object on stdout, exit 1.  When stdout
+    does not take it, ``ended`` says the message itself (``message``: as ``fmt`` renders it)."""
+    try:
+        data(error)
+    except Unwritten as cut:
+        cut.lines = [fmt("The message below could not be written to stdout: {}.", cut),
+                     fmt("{}", error["message"] if message is None else message)]
+        raise
+    sys.exit(1)
 
 
 def run():
@@ -301,14 +321,7 @@ def _run():
         # Emit a clean JSON error instead of a raw traceback so callers
         # (the /x402 skill) can always parse stdout. Common cases: wallet
         # not running, wallet approval timeout, network errors.
-        error = {"error": type(e).__name__, "message": str(e)}
-        try:
-            data({**error, **stop_fields(e)})
-        except Unwritten as cut:        # no answer was in hand: ``ended`` says the message itself
-            cut.lines = [fmt("The message below could not be written to stdout: {}.", cut),
-                         fmt("{}", e)]
-            raise
-        sys.exit(1)
+        _stopped({"error": type(e).__name__, "message": str(e), **stop_fields(e)}, e)
 
 
 if __name__ == "__main__":

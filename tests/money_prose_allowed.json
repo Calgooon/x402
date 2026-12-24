@@ -461,7 +461,7 @@
  ],
  [
   "table",
-  "Presents the SAME payment again first, once in a run, while the quote is open; then asks again each minute within the bounds. If the door still does not know it, the stop names the operator and the `retry-payment` command that asks again later. Never leads to a new payment"
+  "Presents the SAME payment again first, once in a run, while the quote is open and after any wait the door asked for (below); then asks again each minute within the bounds. If the door still does not know it, the stop names the operator and the `retry-payment` command that asks again later. Never leads to a new payment"
  ],
  [
   "table",
@@ -493,7 +493,7 @@
  ],
  [
   "table",
-  "Presents the SAME payment again while the quote is open, then asks again. After the quote, with an `owed_url`: asks that link once (not the route again); a refund paid there is imported"
+  "Presents the SAME payment again while the quote is open and after any wait the door asked for (below), then asks again. After the quote, with an `owed_url`: asks that link once (not the route again); a refund paid there is imported"
  ],
  [
   "table",

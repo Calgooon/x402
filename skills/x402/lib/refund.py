@@ -231,7 +231,7 @@ def save_served_refund(response, refund, failure: str) -> dict:
     except Exception:
         identity = None
     record = {
-        "state": "refund-not-imported", "refund_txid": refund.txid,
+        "state": payment.REFUND_STATE, "refund_txid": refund.txid,
         "satoshis": refund.satoshis, "identity_key": identity,
         "url": getattr(response, "url", None),
         "response": {"status": response.status_code,

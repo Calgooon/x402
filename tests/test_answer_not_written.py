@@ -200,8 +200,8 @@ def test_a_stop_nobody_reads_names_no_answer(tmp_path, door, entry, stop):  # no
     code, said, _ = _real_run(tmp_path, entry, *PAY, paid=[REPLAYED], status=NO_ANSWER[stop],
                               refuses=True)
     assert code == 1 and "Traceback" not in said
-    unread = STOP_UNREAD if entry == "helpers" else NOT_WRITTEN
-    assert unread in said and RECORDED not in said and _record()[0] == "open"
+    assert (STOP_UNREAD in said) == (entry == "helpers") and NOT_WRITTEN not in said
+    assert RECORDED not in said and _record()[0] == "open"
 
 
 # --- a stop's own message --------------------------------------------------------------------

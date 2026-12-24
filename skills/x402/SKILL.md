@@ -1,6 +1,6 @@
 ---
 name: x402
-version: 1.1.10
+version: 1.1.11
 description: "Make BSV-authenticated or paid API requests. Use for: BRC-31 auth, 402 payment, BSV micropayments, x402, paid API calls. Requires a BRC-100 wallet (MetaNet Client at localhost:3321, or X402_WALLET_URL)."
 argument-hint: [URL or description of API to call]
 ---
@@ -82,7 +82,8 @@ Handshake is automatic - never call it manually before `auth` or `pay`.
    ```bash
    python3 ./scripts/brc31_helpers.py execute-action '<action_json>'
    ```
-   The result includes `txid` and `inscription_id`.
+   The result includes `txid` and `inscription_id`. If it could not be written to stdout, stderr
+   says that the transaction was sent and its txid: do not run the command again.
 
 ## File uploads (UHRP)
 

@@ -969,6 +969,9 @@ NO_PAYMENT_STATE = "no-payment-found"
 # States a record holding a transaction ends in when the door did not serve it.
 STOPPED_STATES = ("terminal-unresolved", "replayed-unconfirmed", "expired-unclaimed",
                   "expired-after-send", "window-closed")
+# The state of a file that is no payment's record: a refund the wallet did not take in
+# (lib/refund.py, save_served_refund).
+REFUND_STATE = "refund-not-imported"
 # States that hold no transaction: retry-payment asks the wallet again, at any age,
 # until the wallet shows the payment; then only while its quote is open.
 NO_TRANSACTION_STATES = ("creating", "wallet-answer-lost")
@@ -1352,6 +1355,7 @@ def _ending(entry):
     @functools.wraps(entry)
     def run(*args, **kwargs):
         _ENDING_RECORD[0] = None
+        _ASKED_UNTIL.clear()
         try:
             response = entry(*args, **kwargs)
         except BaseException as stop:
@@ -1410,8 +1414,14 @@ def _door_routes_line(record: dict) -> str:
     if not routes:
         return own("")
     return fmt("The door named this request: {}.",
-               joined(", ", (fmt("{} {}", checked(key, DOOR_ROUTE_KEYS), value)
+               joined(", ", (fmt("{} {}", checked(key, DOOR_ROUTE_KEYS), _whole(value))
                              for key, value in routes.items())))
+
+
+def _whole(route):
+    """A route the record keeps, quoted at the length it is kept (ROUTE_KEPT bounds that):
+    a link cut shorter leads nowhere."""
+    return _quoted(route, len(route)) if isinstance(route, str) else route
 
 
 def _door_stop(record: dict, path: Path, state: str, lead: str = own(""), **facts) -> PaymentError:
@@ -1526,6 +1536,34 @@ def _retry_after(response, default: float = 5) -> float:
         return default
 
 
+# The latest time a signed answer of the door asked, in this run, not to be sent a payment
+# before, by the payment's txid (_may_present).
+_ASKED_UNTIL: dict = {}
+
+
+def _hear_wait(record: dict, response) -> None:
+    """An answer to a send of this payment: one the door signed, naming a wait, sets the
+    time before which the payment is not presented again; an unsigned one never does."""
+    asked = _retry_after(response, None) if getattr(
+        response, "signature_verdict", None) == "signed" else None
+    if asked is not None:
+        txid = record.get("txid")
+        until = time.time() + min(asked, CLOSED_RETENTION_SECONDS)      # any number adds up
+        _ASKED_UNTIL[txid] = max(_ASKED_UNTIL.get(txid, 0), until)
+
+
+def _may_present(record: dict, wait, refused=None) -> bool:
+    """THE one rule of every presentation of a payment presented before: no earlier than the
+    latest time a signed answer of its door asked for.  ``wait(seconds)`` waits the time
+    left within the bounds of the path that presents (the quote's end, ``BOUNDS``); False
+    when they do not hold it, and then the payment is not presented.  ``refused``: a 401
+    answered before a fresh handshake, heard first."""
+    if refused is not None:
+        _hear_wait(record, refused)
+    left = _ASKED_UNTIL.get(record.get("txid"), 0) - time.time()
+    return left < 0.001 or wait(left)       # under a millisecond: a clock's rounding
+
+
 def _multipart_note(record: dict, sign_whole: bool) -> str:
     """One line for any 401 to a multipart send: the switch, and retry-payment with a form."""
     if record.get("transport") != "multipart" and not (record.get("headers") or {}).get(
@@ -1596,6 +1634,12 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         record["answer_lost"] = True
         late_allowed = started < record["expires_at"]
 
+    def wait(seconds: float) -> bool:
+        left = record["expires_at"] - time.time()
+        if left > 0:
+            time.sleep(min(seconds, left))
+        return seconds < left
+
     while True:
         late = False
         if not first_send:
@@ -1611,6 +1655,8 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                 if time.time() + delay >= record["expires_at"] and not (late_allowed and not late_used):
                     break
                 time.sleep(delay)
+        if not _may_present(record, wait):
+            break
         first_send = False
         free_retry = False
         if not _window_open(record):
@@ -1647,7 +1693,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                 timeout=_paid_timeout(),
                 _deadline=None if late else record["expires_at"],
                 sign_whole_multipart_content_type=sign_whole,
-                _paid=True,
+                _paid=True, _again=functools.partial(_may_present, record, wait),
             )
         except QuoteWindowClosed as exc:
             if not getattr(exc, "after_send", False):
@@ -1659,6 +1705,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             last_error = fmt("the send failed ({})", own(type(exc).__name__))
             no_answer(started)
             continue
+        _hear_wait(record, response)
         status = response.status_code
         signed = bool(response.content) and getattr(response, "signature_verdict", None) == "signed"
         if 300 <= status < 400:
@@ -1779,13 +1826,14 @@ def _served_words(record: dict) -> str:
                  else "served_back", (back, record.get("satoshis")))
 
 
-def _present_again(record: dict, path: Path):
+def _present_again(record: dict, path: Path, wait):
     """One more send of the SAME payment while its quote is open (the door's
     ``unconfirmed`` or ``not_known``), counted on disk before it starts as every send is.  A signed
     200, or a signed body carrying a refund, settles as 1.1.8 settles it; any other
     answer, or none, is None and the door is asked again.  Never asks the door
-    itself, never calls createAction."""
-    if not _window_open(record):
+    itself, never calls createAction.  ``wait``: see ``_may_present``; None when the time
+    the door asked for is not reached."""
+    if not _window_open(record) or not _may_present(record, wait):
         return None
     sending = {"sends": record.get("sends", 0) + 1}
     if _save_or_name(dict(record, **sending), path):
@@ -1797,7 +1845,8 @@ def _present_again(record: dict, path: Path):
         response = authenticated_request(
             method=record["method"], url=record["url"], headers=dict(record["headers"]),
             body=body, timeout=_paid_timeout(), _deadline=record["expires_at"],
-            sign_whole_multipart_content_type=sign_whole, _paid=True)
+            sign_whole_multipart_content_type=sign_whole, _paid=True,
+            _again=functools.partial(_may_present, record, wait))
     except QuoteWindowClosed as exc:
         if not getattr(exc, "after_send", False):
             record["sends"] -= 1                # nothing was sent on this try
@@ -1805,6 +1854,7 @@ def _present_again(record: dict, path: Path):
     except Exception:
         record["answer_lost"] = True
         return None
+    _hear_wait(record, response)
     signed = bool(response.content) and getattr(response, "signature_verdict", None) == "signed"
     if not signed or 300 <= response.status_code < 400:
         return None
@@ -2493,7 +2543,7 @@ STATUS_CLOSED_STATES = (SERVED_UNKEPT, "not-credited")
 # Every state this helper writes in a record; a record file handed to retry-payment may
 # say anything, and a state outside these is quoted.
 RECORD_STATES = (*OPEN_STATES, *STOPPED_STATES, *SERVED_STATES, *STATUS_CLOSED_STATES,
-                 "refund-not-imported")
+                 REFUND_STATE)
 # The forms of a request id (os.urandom hex) and a derivation suffix (base64) it draws.
 HEX = re.compile("[0-9a-f]+")
 BASE64 = re.compile("[A-Za-z0-9+/]+={0,2}")
@@ -2948,6 +2998,13 @@ MONEY_CLAUSES = {
                                             "happened to a payment already made for this same "
                                             "request (record {}); this run made no payment "
                                             "request", x)),
+        "asked_wait": lambda h, x: (fmt("{} asked for a wait: this helper presents the same "
+                                        "payment again in {} seconds", h.host, x)),
+        # `execute-action`, its result not written out; x is the txid.
+        "action_sent": lambda h, x: (fmt("the transaction WAS SENT: txid {}, inscription {}_0",
+                                         x, x)),
+        "action_unnamed": lambda h, x: ("this helper asked your wallet to make and send the "
+                                        "transaction, and the wallet named no txid"),
         "status_wait": lambda h, x: (fmt("this helper has asked {} what happened to it {} of {} "
                                          "times and asks again in {} seconds", h.host, x[0], x[1],
                                          x[2])),
@@ -3044,7 +3101,7 @@ MONEY_CLAUSES = {
                                    "payment again, never a new one", _when(h.expires_at))),
         "routes": lambda h, x: (fmt("{} named where to ask about this request: ask there first "
                                     "({}), with the same wallet identity", h.host,
-                                    joined(" or ", h.routes))),
+                                    joined(" or ", map(_whole, h.routes)))),
         "import": lambda h, x: "if the operator returns a refund, import it with `import-refund`",
         "import_saved": lambda h, x: ("this record holds the door's refund: import it with "
                                       "`import-refund`"),
@@ -3056,6 +3113,10 @@ MONEY_CLAUSES = {
         "import_cmd": lambda h, x: fmt("import its refund by hand: {}", x),
         "import_saved_cmd": lambda h, x: fmt("the refund is saved, not imported: import it with {}",
                                              x),
+        "refund_file": lambda h, x: (fmt("{} holds a refund, not a payment: import it with {}",
+                                         x[0], x[1])),
+        "not_again": lambda h, x: "do not execute this action again",
+        "look_first": lambda h, x: "look in your wallet before you execute this action again",
         "import_waiting": lambda h, x: (fmt("an earlier answer to this request holds a refund "
                                             "saved, not imported ({}): import it with {}", x[0],
                                             x[1])),
@@ -3373,6 +3434,9 @@ def retry_payment(path: str | Path, sign_whole: bool | None = None,
         record = _noted(json.loads(path.read_text()))
     else:                                   # renamed by its txid, or closed, since printed
         path, record = _current_record(path, {"request_id": path.stem})
+    if record.get("state") == REFUND_STATE:
+        raise PaymentError(fmt("{}.", words(NEXT, "refund_file", (
+            own(path), _recovery_command(path, "import-refund")))))
     if record.get("identity_key") not in (None, get_identity_key()):
         _ENDING_RECORD[0] = None        # another identity's record: none of its links
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
