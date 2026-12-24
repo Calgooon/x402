@@ -71,8 +71,8 @@ IMPOSSIBLE = [
      "which runs only on a record holding its transaction; a record with no state is 1.1.4's, "
      "and 1.1.4 wrote records only with a transaction",
      lambda f: not f["payment"] and f["state"] in (None, "presenting", *STOPPED)),
-    ("a closed state in pending/: _close_record writes it only into closed/ (a failed write "
-     "deletes the pending file); a record carrying one is IGNORE through closed_at, below",
+    ("a closed state in pending/: _close_record writes it only into closed/, or beside "
+     "its closed_at (an upload's record that cannot be moved); a record carrying one is IGNORE through closed_at, below",
      lambda f: f["state"] in (*SERVED, UNKEPT) and not f["closed"]),
     ("a transaction with a wallet answer other than a sent payment with its txid: only a "
      "found, sent payment with a txid is presented (_find_and_present)",
@@ -146,8 +146,8 @@ TABLE = [
     ("An `upload` whose file is stored and whose result has not been given, the hosting paid "
      "for not over, not bought again on purpose", RESUME,
      lambda f: f["slot"] == "stored" and not f["bought_again"]),
-    ("An `upload` paid for whose answer named no place for its file, not bought again on "
-     "purpose", STOP,
+    ("An `upload` paid for whose answer named no place for its file and carried no new "
+     "refund, not bought again on purpose", STOP,
      lambda f: f["slot"] == "none" and not f["bought_again"]),
     ("Closed (`closed_at`), or already bought again on purpose (`bought_again_at`)", IGNORE,
      lambda f: f["closed"] or f["bought_again"]),
