@@ -5,6 +5,8 @@ The plan names the folder the records go to, what the door answers, and whether 
 wallet refuses refunds.  No socket is reached: every connect is refused and counted, and
 the counts are left in ``<folder>/ran.json`` for the test.
 """
+from __future__ import annotations
+
 import atexit
 import hashlib
 import json
