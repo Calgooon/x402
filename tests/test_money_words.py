@@ -81,6 +81,10 @@ def _histories():
                       slot_until=slot_until, **base)
     yield NO_SLOT
     yield STORED
+    # A served answer with a refund beside it: how much came back, or not known (0).
+    for back in (3, 0):
+        yield History("made", txid=TXID, sends=1, door="delivered", door_at=DOOR_AT, back=back,
+                      said="HTTP 200", **base)
 
 
 UNREACHABLE = [
@@ -111,6 +115,8 @@ def _record_of(h: History) -> dict:
                           server_message="replayed")
         if h.door in ("refunded", "delivered"):
             record.update(closed_at=h.door_at, terminal_at=None)
+        if h.back is not None:
+            record["refunds"] = [{"txid": TXID, "satoshis": h.back or None, "in_answer": True}]
         if h.door == "refund-saved":
             record["response"] = {"status": 500}
         if h.said == "no slot":
@@ -183,6 +189,7 @@ def expected(h: History, look: str, clock: str, verdict: tuple) -> set:
             out.add((HELPER, "lost"))
         if h.door:
             out.add((DOOR, "expired" if h.door.startswith("expired") else
+                     "delivered_part" if h.back else "delivered_back" if h.back == 0 else
                      h.door.replace("-", "_") if h.door in ("refunded", "delivered", "refund-saved")
                      else "said"))
     if h.kind == "sent":
@@ -265,7 +272,9 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               # A refund beside a final word, and a paid upload's file.
               "refund_taken", "refund_share", "share_whole", "share_less",
               "share_more", "share_unknown", "slot_resumed",
-              "stored_resumed", "unread", "send_file", "read_result"}
+              "stored_resumed", "unread", "send_file", "read_result",
+              # A served answer's outcome.
+              "served", "served_part", "served_back"}
 
 
 @pytest.mark.parametrize("h,look,clock", COMBOS)

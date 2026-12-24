@@ -301,7 +301,7 @@ def test_ii_a_payment_the_source_refused_then_had_is_presented_once(buyer, mode,
     bundles["good"] = True
     b.wallet(_lost, listing(["failed-sent"], mode, txid_of))
     b.outcomes.append(OK)
-    code, out = b.step(["retry-payment", str(path)], set())
+    code, out = b.step(["retry-payment", str(path)], P("helper.served"))
     assert code == 0 and len(b.actions) == 1 and "Do not pay again" not in out
     failed = " wallet.failed_at" if mode == LISTS_FAILED else ""
     b.step(["retry-payment", str(b.closed())],
@@ -337,7 +337,8 @@ def test_iii_after_an_unsent_payment_after_the_quote_says_what_to_do_in_the_wall
     b.calls.clear()
     b.outcomes.append(OK)
     b.wallet(_pays(b.mp), listing(["failed"], mode))      # the owner rejected it
-    b.step(b.pay_argv, P(f"wallet.{gone} if.network next.ignore helper.paying"), then=False)
+    b.step(b.pay_argv, P(
+        f"wallet.{gone} if.network next.ignore helper.paying helper.served"), then=False)
     assert len(b.actions) == 2
 
 
@@ -388,7 +389,8 @@ def test_vi_vii_never_listed_then_the_wait_then_a_wallet_that_lists_nothing(buye
     b.calls.clear()
     b.outcomes.append(OK)
     b.wallet(_pays(b.mp), listing([None], mode))
-    code, out = b.step(b.pay_argv, P("wallet.none if.network next.ignore helper.paying"),
+    code, out = b.step(b.pay_argv, P(
+        "wallet.none if.network next.ignore helper.paying helper.served"),
                        then=False)
     assert code == 0 and len(b.actions) == 2
 
@@ -457,11 +459,11 @@ def test_xi_a_served_call_whose_close_was_interrupted_then_pay(buyer, mode):
     b.mp.setattr(payment, "_close_record", lambda *a, **k: None)    # the run dies in the close
     b.outcomes.append(OK)
     b.wallet(made, listing([None], mode))
-    code, out = b.step(b.pay_argv, P("helper.paying"))
+    code, out = b.step(b.pay_argv, P("helper.paying helper.served"))
     assert code == 0
     b.mp.setattr(payment, "_close_record", real)
     b.outcomes.append(OK)
-    b.step(b.pay_argv, P("helper.resuming next.pay_again"), then=False)
+    b.step(b.pay_argv, P("helper.resuming next.pay_again helper.served"), then=False)
     assert len(b.actions) == 1
 
 
@@ -470,7 +472,7 @@ def test_a_closed_delivered_record_says_it_was_presented_and_no_condition(buyer,
     b = buyer
     b.outcomes.append(OK)
     b.wallet(made, listing([None], mode))
-    code, _ = b.step(b.pay_argv, P("helper.paying"))
+    code, _ = b.step(b.pay_argv, P("helper.paying helper.served"))
     assert code == 0
     code, out = b.step(["retry-payment", str(b.closed())],
                        P("wallet.answered helper.presented door.delivered next.ignore"))
@@ -537,7 +539,7 @@ def test_xii_a_saved_refund_is_said_with_its_command_before_pay_pays_anew(buyer,
     b.calls.clear()
     b.outcomes.append(OK)
     b.wallet(_pays(b.mp), listing([None], mode))
-    code, out = b.step(b.pay_argv, P("next.import_waiting helper.paying"), then=False)
+    code, out = b.step(b.pay_argv, P("next.import_waiting helper.paying helper.served"), then=False)
     assert out.index("import-refund") < out.index("Paying ") and len(b.actions) == 2
 
 
@@ -583,7 +585,8 @@ def test_a_paid_answer_whose_refund_and_record_both_fail_never_says_saved(buyer,
     b.mp.setattr(payment, "_save_pending", save)
     b.outcomes.append((200, {"ok": True, "refund": REFUND}, True))
     b.wallet(made, listing([None], mode))
-    code, out = b.step(b.pay_argv, P("helper.paying helper.refund_failed helper.refund_unsaved "
+    code, out = b.step(b.pay_argv, P(
+        "helper.paying helper.served helper.refund_failed helper.refund_unsaved "
                                       "helper.refund_printed helper.refund_keep "
                                       "helper.refund_not_saved"))
     assert "Saved response" not in out and "None" not in out

@@ -61,14 +61,6 @@
  ],
  [
   "table",
-  "closed; if the wallet does not accept the refund, kept open with an `import-refund` command, and the command exits non-zero unless it returned the answer beside it"
- ],
- [
-  "table",
-  "closed: moved to `~/.x402/closed/` without the request body, headers or payment transaction, kept 30 days"
- ],
- [
-  "table",
   "Stops. Never pays again; returns the answer and names the txid, the door's status, code and description, and the record, whenever the answer arrives"
  ],
  [
@@ -421,7 +413,7 @@
  ],
  [
   "label",
-  "payment {}; record closed"
+  "payment refunded"
  ],
  [
   "label",
@@ -442,10 +434,6 @@
  [
   "key",
   "/payments/{txid}"
- ],
- [
-  "table",
-  "closed as `delivered` (or `refunded`, with a refund)"
  ],
  [
   "table",
@@ -534,5 +522,25 @@
  [
   "table",
   "Says the door served this payment and keeps no copy of the answer, with its `detail`. For a job the door delivered (a `poll_url`), reads that link once: a signed 200 is the paid answer; anything else is this row, with the link. Imports a `refund` beside it (what came back of a payment charged on usage) and says how many satoshis. Pays again only on `--pay-again`: a plain `pay` for the same request stops, saying so, and asks for no quote; that stop lasts as long as the closed record is kept (30 days, then pruned)"
+ ],
+ [
+  "table",
+  "closed: as `delivered` beside an answer below 400 (the request was served, and the message says how many of the satoshis paid came back), else as `refunded`; if the wallet does not accept the refund, kept open with an `import-refund` command, and the command exits non-zero unless it returned the answer beside it"
+ ],
+ [
+  "table",
+  "closed as `delivered` once the answer is written on stdout: moved to `~/.x402/closed/` without the request body, headers or payment transaction, kept 30 days"
+ ],
+ [
+  "key",
+  "delivered_part"
+ ],
+ [
+  "key",
+  "delivered_back"
+ ],
+ [
+  "table",
+  "closed as `delivered`, with or without a refund (the message says how many of the satoshis paid came back), once the answer is written on stdout"
  ]
 ]

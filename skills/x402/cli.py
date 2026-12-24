@@ -674,8 +674,10 @@ def main() -> int:
             say("{}", own(line))
         return 1
 
+    from lib.payment import handing_over
     try:
-        return handler(args)
+        with handing_over():        # a paid answer counts as given once it is written
+            return handler(args)
     except KeyboardInterrupt:
         say("Interrupted.")
         return 130
