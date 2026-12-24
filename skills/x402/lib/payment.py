@@ -43,7 +43,8 @@ import re
 from lib.metanet import get_public_key, create_action, find_actions_paying, scan_actions_paying  # noqa: F401
 from lib.auth_request import authenticated_request, QuoteWindowClosed
 from lib.handshake import get_or_create_session
-from lib.channels import QUOTE_LIMIT, _quoted, capital, checked, fmt, joined, own, say  # noqa: F401
+from lib.channels import (QUOTE_LIMIT, Unwritten, _quoted, capital, checked, fmt,  # noqa: F401
+                          joined, own, say)
 
 log = logging.getLogger(__name__)
 
@@ -822,10 +823,11 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
 
 class _Handover:
     """What waits, in memory only, for a command to write its paid answer: the ``steps``
-    that mark the answer given, and the locks of its record."""
+    that mark the answer given, the locks of its record, and the command that gets the
+    answer again (``again``)."""
 
     def __init__(self):
-        self.steps, self.locks = [], []
+        self.steps, self.locks, self.again = [], [], None
 
 
 _HANDOVER: list = [None]
@@ -843,10 +845,21 @@ def handing_over():
         yield
         for step in waiting.steps:
             step()
+    except Unwritten as cut:
+        if waiting.again:
+            cut.lines.append(words(NEXT, "get_answer", waiting.again))
+        raise
     finally:
         _HANDOVER[0] = None
         for lock in waiting.locks:
             lock.release()
+
+
+def got_again_by(path: Path, command: str) -> None:
+    """``command`` on the record at ``path`` gets the answer this run hands over, should
+    writing it fail (``handing_over``)."""
+    if _HANDOVER[0] is not None:
+        _HANDOVER[0].again = _recovery_command(path, command)
 
 
 def _waits(record: dict) -> bool:
@@ -863,6 +876,7 @@ def _close_answered(record: dict, path: Path, state: str, status: int) -> Path:
     if "refunds" in record:                 # taken in already: said again if this run stops
         _save_or_name(record, path)
     _noted({**record, "state": state})
+    got_again_by(path, "retry-payment")
     _HANDOVER[0].steps.append(lambda: _close_record(record, path, state, status))
     return _closed_dir() / path.name
 
@@ -885,6 +899,7 @@ def _ungiven(record: dict, path: Path, response, recovered: str | None) -> None:
                 _save_pending(saved, path)
         except (OSError, ValueError) as exc:
             log.warning("Could not update record %s: %s", own(path), exc)
+    got_again_by(path, "retry-payment")
     _HANDOVER[0].steps.append(given)
 
 
@@ -1304,6 +1319,7 @@ def _name_unsent_file(response) -> None:
     state = getattr(response, "payment_state", None)
     if record is None or not isinstance(state, dict) or slot_of(record, time.time()) != "slot":
         return
+    got_again_by(Path(state["record"]), "retry-upload")
     line = words(NEXT, "send_file", _recovery_command(Path(state["record"]), "retry-upload"))
     say("{}", line)
     state["message"] = str(fmt("{}. {}", own(state["message"]), line))
@@ -1341,6 +1357,7 @@ def _ending(entry):
         except BaseException as stop:
             if _HANDOVER[0] is not None:
                 _HANDOVER[0].steps.clear()      # a stop gives no answer
+                _HANDOVER[0].again = None
             if isinstance(stop, PaymentError):
                 _carry(stop, _ENDING_RECORD[0])
             raise
@@ -3078,6 +3095,9 @@ MONEY_CLAUSES = {
                                         "payment: {}", x),
         "send_file": lambda h, x: (fmt("send the file to the place this payment bought, with no "
                                        "new payment: {}", x)),
+        # An answer that could not be written out (handing_over).
+        "get_answer": lambda h, x: (fmt("the payment is recorded; this command gets its answer "
+                                        "and pays nothing more: {}", x)),
         "read_job": lambda h, x: fmt("the job's result, and any refund it carries, are read with {}",
                                      x),
     },

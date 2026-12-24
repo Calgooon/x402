@@ -33,7 +33,7 @@ from lib.auth_request import authenticated_request, AuthRequestError
 from lib.session import load_session, clear_session, clear_all_sessions, Session
 from lib.metanet import get_identity_key, MetaNetClientError
 from lib import registry
-from lib.channels import checked, data, fmt, install, one_line, own, say
+from lib.channels import Unwritten, checked, data, ended, fmt, install, one_line, own, say
 
 # The verbs this helper sends; any other method named on the command line is quoted.
 HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
@@ -641,6 +641,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     """CLI entry point. Returns exit code."""
+    return ended(_main)
+
+
+def _main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
@@ -681,6 +685,8 @@ def main() -> int:
     except KeyboardInterrupt:
         say("Interrupted.")
         return 130
+    except Unwritten:
+        raise                       # said by ``ended``
     except Exception as e:
         # Catch-all for unexpected errors (its traceback is logged under --verbose)
         log.debug("Unexpected error", exc_info=True)

@@ -23,6 +23,7 @@ import contextlib
 import copy
 import json
 import logging
+import os
 import re
 import sys
 import unicodedata
@@ -120,7 +121,7 @@ def data(value) -> None:
     """THE one writer of stdout.  A dict or list is JSON as ``json.dumps`` writes it.
     Text is written as received when stdout is not a terminal, and on a terminal
     with only ESC and the C1 controls removed (tabs, carriage returns, line breaks
-    and bidirectional marks kept)."""
+    and bidirectional marks kept).  ``Unwritten`` when stdout did not take it."""
     if isinstance(value, (dict, list)):
         text = json.dumps(value, indent=2)
     else:
@@ -128,7 +129,50 @@ def data(value) -> None:
         isatty = getattr(sys.stdout, "isatty", None)
         if isatty and isatty():
             text = _NOT_ON_A_TERMINAL.sub("", text)
-    _write(sys.stdout, text + "\n")
+    try:
+        _write(sys.stdout, text + "\n")
+    except Exception as exc:
+        raise Unwritten(exc) from exc
+
+
+class Unwritten(Exception):
+    """Stdout did not take the command's answer (its reader has left, a full disk).
+    ``lines``: what ``ended`` says of it; ``payment.handing_over`` adds the second."""
+
+    def __init__(self, exc):
+        super().__init__(exc)
+        self.lines = [fmt("The answer could not be written out: {}.", exc)]
+
+
+def ended(command) -> int:
+    """THE one end of both entry points: ``command``'s exit code, or 1 when stdout did not
+    take its answer (said on stderr) or stderr is gone (nothing is said)."""
+    try:
+        return command()
+    except Unwritten as cut:
+        _let_go(sys.stdout)
+        with contextlib.suppress(Exception):            # stderr's reader has left too
+            for line in cut.lines:
+                say("{}", line)
+        return 1
+    except OSError:                     # a command that could not even say its error
+        return 1
+    finally:
+        try:
+            sys.stderr.flush()
+        except Exception:
+            _let_go(sys.stderr)
+
+
+def _let_go(stream) -> None:
+    """What a stream that failed still holds goes nowhere: Python flushes it once more at
+    exit, and a second failure there would print its own words and change the exit code."""
+    try:
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, stream.fileno())
+        os.close(nowhere)
+    except (AttributeError, OSError, ValueError):       # not a file of the process
+        pass
 
 
 def _write(stream, text: str) -> None:
