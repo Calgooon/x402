@@ -2,6 +2,8 @@
 
 Claude Code skill for BSV micropayments. Discover, authenticate, and pay AI services with Bitcoin SV - all from natural language.
 
+Who this is for, what it must never fail, and what holds it: [NORTH-STAR.md](NORTH-STAR.md).
+
 ## What It Does
 
 Say what you want. The skill handles the rest:
