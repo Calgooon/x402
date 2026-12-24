@@ -275,8 +275,9 @@ def test_s4_closed_record_keeps_identifiers_only(server):
     for key in ("txid", "derivationPrefix", "derivationSuffix", "satoshis", "url", "state",
                 "created_at", "closed_at"):
         assert key in record
-    for key in ("body", "headers", "payment", "identity_key", "server_identity_key", "locking_script"):
+    for key in ("body", "headers", "payment", "identity_key", "locking_script"):
         assert key not in record
+    assert record["server_identity_key"] == SERVER_KEY      # the door's own, which it publishes
     assert "secret" not in text and "private prompt" not in text and "AQID" not in text
     assert stat.S_IMODE(closed.stat().st_mode) == 0o600
 

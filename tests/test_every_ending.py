@@ -242,8 +242,8 @@ NOT_PAYING = {
     "auth": "an authenticated request with no payment (imports a refund a door serves)",
     "retry-upload": "sends a paid upload's file again to the place its payment bought",
     "import-refund": "imports a saved refund: money comes in, none goes out",
-    "execute-action": "a wallet action the caller confirmed, with no door and no record: "
-                      "it has no ending with a record",
+    "execute-action": "a wallet action the caller confirmed, with no door and no payment's "
+                      "record: every ending of it is in tests/test_action_and_kept_copy.py",
 }
 # What reaching a payment looks like in a command's code.
 PAYS = ("paid_request", "retry_payment", "do_upload", "_pay_from_args")

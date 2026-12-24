@@ -268,6 +268,15 @@ def test_i_a_found_payment_whose_source_lacked_it_keeps_its_reason_after_the_quo
     assert len(b.actions) == 1
 
 
+def _closed_words(b) -> set:
+    """The clauses of the closed record's own sentence."""
+    record = json.loads(b.closed().read_text())
+    h = payment._history(record)
+    said = payment.money_words(h, payment.LOOK_NOT, payment._clock(h.expires_at, b.now[0]),
+                               payment.earlier_answer(record, b.now[0], None))
+    return {(tag, form) for _, tag, form in said.parts}
+
+
 def test_ii_a_payment_the_source_refused_then_had_is_presented_once(buyer, mode, net):
     """(ii) The source first gave bytes that are not a bundle (refused); inside the quote the
     wallet stops listing T (refused broadcast) and the source has it: `retry-payment`
@@ -304,8 +313,9 @@ def test_ii_a_payment_the_source_refused_then_had_is_presented_once(buyer, mode,
     code, out = b.step(["retry-payment", str(path)], P("helper.served"))
     assert code == 0 and len(b.actions) == 1 and "Do not pay again" not in out
     failed = " wallet.failed_at" if mode == LISTS_FAILED else ""
-    b.step(["retry-payment", str(b.closed())],
-           P("wallet.listed_sent helper.presented door.delivered next.ignore" + failed))
+    assert _closed_words(b) == P("wallet.listed_sent helper.presented door.delivered next.ignore"
+                                 + failed)
+    b.step(["retry-payment", str(b.closed())], P("helper.served"))
 
 
 # --- review 7 (iii), (iv): an unsent payment ------------------------------------------
@@ -474,8 +484,8 @@ def test_a_closed_delivered_record_says_it_was_presented_and_no_condition(buyer,
     b.wallet(made, listing([None], mode))
     code, _ = b.step(b.pay_argv, P("helper.paying helper.served"))
     assert code == 0
-    code, out = b.step(["retry-payment", str(b.closed())],
-                       P("wallet.answered helper.presented door.delivered next.ignore"))
+    assert _closed_words(b) == P("wallet.answered helper.presented door.delivered next.ignore")
+    code, out = b.step(["retry-payment", str(b.closed())], P("helper.served"))
     assert "has not presented" not in out and "If the network has" not in out
 
 

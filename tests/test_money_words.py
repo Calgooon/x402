@@ -260,7 +260,8 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "retry_by_hand", "import_cmd", "read_record", "undelivered", "boundary", "unsaved",
               "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "no_saved_answer",
               "multipart_both",
-              "multipart_form", "both_forms", "refund_refused", "refund_one_of_two", "import_saved_cmd",
+              "multipart_form", "both_forms", "refund_refused", "refund_one_of_two",
+              "refunds_refused", "import_saved_cmd",
               "check_open",
               "one_form", "other_form", "not_askable", "timed_out", "refund_not_saved", "import_waiting",
               "refund_keep",
@@ -270,6 +271,9 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "read_job", "served_unkept_on", "status_wait", "another_asking",
               # How a paid answer whose first copy did not arrive was got (_say_recovered).
               "recovered_again", "recovered_kept", "recovered_asked",
+              "first_lost", "first_unwritten", "first_given",
+              # A given answer asked for again (payment_status.give_again).
+              "no_route", "no_word", "copy_unknown", "settled", "ask_copy_later",
               # A refund beside a final word, and a paid upload's file.
               "refund_taken", "refund_share", "share_whole", "share_less",
               "share_more", "share_unknown", "slot_resumed",
@@ -278,7 +282,11 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "served", "served_part", "served_back",
               # An answer that could not be written out.
               "get_answer", "action_sent", "action_unsent", "action_unnamed",
-              "not_again", "look_first",
+              "not_again",
+              # What an action's record knows (lib/action.py).
+              "action_asked", "action_no_answer", "action_unasked", "action_not_sent",
+              "action_not_made", "action_not_asked", "action_waiting", "action_busy",
+              "action_unsaved", "action_second", "action_look", "action_again", "action_may_be",
               # A door's asked wait, and a saved refund's file.
               "asked_wait", "refund_file"}
 

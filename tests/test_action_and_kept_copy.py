@@ -1,0 +1,495 @@
+"""1.1.12: an action is asked of the wallet once, and a paid answer can be asked for again.
+
+ONE ACTION, ONE REQUEST: `execute-action` writes the action's record before the wallet is
+asked, waits as long as `pay` gives a person to approve, says each ending as it is known, and
+run again asks nothing while the record is open or says the transaction was sent; only
+``--again`` asks anew.  ``ENDINGS`` is the table: every ending, its words, its exit code, its
+record, and what a second run does.
+
+THE KEPT COPY: `retry-payment` on a closed, delivered record asks the door's payment route for
+the answer.  It pays nothing, presents nothing and leaves the record as it is.
+
+And three sentences.  The same faked door and wallet as tests/test_payment_status.py.  No
+socket is reached.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+import requests
+
+from conftest import FakeResponse
+from lib import payment
+from test_answer_not_written import _real_run, _stopped_in_place
+from test_paid_upload_unfinished import (ENTRIES, _closed_path, _paid, _run,
+                                         storage)  # noqa: F401  (the fixture)
+from test_payment_status import (JOB, KEPT, NOT_KNOWN, POLL, RECEIPT, SERVED, TXID, URL, answer,
+                                 door)  # noqa: F401  (the fixture)
+from test_served_and_given import BESIDE, PAY, REPLAYED, _next, _pending, _record
+from test_waits_receipts_and_sent import FIRST, OTHER, TWO, Wallet, _both_wait, wallet  # noqa: F401
+
+ACTION = {"description": "inscribe", "outputs": [{"satoshis": 1, "lockingScript": "51"}]}
+NO_SEND = dict(ACTION, options={"noSend": True})
+SECOND = "34" * 32
+
+
+class Asked:
+    """The wallet's createAction: ``how`` it ends, ``after`` how many seconds.  An answer
+    later than the helper waits is a timeout there, and the transaction is sent all the same."""
+
+    def __init__(self, monkeypatch):
+        self.how, self.after = {"txid": TXID}, 0
+        self.waits, self.sent, self.disk = [], 0, []
+        post = requests.post
+
+        def asked(url, **kwargs):
+            if not url.endswith("/createAction"):
+                return post(url, **kwargs)
+            self.waits.append(kwargs["timeout"])
+            self.disk.append([json.loads(f.read_text()) for f in _files("pending")])
+            if isinstance(self.how, BaseException):
+                raise self.how
+            self.sent += 1
+            if self.after > kwargs["timeout"]:
+                raise requests.ReadTimeout("no answer in time")
+            return self.how if isinstance(self.how, FakeResponse) else FakeResponse(body=self.how)
+        monkeypatch.setattr(requests, "post", asked)
+
+
+def _files(folder):
+    return sorted((payment.PENDING_DIR.parent / folder).glob("action-*.json"))
+
+
+def _state():
+    """(folder, state) of the action's record: the open one when there is one."""
+    for folder in ("pending", "closed"):
+        for file in _files(folder):
+            return folder, json.loads(file.read_text())["state"]
+    return None
+
+
+@pytest.fixture
+def asked(door, monkeypatch):  # noqa: F811
+    return Asked(monkeypatch)
+
+
+def _execute(monkeypatch, capsys, action=ACTION, *flags):
+    return _run(monkeypatch, capsys, "helpers", "execute-action", json.dumps(action), *flags)
+
+
+# --- one action, one request ------------------------------------------------------------------
+
+def test_a_second_run_of_an_action_does_not_ask_the_wallet(asked, monkeypatch, capsys):
+    asked.after = 400                           # the user approves after the helper's wait
+    assert _execute(monkeypatch, capsys)[0] == 1
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and len(asked.waits) == 1 and asked.sent == 1
+    assert "MAY STILL BE SENT" in out["message"]
+
+
+def test_an_approval_inside_five_minutes_is_waited_for(asked, monkeypatch, capsys):
+    asked.after = 200
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 0 and out["txid"] == TXID and asked.waits == [300]
+
+
+REFUSED = FakeResponse(400, {"message": "User denied the request"})
+OPEN, SENT = ("pending", "action-asked"), ("closed", "action-sent")
+MADE, NOT_SENT = ("closed", "action-made"), ("closed", "action-not-sent")
+UNKNOWN = ["MAY STILL BE SENT", "Reject any request for it still open in your wallet",
+           "Look in your wallet for the transaction", '"inscribe"', "Do not execute this action again"]
+UNMADE = ["MAY STILL BE MADE", *UNKNOWN[1:]]
+WAS_SENT = [f"The transaction WAS SENT: txid {TXID}, inscription {TXID}_0",
+            "Do not execute this action again"]
+WAS_MADE = [f"MADE AND NOT SENT, as noSend asked: txid {TXID}", "Do not execute this action again"]
+REFUSAL = ["The transaction was NOT SENT", "User denied the request"]
+UNREACHED = ["The transaction was NOT SENT", "never got the request"]
+LATE = requests.ReadTimeout("late")
+DROPPED = requests.ConnectionError("reset")
+AWAY = requests.ConnectTimeout("away")
+# (the action, how the wallet ends): exit code, its words, the record, what a second run says
+# (None: it asks the wallet).
+ENDINGS = {
+    "sent": (ACTION, {"txid": TXID}, 0, [], SENT, WAS_SENT),
+    "refused": (ACTION, REFUSED, 1, REFUSAL, NOT_SENT, None),
+    "refused, in a 200": (ACTION, {"error": "User denied the request"}, 1, REFUSAL, NOT_SENT, None),
+    "the wallet is not reached": (ACTION, AWAY, 1, UNREACHED, NOT_SENT, None),
+    "no answer in time": (ACTION, LATE, 1, UNKNOWN, OPEN, UNKNOWN),
+    "the connection is lost": (ACTION, DROPPED, 1, UNKNOWN, OPEN, UNKNOWN),
+    "the wallet failed": (ACTION, FakeResponse(500, {"message": "internal error"}), 1,
+                          [*UNKNOWN, "Your wallet answered", "internal error"], OPEN, UNKNOWN),
+    "an answer that is no JSON": (ACTION, FakeResponse(502), 1, UNKNOWN, OPEN, UNKNOWN),
+    "an answer that is no object": (ACTION, ["ok"], 1, UNKNOWN, OPEN, UNKNOWN),
+    "an answer that names no txid": (ACTION, {"txid": None}, 1,
+                                     [*UNKNOWN, "the wallet named no txid"], OPEN, UNKNOWN),
+    "interrupted": (ACTION, KeyboardInterrupt(), 1, UNKNOWN, OPEN, UNKNOWN),
+    "the process is ended": (ACTION, SystemExit(9), 9, [], OPEN, UNKNOWN),
+    "noSend: made": (NO_SEND, {"txid": TXID}, 0, [], MADE, WAS_MADE),
+    "noSend: made, no txid": (NO_SEND, {"txid": None}, 0, [], MADE, [
+        "MADE AND NOT SENT, as noSend asked: the wallet named no txid"]),
+    "noSend: refused": (NO_SEND, REFUSED, 1, ["The transaction was NOT MADE"], NOT_SENT, None),
+    "noSend: not reached": (NO_SEND, AWAY, 1, ["The transaction was NOT MADE"], NOT_SENT, None),
+    "noSend: no answer in time": (NO_SEND, LATE, 1, UNMADE, OPEN, UNMADE),
+}
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+def test_every_ending_of_execute_action(asked, monkeypatch, capsys, ending):
+    action, asked.how, code, words, record, second = ENDINGS[ending]
+    ended, out, said = _execute(monkeypatch, capsys, action)
+    assert ended == code and all(word in out.get("message", "") for word in words), said
+    assert _state() == record and len(asked.waits) == 1
+    assert [r["state"] for r in asked.disk[0]] == ["action-asked"]      # before the wallet
+    if code == 1:
+        assert str(payment.PENDING_DIR.parent / record[0]) in out["message"]
+    if action is NO_SEND:
+        assert "BE SENT" not in said and "NOT SENT:" not in said
+    before = [file.read_bytes() for file in (*_files("pending"), *_files("closed"))]
+    asked.how = {"txid": SECOND}
+    again, out, said = _execute(monkeypatch, capsys, action)
+    if second is None:
+        assert again == 0 and out["txid"] == SECOND and len(asked.waits) == 2
+        return
+    assert again == 1 and len(asked.waits) == 1, said
+    assert all(word in out["message"] for word in second), said
+    assert "This run did not ask your wallet" in out["message"] and "--again" in out["message"]
+    assert before == [file.read_bytes() for file in (*_files("pending"), *_files("closed"))]
+
+
+@pytest.mark.parametrize("first", ["sent", "no answer in time", "noSend: made"])
+def test_again_asks_the_wallet_anew_and_says_first_what_that_makes(
+        asked, monkeypatch, capsys, first):
+    action, asked.how, *_ = ENDINGS[first]
+    _execute(monkeypatch, capsys, action)
+    asked.how = {"txid": SECOND}
+    code, out, said = _execute(monkeypatch, capsys, action, "--again")
+    assert code == 0 and out["txid"] == SECOND and len(asked.waits) == 2
+    assert "makes a second transaction if the first was " + (
+        "made" if action is NO_SEND else "sent") in said
+    # The record is the new one's, and a plain run stops on it.
+    assert _state() == (MADE if action is NO_SEND else SENT) and _files("pending") == []
+    code, out, _ = _execute(monkeypatch, capsys, action)
+    assert code == 1 and SECOND in out["message"] and len(asked.waits) == 2
+
+
+@pytest.mark.parametrize("first,record,words", [
+    ("sent", SENT, WAS_SENT), ("no answer in time", OPEN, UNKNOWN)])
+def test_a_second_request_refused_leaves_what_the_first_one_s_record_knows(
+        asked, monkeypatch, capsys, first, record, words):
+    _, asked.how, *_ = ENDINGS[first]
+    _execute(monkeypatch, capsys)
+    before = [file.read_bytes() for file in (*_files("pending"), *_files("closed"))]
+    asked.how = REFUSED
+    code, out, _ = _execute(monkeypatch, capsys, ACTION, "--again")
+    assert code == 1 and all(word in out["message"] for word in [*REFUSAL, *words])
+    assert _state() == record
+    assert before == [file.read_bytes() for file in (*_files("pending"), *_files("closed"))]
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and len(asked.waits) == 2 and all(word in out["message"] for word in words)
+
+
+def test_a_second_request_not_known_still_names_the_transaction_that_was_sent(
+        asked, monkeypatch, capsys):
+    _execute(monkeypatch, capsys)
+    asked.how = LATE
+    code, out, _ = _execute(monkeypatch, capsys, ACTION, "--again")
+    assert code == 1 and TXID in out["message"]
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and len(asked.waits) == 2
+    assert all(word in out["message"] for word in (*UNKNOWN, *WAS_SENT))
+
+
+def test_again_with_no_earlier_request_says_nothing_of_one(asked, monkeypatch, capsys):
+    code, out, said = _execute(monkeypatch, capsys, ACTION, "--again")
+    assert code == 0 and "second transaction" not in said
+
+
+@pytest.mark.parametrize("same,action", [
+    (True, {"outputs": [{"lockingScript": "51", "satoshis": 1}], "description": "inscribe"}),
+    (True, dict(ACTION, costs={"total": 3}, options={}, labels=["app:x402"])),
+    (False, dict(ACTION, description="another")),
+    (False, dict(ACTION, outputs=[{"satoshis": 2, "lockingScript": "51"}])),
+    (False, NO_SEND)], ids=["another key order", "what the wallet is not asked", "a description",
+                            "an output", "an option"])
+def test_the_same_action_is_what_the_wallet_is_asked(asked, monkeypatch, capsys, same, action):
+    _execute(monkeypatch, capsys)
+    assert _execute(monkeypatch, capsys, action)[0] == (1 if same else 0)
+    assert len(asked.waits) == (1 if same else 2)
+
+
+def test_nothing_is_asked_when_the_record_cannot_be_written(asked, monkeypatch, capsys):
+    def full(*_):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(payment, "_save_pending", full)
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and asked.waits == [] and "did not ask your wallet" in out["message"]
+
+
+@pytest.mark.parametrize("closes", ["the closed folder", "nothing more"])
+def test_an_action_whose_record_cannot_be_closed_is_not_asked_again(
+        asked, monkeypatch, capsys, closes):
+    save = payment._save_pending
+
+    def broken(record, path=None):
+        if record["state"] != "action-asked" and (
+                closes == "nothing more" or path.parent != payment.PENDING_DIR):
+            raise OSError(28, "No space left on device")
+        return save(record, path)
+    with monkeypatch.context() as full:
+        full.setattr(payment, "_save_pending", broken)
+        code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 0 and out["txid"] == TXID
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and len(asked.waits) == 1
+    assert (TXID in out["message"]) == (closes == "the closed folder")
+
+
+def test_a_record_that_cannot_be_read_stops_as_not_known(asked, monkeypatch, capsys):
+    asked.how = LATE
+    _execute(monkeypatch, capsys)
+    _files("pending")[0].write_text("{")
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and len(asked.waits) == 1 and "MAY STILL BE SENT" in out["message"]
+
+
+def test_a_run_beside_another_of_the_same_action_does_not_ask(asked, monkeypatch, capsys):
+    asked.how = LATE
+    _execute(monkeypatch, capsys)
+    with payment._RecordLock(_files("pending")[0].stem) as held:
+        assert held
+        for flags in ([], ["--again"]):
+            code, out, _ = _execute(monkeypatch, capsys, ACTION, *flags)
+            assert code == 1 and "Let that run finish" in out["message"]
+    assert len(asked.waits) == 1
+
+
+def test_a_sent_action_whose_result_nobody_read_is_named_by_the_next_run(tmp_path):
+    argv = ["helpers", "execute-action", json.dumps(ACTION)]
+    code, said, actions = _real_run(tmp_path, *argv)
+    assert code == 1 and actions == 1 and WAS_SENT[0] in said
+    code, _, actions = _real_run(tmp_path, *argv, gone=())
+    message = json.loads((tmp_path / "stdout").read_text())["message"]
+    assert code == 1 and actions == 0 and WAS_SENT[0] in message
+
+
+@ENTRIES
+def test_an_action_s_record_stands_in_no_payment_s_way(asked, door, monkeypatch, capsys,  # noqa: F811
+                                                       entry):
+    asked.how = LATE
+    _execute(monkeypatch, capsys)
+    record = _files("pending")[0]
+    code, _, said = _run(monkeypatch, capsys, entry, "retry-payment", str(record))
+    assert code == 1 and "MAY STILL BE SENT" in said and "payment" not in said.lower().replace(
+        "payment error", "").replace("paymenterror", "")
+    asked.how = {"txid": TXID, "tx": [1, 2, 3]}
+    door.paid.append(answer(200, KEPT))
+    code, _, said = _run(monkeypatch, capsys, entry, *PAY)
+    assert code == 0 and str(record) not in said and record.is_file()
+
+
+def test_the_wait_is_said_when_the_wallet_is_silent(asked, monkeypatch, capsys):
+    monkeypatch.setattr(payment, "APPROVAL_NOTICE_AFTER", 0)
+    import time
+    post = requests.post
+
+    def slow(url, **kwargs):
+        time.monotonic()
+        import threading
+        threading.Event().wait(0.2)
+        return post(url, **kwargs)
+    monkeypatch.setattr(requests, "post", slow)
+    _, _, said = _execute(monkeypatch, capsys)
+    assert "Waiting for your wallet" in said and str(payment.PENDING_DIR) in said
+
+
+# --- a paid answer can be asked for again -----------------------------------------------------
+
+@pytest.fixture
+def given(door, monkeypatch, capsys):  # noqa: F811
+    """A request served and its answer written: its record is closed and delivered."""
+    door.paid.append(answer(200, KEPT))
+    code, out, _ = _run(monkeypatch, capsys, "helpers", *PAY)
+    assert code == 0 and _record()[0] == "closed"
+    door.first = out
+    return door
+
+
+def _disk():
+    return {str(f): f.read_bytes() for folder in ("pending", "closed")
+            for f in (payment.PENDING_DIR.parent / folder).glob("*") if f.is_file()}
+
+
+NAMED = pytest.mark.parametrize("named", ["the closed path", "the path pay printed"])
+
+
+def _ask_again(given, monkeypatch, capsys, entry="helpers", named="the closed path"):
+    """retry-payment on the closed record: what it gave, nothing paid, presented or written."""
+    path = _closed_path()
+    if named != "the closed path":
+        path = payment.PENDING_DIR / (json.loads(path.read_text())["request_id"] + ".json")
+    disk, actions, presented = _disk(), len(given.actions), len(given.payments_presented())
+    ended = _run(monkeypatch, capsys, entry, "retry-payment", str(path))
+    assert _disk() == disk and len(given.actions) == actions
+    assert len(given.payments_presented()) == presented
+    return ended
+
+
+@ENTRIES
+@NAMED
+def test_a_given_answer_is_given_again_from_the_door_s_kept_copy(
+        given, monkeypatch, capsys, entry, named):
+    given.status.append(answer(200, SERVED))
+    code, out, said = _ask_again(given, monkeypatch, capsys, entry, named)
+    assert code == 0 and out["payment"]["recovered"] == "door_kept_copy"
+    assert "did not arrive" not in said and "door's kept copy" in said
+    if entry == "helpers":
+        first = given.first
+        assert set(out) == set(first) and json.loads(out["body"]) == json.loads(first["body"])
+        assert (out["status"], out["verdict"]) == (first["status"], first["verdict"])
+        assert {k: v for k, v in out["payment"].items() if k != "recovered"} == first["payment"]
+    else:
+        assert out["result"] == KEPT["result"]
+    # What `pay` does for the request is as before: a new purchase.
+    given.quotes, given.txids = 1, [SECOND]
+    given.paid.append(answer(200, {"ok": True}))
+    assert _run(monkeypatch, capsys, entry, *PAY)[0] == 0 and len(given.actions) == 2
+
+
+@ENTRIES
+@pytest.mark.parametrize("said", [JOB, {"txid": TXID, "state": "served", "answer_kept": False,
+                                        "poll_url": "/status/job1"}], ids=["job", "served"])
+def test_a_job_s_link_is_given_and_not_read(given, monkeypatch, capsys, entry, said):
+    given.status.append(answer(200, said))
+    code, out, printed = _ask_again(given, monkeypatch, capsys, entry)
+    body = json.loads(out["body"]) if entry == "helpers" else out
+    assert code == 0 and body["poll_url"] == POLL and f"auth GET {POLL}" in printed
+    assert given.asked(POLL) == [] and "kept copy" not in printed
+
+
+SETTLED = ("is closed (delivered)", "he request was served, and it is settled", "a new purchase",
+           "your decision")
+NO_COPY = {
+    "no copy kept": (answer(200, {"txid": TXID, "state": "served", "answer_kept": False,
+                                  "detail": "larger than 2 MiB"}), "keeps no copy of the answer"),
+    "no longer known": (answer(404, NOT_KNOWN), "a kept answer is kept for a time"),
+    "the route is absent": (answer(404, {"error": "not found"}), "offers no route"),
+}
+
+
+@ENTRIES
+@pytest.mark.parametrize("how", [*NO_COPY, "no route in the manifest"])
+def test_with_no_copy_to_give_one_line_says_so(given, monkeypatch, capsys, entry, how):
+    if how in NO_COPY:
+        given.status.append(NO_COPY[how][0])
+    else:
+        given.manifest = {"capabilities": {}}
+    code, out, said = _ask_again(given, monkeypatch, capsys, entry)
+    line = out["message"] if entry == "helpers" else said.strip().splitlines()[-1]
+    assert code == 1 and "\n" not in line and all(word in line for word in SETTLED)
+    assert NO_COPY.get(how, (None, "offers no route"))[1] in line
+    assert "operator" not in line and "do not pay" not in line.lower()
+
+
+@pytest.mark.parametrize("said", [
+    answer(200, SERVED, signed=False), answer(200, SERVED, headers={"identity": "02" + "ab" * 32}),
+    answer(503, {"txid": TXID, "state": "unavailable"}), answer(200, dict(SERVED, txid=SECOND)),
+    answer(200, dict(SERVED, answer={"status": 500, "body": {}})),
+    answer(200, dict(JOB, poll_url="https://elsewhere.example/x")),
+    requests.ConnectionError("away")],
+    ids=["unsigned", "another key", "unavailable", "another payment", "no answer in it",
+         "a link elsewhere", "no answer"])
+def test_a_door_that_gives_no_final_word_now_can_be_asked_later(
+        given, monkeypatch, capsys, said):
+    given.status.append(said)
+    code, out, _ = _ask_again(given, monkeypatch, capsys)
+    assert code == 1 and len(given.asked()) == 1
+    assert "gave no answer this helper can use" in out["message"]
+    assert str(payment._recovery_command(_closed_path(), "retry-payment")) in out["message"]
+    assert all(word in out["message"] for word in SETTLED)
+
+
+def test_a_door_whose_manifest_cannot_be_read_can_be_asked_later(given, monkeypatch, capsys):
+    given.manifest = None
+    code, out, _ = _ask_again(given, monkeypatch, capsys)
+    assert code == 1 and "manifest could not be read" in out["message"]
+    assert str(payment._recovery_command(_closed_path(), "retry-payment")) in out["message"]
+
+
+def test_a_record_closed_before_it_kept_the_door_s_key_is_asked_about_too(
+        given, monkeypatch, capsys):
+    record = json.loads(_closed_path().read_text())
+    del record["server_identity_key"]
+    _closed_path().write_text(json.dumps(record))
+    given.status.append(answer(200, SERVED))
+    assert _ask_again(given, monkeypatch, capsys)[0] == 0
+
+
+@ENTRIES
+def test_a_refund_taken_in_the_first_time_is_not_asked_again(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    kept = {"text": "Hello", "excessRefund": RECEIPT}
+    door.paid.append(answer(200, kept))
+    assert _run(monkeypatch, capsys, entry, *PAY)[0] == 0 and len(door.imports) == 1
+    door.status.append(answer(200, dict(SERVED, answer={"status": 200, "body": kept})))
+    code, out, _ = _ask_again(door, monkeypatch, capsys, entry)
+    assert code == 0 and len(door.imports) == 1
+    assert "3 of the 5 sats paid came back" in out["payment"]["message"]
+
+
+def test_a_refund_the_door_names_since_is_taken_in(given, monkeypatch, capsys):
+    given.status.append(answer(200, dict(SERVED, refund=RECEIPT)))
+    code, out, _ = _ask_again(given, monkeypatch, capsys)
+    assert code == 0 and len(given.imports) == 1 and out["refund"]["txid"] == RECEIPT["txid"]
+
+
+def test_an_answer_given_again_that_nobody_reads_names_the_same_command(
+        given, monkeypatch, capsys):
+    given.status.append(answer(200, SERVED))
+    capsys.readouterr()
+    disk = _disk()
+    assert _stopped_in_place(monkeypatch, "helpers", "retry-payment", str(_closed_path())) == 1
+    assert str(payment._recovery_command(_closed_path(), "retry-payment")) in capsys.readouterr().err
+    assert _disk() == disk
+
+
+# --- words --------------------------------------------------------------------------------------
+
+@ENTRIES
+@pytest.mark.parametrize("command", ["pay", "retry-payment"])
+@pytest.mark.parametrize("lost", [False, True], ids=["", "after a lost send"])
+def test_after_an_answer_not_written_out_the_next_run_says_that(
+        door, monkeypatch, capsys, entry, command, lost):  # noqa: F811
+    door.paid.extend([requests.ConnectionError("lost")] * lost + [answer(200, KEPT)])
+    assert _stopped_in_place(monkeypatch, entry, *PAY) == 1
+    door.paid.append(REPLAYED)
+    door.status.append(answer(200, SERVED))
+    code, out, said = _run(monkeypatch, capsys, entry, *_next(command))
+    assert code == 0 and out["payment"]["recovered"] == "door_kept_copy"
+    assert "did not arrive" not in said and "The first answer was not written out" in said
+
+
+@ENTRIES
+def test_retry_payment_after_a_cut_off_upload_names_the_command_that_finishes_it(
+        door, storage, monkeypatch, capsys, entry):  # noqa: F811
+    door.paid.append(_paid())
+    storage.outcomes.append(500)
+    assert _run(monkeypatch, capsys, entry, *storage.argv)[0] == 1
+    printed = payment.PENDING_DIR / (json.loads(_closed_path().read_text())["request_id"] + ".json")
+    command = str(payment._recovery_command(_closed_path(), "retry-upload"))
+    for path in (printed, _closed_path()):          # the path `upload` printed first, and its own
+        code, out, said = _run(monkeypatch, capsys, entry, "retry-payment", str(path))
+        assert code == 1 and command in said
+        assert out["upload"] == {"record": str(_closed_path()), "command": command}
+    assert _run(monkeypatch, capsys, entry, "retry-upload", str(_closed_path()))[0] == 0
+    code, _, said = _run(monkeypatch, capsys, entry, "retry-payment", str(printed))
+    assert code == 1 and command in said and len(door.actions) == 1
+
+
+def test_import_refund_names_each_of_two_refunds_refused(wallet, monkeypatch, capsys):  # noqa: F811
+    _both_wait(wallet, monkeypatch, capsys)
+    wallet.refuses = {FIRST, OTHER}
+    code, _, said = _run(monkeypatch, capsys, "helpers", "import-refund", str(_pending()))
+    assert code == 1 and f"did not take in the refunds {FIRST} and {OTHER}" in said
+    assert "the refund " not in said

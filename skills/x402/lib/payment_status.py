@@ -188,6 +188,11 @@ def _server(record: dict) -> str | None:
 def status_route(record: dict) -> str | None:
     """The route's URL for this record when the door's manifest names
     ``capabilities.paymentStatus`` (read fresh each time: a refresh is a new read)."""
+    return _named_route(record, _manifest(record))
+
+
+def _manifest(record: dict):
+    """What the paid door's manifest says now; None when it could not be read."""
     server = _server(record)
     if server is None:
         return None
@@ -196,9 +201,12 @@ def status_route(record: dict) -> str | None:
                               allow_redirects=False)
         if answer.status_code != 200:
             return None
-        info = answer.json()
+        return answer.json()
     except Exception:
         return None
+
+
+def _named_route(record: dict, info) -> str | None:
     capabilities = info.get("capabilities") if isinstance(info, dict) else None
     route = capabilities.get(CAPABILITY) if isinstance(capabilities, dict) else None
     if route != ROUTE_FORM:
@@ -644,11 +652,85 @@ def _refund_txid(response) -> str | None:
     return refund.txid if refund is not None else None
 
 
-def _served(record: dict, path: Path, said: _Said, budget: _Budget):
+def _kept_answer(said: _Said) -> dict | None:
+    """The answer the door kept, beside ``served``: one whose status is below 400, which
+    is returned with that status."""
     answer = said.body.get("answer")
     status = answer.get("status") if isinstance(answer, dict) else None
-    # The door keeps an answer whose status is below 400: it is returned with that status.
-    kept = type(status) is int and 200 <= status < 400 and "body" in answer
+    return answer if type(status) is int and 200 <= status < 400 and "body" in answer else None
+
+
+def give_again(record: dict, path: Path):
+    """A paid answer given before, asked for again: the door's kept copy, or its job's link
+    (not read here), as the paid answer.  One question; with nothing to give, one line.
+    The record is closed and stays as it is: nothing is written to it, presented or paid.
+    A refund in the door's answer that this wallet identity has not taken in is taken in."""
+    from lib.handshake import get_or_create_session
+    from lib.refund import import_served_refund, parse_refund
+    h = _h(record)
+
+    def stop(why, later: bool = False) -> PaymentError:
+        ask = fmt(" {}.", words(NEXT, "ask_copy_later", payment._recovery_command(
+            path, "retry-payment"))) if later else own("")
+        return PaymentError(fmt("Record {} is closed ({}): {}. {}.{}", own(path),
+                                own("delivered"), why, words(NEXT, "settled", (
+                                    payment._served_words(record), record.get("closed_at"))), ask))
+
+    manifest = _manifest(record)
+    if manifest is None:
+        raise stop(words(HELPER, "no_word", fmt("its manifest could not be read"), h=h, cap=False),
+                   later=True)
+    route = _named_route(record, manifest)
+    if route is None:
+        raise stop(words(HELPER, "no_route", h=h, cap=False))
+    try:
+        if not record.get("server_identity_key"):   # closed before 1.1.12: the door's key now
+            record = {**record, "server_identity_key":
+                      get_or_create_session(_server(record)).server_identity_key}
+        said = _get(record, route)
+    except Exception:                               # no handshake: no answer either
+        said = None
+    body = said.body if said is not None else {}
+    state = body.get("state")
+    if said is not None and said.status == 404 and state is None:
+        raise stop(words(HELPER, "no_route", h=h, cap=False))
+    named = said is not None and body.get("txid") == record["txid"].lower()
+    if named and said.status == 404 and state == "not_known":
+        raise stop(words(DOOR, "copy_unknown", time.time(), h=h, cap=False))
+    final = named and said.status == 200 and state in ("served", "job")
+    kept = _kept_answer(said) if final else None
+    link = door_link(record, body.get("poll_url")) if final else None
+    if kept is not None:
+        response, how = _answered(record, path, kept["status"], kept["body"]), payment.DOOR_KEPT_COPY
+    elif link is not None:
+        how = payment.DOOR_ASKED
+        response = _answered(record, path, 200, {
+            "state": state, **({"job_id": body["job_id"]} if isinstance(body.get("job_id"), str) else {}),
+            "poll_url": link})
+        say("{}.", words(NEXT, "read_job", _read_command(link), h=h))
+    elif final and "poll_url" not in body and body.get("answer_kept") is False:
+        raise stop(words(DOOR, "served_unkept", (body.get("detail") or "", time.time()), h=h,
+                         cap=False))
+    else:
+        raise stop(words(HELPER, "no_word", _door_words(said), h=h, cap=False), later=True)
+    taken = [refund["txid"] for refund in record.get("refunds") or ()]
+    for carrier in (said.response, response):
+        refund = parse_refund(_json(carrier)) if isinstance(_json(carrier), dict) else None
+        if refund is not None and refund.txid not in taken:
+            taken.append(refund.txid)
+            result = import_served_refund(carrier)
+            if result is not None:
+                response.refund_result = result
+    payment._state(response, {**record, "state": "delivered"}, path,
+                   fmt("{}; record closed", payment._served_words(record)))
+    payment.got_again_by(path, "retry-payment")
+    payment._say_recovered(response, how, payment.FIRST_GIVEN)
+    return response
+
+
+def _served(record: dict, path: Path, said: _Said, budget: _Budget):
+    answer = _kept_answer(said)
+    kept = answer is not None
     if not kept and said.body.get("answer_kept") is not False:
         raise _open_stop(record, path, said, budget, "status_unread")
     link = None
