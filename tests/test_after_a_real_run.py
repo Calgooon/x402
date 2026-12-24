@@ -308,6 +308,7 @@ def test_a_receipt_reaches_the_wallet_only_through_process_refund_and_only_impor
     assert wallet == [("refund.py", "process_refund")]
     assert sorted(callers) == [
         ("payment.py", "_answer", False),            # a paid answer's refund (and a kept one's)
+        ("payment.py", "import_refund", False),      # one inside the same saved answer
         ("payment.py", "import_refund", True),       # `import-refund`: always asks
         ("payment_status.py", "_take_refund", False),  # the route's `refund`, any state
         ("refund.py", "import_served_refund", False),  # `auth` (a poll, the route), an owed link

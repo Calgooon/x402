@@ -564,18 +564,18 @@ def test_unavailable_retries_identical_payment(server, body, header, delay):
 
 
 @pytest.mark.parametrize("status", [202, 503])
-def test_retry_after_capped_at_quote_expiry(server, status):
+def test_a_retry_after_past_the_quote_is_not_slept(server, status):
+    """The payment is presented once more without it; a second one ends the sends."""
     outcomes, actions, calls, sleeps, now, _ = server
-    outcomes.append((status, {"code": "ERR_PAYMENT_UNAVAILABLE", "retryable": True},
-                     True, {"Retry-After": "900"}))
-    with pytest.raises(payment.PaymentError, match="the quote window closed") as exc:
+    outcomes.extend([(status, {"code": "ERR_PAYMENT_UNAVAILABLE", "retryable": True},
+                      True, {"Retry-After": "900"})] * 2)
+    with pytest.raises(payment.PaymentError, match="the sends ran out") as exc:
         payment.paid_request("POST", URL)
-    # The door's last answer is named; the window closing is not called "unclaimed".
-    assert f"signed HTTP {status}" in str(exc.value)
+    # The door's last answer is named, and the record stays open for `retry-payment`.
+    assert f"HTTP {status}" in str(exc.value) and "retry-payment" in str(exc.value)
     saved = json.loads((payment.PENDING_DIR / f"{TXID}.json").read_text())
-    assert saved["state"] == "window-closed"
-    assert saved["terminal_at"] == now[0] == saved["expires_at"]
-    assert sleeps == [300] and len(actions) == 1 and len(calls) == 2
+    assert saved["state"] == "presenting" and now[0] < saved["expires_at"]
+    assert sleeps == [] and len(actions) == 1 and len(calls) == 3
 
 
 def test_unsigned_unavailable_ignores_retry_after(server):
