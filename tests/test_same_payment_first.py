@@ -120,7 +120,7 @@ def test_not_known_with_the_bounds_spent_on_one_answer_does_not_name_the_operato
     door.paid.append(REPLAYED)
     door.status.append(UNKNOWN)
 
-    def slow(record, path):
+    def slow(record, path, wait):
         door.now[0] += 900
         return None
     monkeypatch.setattr(payment, "_present_again", slow)

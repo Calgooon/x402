@@ -336,7 +336,11 @@ def print_stop(exc, payment: bool = False) -> None:
         print_err("{}", exc)
     from lib.upload import stop_fields
     if stop_fields(exc):
-        data(stop_fields(exc))
+        try:
+            data(stop_fields(exc))
+        except Unwritten as cut:
+            cut.lines = []          # no answer was in hand, and the message is said above
+            raise
 
 
 def print_open_records(method=None, url=None, body=None) -> None:
