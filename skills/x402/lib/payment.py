@@ -1673,6 +1673,7 @@ def _present_again(record: dict, path: Path):
                       if isinstance(parsed, dict) else None)
     record["last_answer"] = {"status": response.status_code, "signed": True, "code": code,
                              "message": server_message}
+    _keep_door_routes(record, parsed)
     from lib.refund import parse_refund
     if response.status_code == 200 or (isinstance(parsed, dict) and parse_refund(parsed)):
         return _answer(record, path, response, response.status_code, parsed, code,

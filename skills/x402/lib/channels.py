@@ -19,6 +19,7 @@ This module imports nothing outside the standard library.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -185,3 +186,16 @@ def install(level: int = logging.WARNING, layout: str = "%(message)s") -> None:
     root.setLevel(level)
     # The HTTP library's debug line holds the whole address, a signed one too: never said.
     logging.getLogger("urllib3").setLevel(max(level, logging.INFO))
+
+
+@contextlib.contextmanager
+def library_unsaid():
+    """While a request to a signed address runs, the HTTP library logs nothing at any
+    level: its warnings can hold the whole address too."""
+    library = logging.getLogger("urllib3")
+    level = library.level
+    library.setLevel(logging.CRITICAL + 1)
+    try:
+        yield
+    finally:
+        library.setLevel(level)

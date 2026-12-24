@@ -508,14 +508,13 @@ def test_an_upload_whose_put_fails_says_the_payment_was_presented_and_what_to_do
                                       "door.delivered next.slot next.send_file"), then=False)
     assert code == 1 and len(b.actions) == 1
     assert "PUT to storage failed: HTTP 500: \"he said 'pay again'" in out
+    assert "y" * 201 not in out and "\x1b" not in out
     assert out.index("PUT to storage failed") < out.index("This helper presented it")
 
 
 def _put_failed():
     from conftest import FakeResponse
-    response = FakeResponse(500)
-    response.text = HOSTILE
-    return response
+    return FakeResponse(500, {"message": HOSTILE})
 
 
 # --- a refund saved, not imported ---------------------------------------------------------
