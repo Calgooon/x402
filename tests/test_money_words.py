@@ -276,7 +276,8 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               # A served answer's outcome.
               "served", "served_part", "served_back",
               # An answer that could not be written out.
-              "get_answer", "action_sent", "action_unnamed", "not_again", "look_first",
+              "get_answer", "action_sent", "action_unsent", "action_unnamed",
+              "not_again", "look_first",
               # A door's asked wait, and a saved refund's file.
               "asked_wait", "refund_file"}
 

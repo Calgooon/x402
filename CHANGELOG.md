@@ -2,9 +2,9 @@
 
 ## 1.1.11
 
-- **A door's asked wait is kept.** The same payment is presented again no earlier than the latest time asked for in an answer to it that the door signed, by every path of a run: its own sends, the door's `not_known` or `unconfirmed`, a fresh handshake. An unsigned answer sets no such time, and no run sends past its quote or its bounds to keep one.
+- **A door's asked wait is kept.** When a signed answer to a presentation of a payment asks for a wait, that run presents the payment again no earlier than that (at most 60 seconds after the payment route's answer), while the payment can still be presented at the end of the wait; when it cannot, a presentation due after a fresh handshake or the payment route's answer is made at once, at most one time in a run and only while the quote is open.
 - **Each receipt is offered.** When a served answer carries one refund receipt and a different one comes beside it, both are offered to the wallet in that run, each taken in once. One the wallet does not take in is saved with its own `import-refund` command.
-- **A transaction that was sent is always named.** When the result of `execute-action` cannot be written to stdout, stderr says that the transaction was sent, its txid and inscription id, and that the action must not be executed again. The exit code is 1.
+- **A transaction that was sent is always named.** When the result of `execute-action` cannot be written to stdout, stderr says that the transaction was sent, its txid and inscription id, and that the action must not be executed again; under `noSend`, that it was made and not sent. The exit code is 1.
 - **Plainer words.** A stop or a usage error whose stdout nobody reads says nothing of an answer; `retry-payment` on a `refund-<txid>.json` file says what the file is and which command takes it; a link in a stop's message is said whole, as the record keeps it.
 
 ## 1.1.10

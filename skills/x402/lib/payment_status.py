@@ -229,7 +229,7 @@ class _Budget:
 
     def wait_to_present(self, seconds: float) -> bool:
         """The time a door asked for before the payment is presented again
-        (``payment._may_present``): within the quote too."""
+        (``payment._may_present``): within the quote too, else False and nothing waited."""
         seconds = min(seconds, BOUNDS.longest_wait)
         return (time.time() + seconds < self.record["expires_at"]
                 and self._sleep(seconds, "asked_wait", math.ceil(seconds)))
@@ -734,14 +734,20 @@ def _hand_over(record: dict, path: Path, response, refund, how: str | None):
     if refund is not None:
         response.refund_result = refund
     if _waiting(refund):
+        # On disk before the wallet is asked again: what the next command goes on from.
+        payment._save_or_name(record, path)
         # The answer's own receipt, when it is another one, is offered now too; one the
         # wallet does not take in is saved in a file of its own, with its command.
         from lib.refund import import_served_refund
         other = (import_served_refund(response)
                  if refund.get("txid") != _refund_txid(response) else None)
+        # Given when the call returns, outside ``handing_over``.
+        more = not payment._waits(record) and record.pop("ungiven", None) is not None
         if other is not None and other["accepted"]:
             payment._came_back(record, other["txid"], other["satoshis"], in_answer=True)
-        payment._save_or_name(record, path)
+            more = True
+        if more:
+            payment._save_or_name(record, path)
         said = fmt("{}; {}", payment._served_words(record), own(refund["error"]))
         if _waiting(other):
             said = fmt("{}. {}. {}", said, _import_line(refund), _import_line(other))

@@ -30,6 +30,7 @@ import base64
 import calendar
 import hashlib
 import logging
+import math
 import requests
 import time
 import shlex
@@ -885,12 +886,14 @@ def _ungiven(record: dict, path: Path, response, recovered: str | None) -> None:
     """A served answer's refund is about to be saved in its record: the answer is saved
     with it, as ``ungiven``, until it is written.  A record holding one is given from the
     disk (``payment_status.give_saved``): no door is asked about it."""
-    if not _waits(record):
-        record.pop("ungiven", None)             # given when the call returns
+    if "upload" in record:
+        record.pop("ungiven", None)             # its record keeps the answer (slot_of)
         return
     record["ungiven"] = {
         "status": response.status_code, "headers": dict(response.headers),
         "body": base64.b64encode(response.content).decode("ascii"), "recovered": recovered}
+    if not _waits(record):
+        return                                  # given when the call returns
 
     def given():
         try:
@@ -1537,7 +1540,8 @@ def _retry_after(response, default: float = 5) -> float:
 
 
 # The latest time a signed answer of the door asked, in this run, not to be sent a payment
-# before, by the payment's txid (_may_present).
+# before, by the payment's txid; math.inf once the payment was presented without that wait
+# (_may_present).
 _ASKED_UNTIL: dict = {}
 
 
@@ -1554,14 +1558,22 @@ def _hear_wait(record: dict, response) -> None:
 
 def _may_present(record: dict, wait, refused=None) -> bool:
     """THE one rule of every presentation of a payment presented before: no earlier than the
-    latest time a signed answer of its door asked for.  ``wait(seconds)`` waits the time
-    left within the bounds of the path that presents (the quote's end, ``BOUNDS``); False
-    when they do not hold it, and then the payment is not presented.  ``refused``: a 401
+    latest time a signed answer of its door asked for, while it can still be presented then.
+    ``wait(seconds)`` waits the time left; False, with nothing waited, when the bounds of the
+    path that presents (the quote's end, ``BOUNDS``) end first.  Then the payment comes
+    before the wait: it is presented at once, one time in a run.  ``refused``: a 401
     answered before a fresh handshake, heard first."""
     if refused is not None:
         _hear_wait(record, refused)
-    left = _ASKED_UNTIL.get(record.get("txid"), 0) - time.time()
-    return left < 0.001 or wait(left)       # under a millisecond: a clock's rounding
+        if refused.signature_verdict == "signed":
+            record["last_answer"] = {"status": refused.status_code, "signed": True}
+    txid = record.get("txid")
+    until = _ASKED_UNTIL.get(txid, 0)
+    left = until - time.time()
+    if left < 0.001 or wait(left):          # under a millisecond: a clock's rounding
+        return True
+    _ASKED_UNTIL[txid] = math.inf
+    return until != math.inf
 
 
 def _multipart_note(record: dict, sign_whole: bool) -> str:
@@ -1635,10 +1647,10 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         late_allowed = started < record["expires_at"]
 
     def wait(seconds: float) -> bool:
-        left = record["expires_at"] - time.time()
-        if left > 0:
-            time.sleep(min(seconds, left))
-        return seconds < left
+        if time.time() + seconds >= record["expires_at"]:
+            return False
+        time.sleep(seconds)
+        return True
 
     while True:
         late = False
@@ -1698,6 +1710,8 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         except QuoteWindowClosed as exc:
             if not getattr(exc, "after_send", False):
                 record["sends"] -= 1                # nothing was sent on this try
+            else:
+                last_error = fmt("HTTP 401")
             break
         except Exception as exc:
             # The wallet has already broadcast. Local signing failures must
@@ -1831,8 +1845,7 @@ def _present_again(record: dict, path: Path, wait):
     ``unconfirmed`` or ``not_known``), counted on disk before it starts as every send is.  A signed
     200, or a signed body carrying a refund, settles as 1.1.8 settles it; any other
     answer, or none, is None and the door is asked again.  Never asks the door
-    itself, never calls createAction.  ``wait``: see ``_may_present``; None when the time
-    the door asked for is not reached."""
+    itself, never calls createAction.  ``wait``: see ``_may_present``."""
     if not _window_open(record) or not _may_present(record, wait):
         return None
     sending = {"sends": record.get("sends", 0) + 1}
@@ -1914,8 +1927,10 @@ def _answer(record: dict, path: Path, response, status: int, parsed, code, serve
                 "body": base64.b64encode(response.content).decode("ascii"),
             }
             record.pop("refund_imported", None)     # of one saved here before it
-            if served:
+            if served and _waits(record):
                 _ungiven(record, path, response, recovered)
+            else:
+                record.pop("ungiven", None)
             record["terminal_at"] = time.time()
             command = _recovery_command(path, "import-refund")
             error = words(HELPER, "refund_failed", own(type(exc).__name__), cap=False)
@@ -3003,6 +3018,9 @@ MONEY_CLAUSES = {
         # `execute-action`, its result not written out; x is the txid.
         "action_sent": lambda h, x: (fmt("the transaction WAS SENT: txid {}, inscription {}_0",
                                          x, x)),
+        "action_unsent": lambda h, x: (fmt("the transaction was MADE AND NOT SENT, as noSend "
+                                           "asked: {}", fmt("txid {}", x) if x else
+                                           own("the wallet named no txid"))),
         "action_unnamed": lambda h, x: ("this helper asked your wallet to make and send the "
                                         "transaction, and the wallet named no txid"),
         "status_wait": lambda h, x: (fmt("this helper has asked {} what happened to it {} of {} "
