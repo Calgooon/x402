@@ -60,7 +60,7 @@ from lib.payment import (handing_over, import_refund, paid_request, record_for, 
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
-from lib.channels import Unwritten, body_text, data, ended, fmt, install, own, say
+from lib.channels import Unwritten, data, ended, fmt, install, own, say
 
 
 def discover(manifest_url):
@@ -90,6 +90,8 @@ def discover(manifest_url):
 def _pay_args():
     """(method, url, body, pay_again) from pay's arguments."""
     rest = sys.argv[2:]
+    if "--again" in rest:                       # execute-action's: no word of a request
+        _stopped({"error": "UsageError", "message": own("--again is not for this command")})
     pay_again = "--pay-again" in rest
     rest = [a for a in rest if a != "--pay-again"]
     return (*request_args(rest), pay_again)
@@ -196,7 +198,7 @@ def main():
             "status": resp.status_code,
             "verdict": resp.signature_verdict,
             "headers": dict(resp.headers),
-            "body": body_text(resp),
+            "body": resp.text,
         }
         if hasattr(resp, "refund_result"):
             result["refund"] = resp.refund_result

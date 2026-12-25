@@ -33,7 +33,7 @@ from lib.auth_request import authenticated_request, AuthRequestError
 from lib.session import load_session, clear_session, clear_all_sessions, Session
 from lib.metanet import get_identity_key, MetaNetClientError
 from lib import registry
-from lib.channels import Unwritten, body_text, checked, data, ended, fmt, install, one_line, own, say
+from lib.channels import Unwritten, checked, data, ended, fmt, install, one_line, own, say
 
 # The verbs this helper sends; any other method named on the command line is quoted.
 HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
@@ -119,7 +119,10 @@ def print_response(resp, label: str = "Response"):
     body = resp.text
     if body:
         say("Body")
-        data(body_text(resp, indent=2))
+        try:
+            data(json.dumps(json.loads(body), indent=2))   # as 1.1.7 printed it
+        except (json.JSONDecodeError, ValueError):
+            data(body)
     else:
         say("Body: (empty)")
 
@@ -653,9 +656,20 @@ def main() -> int:
     return ended(_main)
 
 
+def _flags_first(argv: list) -> list:
+    """``argv`` with a purchase's bare flag before the command's words, wherever among them
+    it stood: argparse takes no words after a flag in their middle, as the script does."""
+    at = next((i for i, word in enumerate(argv) if word in ("pay", "retry-payment")), None)
+    if at is None:
+        return argv
+    words, flags = argv[at + 1:], ("--pay-again", "--again")
+    return [*argv[:at + 1], *(word for word in words if word in flags),
+            *(word for word in words if word not in flags)]
+
+
 def _main() -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(_flags_first(sys.argv[1:]))
 
     # --- Logging: one record, one line, through the helper's voice ---
     if args.verbose:

@@ -3,20 +3,24 @@
 `retry-payment` takes a record's path, or in its place what `pay` takes (the request) or what
 `execute-action` takes (the action's JSON), and goes on with that request's own record,
 wherever it now is.  It makes no payment and asks the wallet for no transaction, whatever it
-is given.  A record's path is followed when the record has moved, and a paid answer is printed
-in one form however often it is given.
+is given.  A record's path is followed when the record has moved.  A closed record holds no
+wallet's key and no digest of a body alone: one digest ties it to its wallet, one to its
+wallet and its request together.
 
 The same faked door and wallet as tests/test_payment_status.py.  No socket is reached.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
+import cli
 import pytest
 import requests
 
 import test_payment_status
-from lib import channels, metanet, payment, registry
+from conftest import KEY_A, KEY_B
+from lib import metanet, payment, registry
 from test_action_and_kept_copy import (ACTION, LATE, NO_SEND, SECOND, WAS_SENT, Asked, _disk,
                                        _execute, _files, asked)  # noqa: F401  (the fixture)
 from test_paid_upload_unfinished import ENTRIES, _paid, _run, storage  # noqa: F401
@@ -27,7 +31,7 @@ from test_served_and_given import BODY, PAY, REPLAYED
 REQUEST = PAY[1:]
 OTHER_BODY = '{"input": "other"}'
 OTHER = ["POST", URL, OTHER_BODY]
-NO_RECORD = "This request has no record here"
+NO_RECORD = "This wallet has no record of this request here"
 
 
 def _retry(monkeypatch, capsys, entry, *argv):
@@ -114,7 +118,8 @@ def test_a_request_with_no_record_is_said_in_one_line(
     code, out, said = _retry(monkeypatch, capsys, entry, *request_)
     line = out["message"] if entry == "helpers" else said.strip()
     assert code == 1 and "\n" not in line and NO_RECORD in line
-    assert "knows of no payment it made for it on this machine" in line and "30 days" in line
+    assert "knows of no payment made for it from this wallet on this machine" in line
+    assert "30 days" in line
     assert net.wallet_calls == [] and door.actions == [] and door.requests == []
 
 
@@ -148,7 +153,7 @@ def test_a_record_that_does_not_say_its_request_is_not_said_to_be_none(
     _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
     path = payment.PENDING_DIR.parent / "closed" / f"{TXID}.json"
     record = json.loads(path.read_text())
-    del record["request_sha256"], record["identity_key"]    # as 1.1.12 closed it
+    del record["request_tie"], record["wallet_tie"]         # as 1.1.12 closed it
     path.write_text(json.dumps(record) if how == "no digest" else "{")
     code, _, said = _retry(monkeypatch, capsys, entry, *REQUEST)
     assert code == 1 and "cannot say whether" in said and "knows of no payment" not in said
@@ -164,13 +169,149 @@ def test_an_upload_s_record_is_not_said_to_be_none(
     assert code == 1 and "cannot say whether" in out["message"] and len(door.actions) == 1
 
 
+WALLETS = {KEY_A: "http://localhost:3321", KEY_B: "http://localhost:3322"}
+
+
+@ENTRIES
+@pytest.mark.parametrize("ends", ["closed", "open"])
 def test_a_request_paid_from_another_wallet_is_not_read_out(
+        door, monkeypatch, capsys, use_wallet, entry, ends):  # noqa: F811
+    if ends == "closed":
+        _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    else:
+        door.paid.append(answer(402, {"code": "NO"}))
+        _run(monkeypatch, capsys, "helpers", *PAY)
+    disk, asked_for = _disk(), len(door.requests)
+    use_wallet(WALLETS[KEY_B])
+    code, out, said = _retry(monkeypatch, capsys, entry, *REQUEST)
+    line = out["message"] if entry == "helpers" else said
+    assert code == 1 and NO_RECORD in line and "from another wallet" in line
+    assert TXID not in said and KEY_A not in said and KEY_B not in said
+    assert len(door.actions) == 1 and len(door.requests) == asked_for and _disk() == disk
+
+
+@ENTRIES
+@pytest.mark.parametrize("newer", [KEY_A, KEY_B], ids=["the first wallet", "the second wallet"])
+def test_two_wallets_that_bought_the_same_request_each_get_their_own_answer(
+        door, monkeypatch, capsys, use_wallet, entry, newer):  # noqa: F811
+    bought = {KEY_A: (TXID, {"answer": "one"}), KEY_B: (SECOND, {"answer": "two"})}
+    for key in sorted(bought, key=lambda key: key == newer):
+        use_wallet(WALLETS[key])
+        _buy(door, monkeypatch, capsys, REQUEST, *bought[key])
+    for key, (txid, body) in bought.items():
+        use_wallet(WALLETS[key])
+        _asks_about(door, monkeypatch, txid, body)
+        code, out, said = _retry(monkeypatch, capsys, entry, *REQUEST)
+        assert code == 0 and out["payment"]["txid"] == txid, said
+        assert (json.loads(out["body"]) if entry == "helpers" else out)["answer"] == body["answer"]
+        assert "2 records here" not in said and len(door.actions) == 2
+
+
+# --- what a closed record holds of the wallet and the request --------------------------------------
+
+def _tie(identity, request_id, body, url=URL):
+    """The digest of the wallet and the request, as the README says it is made."""
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    path = url[len(SERVER):]
+    return hashlib.sha256(json.dumps([identity, request_id, "https", SERVER[len("https://"):], 443,
+                                      "POST", path, "", digest]).encode()).hexdigest()
+
+
+def _bodies(*bodies):
+    """Every digest of these bodies alone."""
+    return {each for body in bodies for each in (
+        hashlib.sha256(body.encode()).hexdigest(), payment.request_digest(body))}
+
+
+@pytest.mark.parametrize("ends", ["delivered", "refused", "served-not-kept"])
+def test_a_closed_record_holds_no_wallet_key_and_no_digest_of_the_body_alone(
+        door, monkeypatch, capsys, ends):  # noqa: F811
+    if ends == "refused":
+        Asked(monkeypatch).how = {"error": "User denied the request"}
+    door.paid.append(REPLAYED if ends == "served-not-kept" else answer(200, KEPT))
+    door.status.append(answer(200, {"txid": TXID, "state": "served", "answer_kept": False}))
+    body = '{"pin":"0421"}'
+    _run(monkeypatch, capsys, "helpers", "pay", "POST", URL, '{ "pin": "0421" }')
+    [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
+    text, record = path.read_text(), json.loads(path.read_text())
+    assert KEY_A not in text and "identity_key" not in record and "0421" not in text
+    assert not [digest for digest in _bodies(body, '{ "pin": "0421" }') if digest in text]
+    assert record["request_tie"] == _tie(KEY_A, record["request_id"], body)
+    assert record["wallet_tie"] == hashlib.sha256(json.dumps(
+        [KEY_A, record["request_id"]]).encode()).hexdigest()
+
+
+def test_an_upload_s_closed_record_holds_neither_too(
+        door, storage, monkeypatch, capsys):  # noqa: F811
+    door.paid.append(_paid())
+    storage.outcomes.append(500)
+    assert _run(monkeypatch, capsys, "helpers", *storage.argv)[0] == 1
+    [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
+    text = path.read_text()
+    assert KEY_A not in text and "identity_key" not in json.loads(text)
+    assert "request_sha256" not in text and "body_sha256" not in text and "request_tie" in text
+    # The same upload finds it by that digest: the file goes to the place already paid for.
+    assert _run(monkeypatch, capsys, "helpers", *storage.argv)[0] == 0 and len(door.actions) == 1
+
+
+def test_two_purchases_of_one_request_carry_no_digest_in_common(door, monkeypatch, capsys):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    _buy(door, monkeypatch, capsys, REQUEST, SECOND, KEPT)
+    ties = {json.loads(path.read_text())[tie] for tie in ("wallet_tie", "request_tie") for path
+            in (payment.PENDING_DIR.parent / "closed").glob("*.json")}
+    assert len(ties) == 4
+
+
+@ENTRIES
+@pytest.mark.parametrize("before", [False, True], ids=["the digest", "the key itself"])
+def test_another_wallet_s_closed_record_is_not_read_out_by_its_path(
+        door, monkeypatch, capsys, use_wallet, entry, before):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    path = payment.PENDING_DIR.parent / "closed" / f"{TXID}.json"
+    if before:
+        _as_before(path)
+    asked_for = len(door.requests)
+    use_wallet(WALLETS[KEY_B])
+    for command in ("retry-payment", "import-refund") if entry == "helpers" else ("retry-payment",):
+        code, _, said = _run(monkeypatch, capsys, entry, command, str(path))
+        assert code == 1 and "Use the wallet identity that created this payment" in said
+        assert TXID not in said and KEY_A not in said and len(door.requests) == asked_for
+
+
+def _as_before(path, identity=KEY_A):
+    """A closed record that names its wallet's key and its body's digest, as earlier
+    versions wrote some."""
+    record = json.loads(path.read_text())
+    del record["request_tie"], record["wallet_tie"]
+    path.write_text(json.dumps(dict(record, identity_key=identity,
+                                    request_sha256=payment.request_digest(BODY))))
+
+
+def test_a_record_closed_with_the_key_itself_is_found_by_its_own_wallet_only(
         door, monkeypatch, capsys, use_wallet):  # noqa: F811
     _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
-    use_wallet("http://localhost:3322")
+    _as_before(payment.PENDING_DIR.parent / "closed" / f"{TXID}.json")
+    _asks_about(door, monkeypatch, TXID, KEPT)
+    code, out, _ = _retry(monkeypatch, capsys, "helpers", *REQUEST)
+    assert code == 0 and out["payment"]["txid"] == TXID
+    use_wallet(WALLETS[KEY_B])
     code, out, said = _retry(monkeypatch, capsys, "helpers", *REQUEST)
-    assert code == 1 and "Use the wallet identity that created this payment" in out["message"]
-    assert TXID not in said and len(door.actions) == 1
+    assert code == 1 and NO_RECORD in out["message"] and TXID not in said
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["the digest", "the key itself"])
+def test_a_request_served_with_no_copy_kept_is_still_a_stop_for_its_own_wallet_only(
+        door, monkeypatch, capsys, use_wallet, before):  # noqa: F811
+    door.paid.append(REPLAYED)
+    door.status.append(answer(200, {"txid": TXID, "state": "served", "answer_kept": False}))
+    assert _run(monkeypatch, capsys, "helpers", *PAY)[0] == 1
+    if before:
+        _as_before(payment.PENDING_DIR.parent / "closed" / f"{TXID}.json")
+    code, out, _ = _run(monkeypatch, capsys, "helpers", *PAY)
+    assert code == 1 and "--pay-again" in out["message"] and len(door.actions) == 1
+    use_wallet(WALLETS[KEY_B])
+    _buy(door, monkeypatch, capsys, REQUEST, SECOND, KEPT)
+    assert len(door.actions) == 2
 
 
 @ENTRIES
@@ -273,6 +414,55 @@ def test_what_is_none_of_the_three_is_a_stop(
     assert asked.waits == [] and net.wallet_calls == [] and door.requests == []
 
 
+def _with(flag, words):
+    """``flag`` at every place among ``words``."""
+    return [[*words[:at], flag, *words[at:]] for at in range(len(words) + 1)]
+
+
+@ENTRIES
+@pytest.mark.parametrize("flag", ["--pay-again", "--again"])
+def test_a_flag_among_the_words_of_retry_payment_is_no_word_of_the_request(
+        asked, door, monkeypatch, capsys, entry, flag):  # noqa: F811
+    asked.how = {"txid": TXID, "tx": [1, 2, 3]}
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    asked.how = {"txid": TXID}
+    assert _execute(monkeypatch, capsys)[0] == 0
+    path = str(payment.PENDING_DIR.parent / "closed" / f"{TXID}.json")
+    for argv in [*_with(flag, REQUEST), *_with(flag, [path])]:
+        _asks_about(door, monkeypatch, TXID, KEPT)
+        code, out, said = _retry(monkeypatch, capsys, entry, *argv)
+        assert code == 0 and out["payment"]["txid"] == TXID, (argv, said)
+    for argv in _with(flag, [json.dumps(ACTION)]):
+        code, _, said = _retry(monkeypatch, capsys, entry, *argv)
+        assert code == 1 and all(word in said for word in WAS_SENT), (argv, said)
+    for argv in _with(flag, REQUEST[:2]):
+        code, _, said = _retry(monkeypatch, capsys, entry, *argv)
+        assert code == 1 and NO_RECORD in said, (argv, said)
+    assert len(door.actions) == 0 and len(asked.waits) == 2
+
+
+@ENTRIES
+def test_a_flag_among_the_words_of_pay_is_no_word_of_the_request(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    sent = []
+
+    def paid(method, url, body=None, pay_again=False, **more):
+        sent.append((method, url, body, pay_again))
+        raise payment.PaymentError("stop")
+    for module in (payment, cli):
+        monkeypatch.setattr(module, "paid_request", paid)
+    for argv in _with("--pay-again", REQUEST):
+        assert _run(monkeypatch, capsys, entry, "pay", *argv)[0] == 1
+    assert sent == [(*REQUEST, True)] * 4
+    for argv in [*_with("--again", REQUEST), *_with("--again", REQUEST[:2])]:     # not `pay`'s
+        try:
+            assert _run(monkeypatch, capsys, entry, "pay", *argv)[0] == 1
+        except SystemExit as refused:           # argparse's own refusal
+            assert entry == "cli" and refused.code == 2
+    assert len(sent) == 4
+
+
 # --- a record's path is followed ----------------------------------------------------------------
 
 @ENTRIES
@@ -295,38 +485,7 @@ def test_a_payment_s_open_path_is_followed_by_either_of_its_names(
     assert code == 0 and out["payment"]["recovered"] == "door_kept_copy"
 
 
-# --- the answer's text --------------------------------------------------------------------------
-
-TEXTS = {
-    "no spaces": (b'{"b":[1,2.50],"a":"x"}', '{"b":[1,2.5],"a":"x"}'),
-    "letters and escapes": ('{"a":"é \\u00e9 \\/ 😀"}'.encode(), '{"a":"é é / 😀"}'),
-    "small and large numbers": (b'{"a":3.5e-7,"b":1e21}', '{"a":3.5e-07,"b":1e+21}'),
-    "text": (b"Hello, world", "Hello, world"),
-}
-
-
-@pytest.mark.parametrize("text", TEXTS)
-def test_an_answer_given_again_has_the_same_text(door, monkeypatch, capsys, text):  # noqa: F811
-    sent, form = TEXTS[text]
-    door.paid.append(answer(200, sent))
-    code, first, _ = _run(monkeypatch, capsys, "helpers", *PAY)
-    assert code == 0 and first["body"] == form
-    try:
-        kept = json.loads(sent)
-    except ValueError:
-        kept = sent.decode()
-    door.status.append(answer(200, dict(SERVED, answer={"status": 200, "body": kept})))
-    code, again, _ = _retry(monkeypatch, capsys, "helpers", *REQUEST)
-    assert code == 0 and again["body"] == first["body"]
-
-
-@pytest.mark.parametrize("sent", ['{"a": 1, "a": 2}', '{"a": 0.12345678901234567890123}',
-                                  '{"a": 1e999}', '{"a": NaN}', "", "{"])
-def test_a_text_that_one_form_would_change_is_given_as_it_came(sent):
-    response = requests.Response()
-    response._content, response.encoding = sent.encode(), "utf-8"
-    assert channels.body_text(response) == sent
-
+# --- the wallet's list ---------------------------------------------------------------------------
 
 def test_an_all_zero_txid_names_no_action():
     assert metanet._named({"txid": "0" * 64, "reference": "r"}) == "r"
