@@ -18,12 +18,13 @@ import sys
 import pytest
 import requests
 
+from conftest import KEY_A, SERVER_KEY
 from lib import payment
 from lib.channels import _write as WRITE
 from test_action_and_kept_copy import (ACTION, LATE, SECOND, _execute, _files,
                                        asked)  # noqa: F401  (the fixture)
 from test_every_ending import _main
-from test_found_by_its_request import REQUEST, _asks_about, _buy
+from test_found_by_its_request import OTHER, REQUEST, _asks_about, _buy
 from test_paid_upload_unfinished import ENTRIES, _closed_path, _paid, _run, storage  # noqa: F401
 from test_payment_status import KEPT, TXID, answer, door  # noqa: F401  (the fixture)
 from test_payment_status_fold import _refusing_wallet
@@ -73,6 +74,133 @@ def test_a_record_that_does_not_say_when_is_said_to_be_so(
     code, out, said = _retry(monkeypatch, capsys, entry, *REQUEST)
     assert code == 0 and not {"paid_at", "paid_ago"} & set(out["payment"])
     assert UNKNOWN in out["payment"]["message"] and "T" + UNKNOWN in said
+
+
+# Every member of a record 1.1.4 wrote: its own id and the time it was made are not among
+# them.
+MEMBERS_114 = ("txid", "payment", "url", "method", "identity_key", "expires_at", "headers",
+               "body", "body_sha256")
+
+
+def _of_114(door, monkeypatch, capsys, **more):  # noqa: F811
+    """An open record of REQUEST, paid at 1060, in the form 1.1.4 wrote: (path, the record as
+    this version wrote it)."""
+    door.now[0] = 1060
+    door.manifest = {}
+    door.paid.extend([requests.ConnectionError("lost")] * 10)
+    assert _run(monkeypatch, capsys, "helpers", *PAY)[0] == 1
+    [path] = payment.PENDING_DIR.glob("*.json")
+    record = json.loads(path.read_text())
+    path.write_text(json.dumps({**{key: record[key] for key in MEMBERS_114},
+                                "expires_at": 1060 + LATER + 300, **more}))
+    door.now[0] = 1060 + LATER
+    door.manifest = {"capabilities": {"paymentStatus": "/payments/{txid}"}}
+    door.paid.clear()
+    return path, record
+
+
+def _undated(out, said):
+    assert not {"paid_at", "paid_ago"} & set(out["payment"])
+    assert out["payment"]["message"].startswith("T" + UNKNOWN + ". ")
+    assert [line for line in said.splitlines() if line == "T" + UNKNOWN + "."], said
+
+
+@ENTRIES
+@pytest.mark.parametrize("asked_by", ["pay", "retry-payment", "its path"])
+def test_a_record_of_1_1_4_is_an_earlier_payment_s_at_a_time_not_recorded(
+        door, monkeypatch, capsys, entry, asked_by):  # noqa: F811
+    path, _ = _of_114(door, monkeypatch, capsys)
+    door.paid.append(answer(200, KEPT))
+    code, out, said = _run(monkeypatch, capsys, entry, *{
+        "pay": PAY, "retry-payment": ["retry-payment", *REQUEST],
+        "its path": ["retry-payment", str(path)]}[asked_by])
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1, said
+    _undated(out, said)
+    _asks_about(door, monkeypatch, TXID, KEPT)          # closed now, and asked for once more
+    code, out, said = _retry(monkeypatch, capsys, entry, str(_closed_path()))
+    assert code == 0 and out["payment"]["txid"] == TXID
+    _undated(out, said)
+
+
+@ENTRIES
+@pytest.mark.parametrize("answered", ["presented again", "the door asked"])
+def test_an_older_record_s_answer_never_has_a_newer_record_s_time(
+        door, monkeypatch, capsys, entry, answered):  # noqa: F811
+    """Two records of one request: `pay` passes over the newer, and the older one, in 1.1.4's
+    form, gets its answer.  A door is asked only about a record that names its key."""
+    path, record = _of_114(door, monkeypatch, capsys, **({} if answered == "presented again" else {
+        "state": "replayed-unconfirmed", "sends": 1, "server_identity_key": SERVER_KEY}))
+    path.with_name(f"{SECOND}.json").write_text(json.dumps(
+        {**record, "request_id": "9f" * 16, "txid": SECOND, "created_at": 2060,
+         "bought_again_at": 2070}))
+    if answered == "presented again":
+        door.paid.append(answer(200, KEPT))
+    else:
+        _asks_about(door, monkeypatch, TXID, KEPT)
+    code, out, said = _run(monkeypatch, capsys, entry, *PAY)
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1, said
+    _undated(out, said)
+
+
+@ENTRIES
+@pytest.mark.parametrize("given", ["the request", "the record's path"])
+def test_the_older_of_two_requests_has_its_own_time(
+        door, monkeypatch, capsys, entry, given):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)            # at 1060
+    door.now[0] += 3600
+    _buy(door, monkeypatch, capsys, OTHER, SECOND, KEPT)
+    door.now[0] = 1060 + LATER
+    _asks_about(door, monkeypatch, TXID, KEPT)
+    code, out, said = _retry(monkeypatch, capsys, entry, *(
+        REQUEST if given == "the request" else [str(_closed_path())]))
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 2
+    _dated(out, said)
+
+
+# What a record can hold where its time should be: none of them is a time.
+NO_TIMES = {"true": True, "false": False, "NaN": float("nan"), "Infinity": float("inf"),
+            "-Infinity": float("-inf"), "1e30": 1e30, "-1e30": -1e30, "a long number": 10 ** 400,
+            "past the year 9999": 1e12, "text": "1060", "a list": [1060], "null": None}
+NOT_A_TIME = pytest.mark.parametrize("made", NO_TIMES.values(), ids=NO_TIMES)
+
+
+@NOT_A_TIME
+def test_what_is_no_time_is_said_not_to_be_recorded(made):
+    assert payment.paid_when({"created_at": made}) == ({}, "at a time not recorded")
+    assert payment._at(made) == "at a time not recorded"
+
+
+@ENTRIES
+@NOT_A_TIME
+@pytest.mark.parametrize("of", ["a payment", "an upload", "an action"])
+def test_a_record_whose_time_is_none_is_given_all_the_same(
+        asked, door, storage, monkeypatch, capsys, entry, made, of):  # noqa: F811
+    if of == "a payment":
+        monkeypatch.setattr("test_payment_status.URL", REQUEST[1])
+        asked.how = {"txid": TXID, "tx": [1, 2, 3]}
+        _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+        _asks_about(door, monkeypatch, TXID, KEPT)
+        path, command = _closed_path(), ["retry-payment", *REQUEST]
+    elif of == "an upload":
+        asked.how = {"txid": TXID, "tx": [1, 2, 3]}
+        door.paid.append(_paid())
+        assert _run(monkeypatch, capsys, entry, *storage.argv)[0] == 0
+        path = _closed_path()
+        command = ["retry-upload", str(path)]
+    else:
+        assert _execute(monkeypatch, capsys)[0] == 0
+        [path] = _files("closed")
+        command = ["retry-payment", json.dumps(ACTION)]
+    path.write_text(json.dumps({**json.loads(path.read_text()), "created_at": made}))
+    code, out, said = _run(monkeypatch, capsys, entry, *command)
+    if of == "an action":
+        assert code == 1 and out["action"] == {"txid": TXID}
+        assert "asked your wallet for this action at a time not recorded" in said
+        return
+    assert code == 0, said
+    given = out["payment"] if of == "a payment" else out
+    assert not {"paid_at", "paid_ago"} & set(given)
+    assert given["message"].startswith("T" + UNKNOWN + ". ") and "1970-01-01T00:00" not in said
 
 
 @ENTRIES
@@ -158,6 +286,8 @@ def test_an_upload_s_result_given_later_says_when_it_was_paid_for(
     assert code == 0 and len(door.actions) == 1, said
     assert (out["paid_at"], out["paid_ago"]) == (PAID_AT, AGO)
     assert out["message"].startswith("T" + CLAUSE) and out["message"].count(CLAUSE) == 1
+    assert said.count(CLAUSE) == 2              # in the result on stdout, and once on stderr
+    assert len([line for line in said.splitlines() if line == f"T{CLAUSE}."]) == 1, said
 
 
 # --- an action ------------------------------------------------------------------------------------
@@ -182,6 +312,31 @@ def test_an_action_s_report_says_when_the_wallet_was_asked(
         assert out["action"] == {"txid": TXID if ends == "sent" else None,
                                  "paid_at": PAID_AT, "paid_ago": AGO}
         assert f"asked your wallet for this action at {PAID_AT}, {AGO} ago" in said
+
+
+@ENTRIES
+@pytest.mark.parametrize("ends", ["no answer", "killed"])
+def test_an_action_s_txid_is_its_own_request_s(
+        asked, door, monkeypatch, capsys, entry, ends):  # noqa: F811
+    """Sent once; asked for again on the user's word, with nothing known of that request: its
+    report names no txid as its own, and the first one's as an earlier request's."""
+    door.now[0] = 1000
+    assert _execute(monkeypatch, capsys)[0] == 0
+    door.now[0] = 1060
+    asked.how = LATE if ends == "no answer" else SystemExit(9)
+    assert _execute(monkeypatch, capsys, ACTION, "--again")[0] != 0
+    door.now[0] = 1060 + LATER
+    asks = [("retry-payment", json.dumps(ACTION)), ("retry-payment", str(_files("pending")[0]))]
+    if entry == "helpers":
+        asks.append(("execute-action", json.dumps(ACTION)))
+    for argv in asks:
+        code, out, said = _run(monkeypatch, capsys, entry, *argv)
+        assert code == 1 and len(asked.waits) == 2
+        assert out["action"] == {"txid": None, "paid_at": PAID_AT, "paid_ago": AGO}
+        assert f"asked your wallet for this action at {PAID_AT}, {AGO} ago" in said
+        assert "MAY STILL BE SENT" in said
+        assert f"Your wallet named txid {TXID} for an earlier request of this action." in said
+        assert f"has named txid {TXID} for this action" not in said
 
 
 # --- a run that pays ------------------------------------------------------------------------------
@@ -268,6 +423,23 @@ def test_a_run_that_has_not_written_its_record_is_seen(
     assert code == 0 and out["payment"]["txid"] == txid
     if ends == "dies":
         _dated(out, said)
+
+
+@ENTRIES
+def test_a_request_s_lock_is_tried_once_and_not_waited_for(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    method, url, body = REQUEST
+    lock = payment._request_lock(KEY_A, payment.request_key(
+        method, url, payment.request_digest(body)))
+    tries, real = [], payment._RecordLock._try
+    with lock as held:
+        assert held
+        monkeypatch.setattr(payment._RecordLock, "_try",
+                            lambda self: tries.append(self.path.name) or real(self))
+        code, _, said = _retry(monkeypatch, capsys, entry, *REQUEST)
+    assert code == 1 and "Let that run finish." in said
+    assert tries == [lock.path.name]
 
 
 @ENTRIES

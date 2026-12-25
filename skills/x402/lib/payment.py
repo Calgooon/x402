@@ -1095,7 +1095,9 @@ def open_records_notice(method: str | None = None, url: str | None = None, body=
 
 
 def _state(response, record: dict, path: Path, message: str) -> None:
-    """Attach the payment's state to a returned response, for the caller."""
+    """Attach the payment's state to a returned response, for the caller, and the record it
+    is of: the one whose time the answer says (``_dated``)."""
+    response.payment_record = record
     response.payment_state = {
         "txid": record.get("txid"), "state": record.get("state", "presented"),
         "record": str(path), "message": str(message),
@@ -1428,21 +1430,22 @@ def _ending(entry):
             if isinstance(stop, PaymentError):
                 _carry(stop, _ENDING_RECORD[0])
             raise
-        _dated(response, _ENDING_RECORD[0])
+        _dated(response)
         _carry(response, _ENDING_RECORD[0])
         return response
     return run
 
 
-def _dated(response, record: dict | None) -> None:
+def _dated(response) -> None:
     """An answer to a payment an earlier run made says when: ``paid_at`` and ``paid_ago`` in
-    the payment's outcome object, and the words first in its message and on one line."""
-    state = getattr(response, "payment_state", None)
-    if (_PAID_HERE[0] or record is None or not isinstance(state, dict)
+    the payment's outcome object, and the words first in its message and on one line.  The
+    time is that of the record the object names (``_state``)."""
+    record = getattr(response, "payment_record", None)
+    if (_PAID_HERE[0] or record is None
             or hasattr(response, "paid_when")):         # said by the retry this run made
         return
     response.paid_when = fields, at = paid_when(record)
-    said = words(HELPER, "earlier_payment", at)
+    said, state = words(HELPER, "earlier_payment", at), response.payment_state
     state.update(fields, message=str(fmt("{}. {}", said, own(state["message"]))))
     say("{}.", said)
 
@@ -3007,10 +3010,21 @@ def _clock(expires_at: float, now: float) -> str:
     return CLOCK_GRACE if now - expires_at < SHEET_GRACE else CLOCK_LATER
 
 
+def _utc(seconds, form: str = "%Y-%m-%d %H:%M:%S UTC") -> own | None:
+    """``seconds`` since 1970 as a UTC time.  None for what is no time, whatever a record
+    holds: a JSON true is no number, and a year has four digits."""
+    if type(seconds) not in (int, float):
+        return None
+    try:
+        utc = time.gmtime(seconds)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return own(time.strftime(form, utc)) if 1000 <= utc.tm_year <= 9999 else None
+
+
 def _at(seconds) -> str:
-    if isinstance(seconds, (int, float)):
-        return fmt("at {}", _when(seconds))
-    return fmt("at a time not recorded")
+    at = _utc(seconds)
+    return fmt("at {}", at) if at else fmt("at a time not recorded")
 
 
 def paid_when(record: dict) -> tuple[dict, own]:
@@ -3018,9 +3032,10 @@ def paid_when(record: dict) -> tuple[dict, own]:
     the fields ``paid_at`` (UTC) and ``paid_ago`` (by this machine's clock), and the words.
     A record that does not say has no field; a clock set back since then, no ``paid_ago``."""
     made = record.get("created_at")
-    if not isinstance(made, (int, float)):
-        return {}, _at(made)
-    at, passed = own(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(made))), time.time() - made
+    at = _utc(made, "%Y-%m-%dT%H:%M:%SZ")
+    if at is None:
+        return {}, _at(None)
+    passed = time.time() - made
     if passed < 0:
         return {"paid_at": at}, fmt("at {}", at)
     ago = _ago(int(passed))
@@ -3252,6 +3267,10 @@ MONEY_CLAUSES = {
         "action_not_asked": lambda h, x: "this run did not ask your wallet",
         # x is the txid, the only one named.
         "action_named": lambda h, x: fmt("your wallet has named txid {} for this action", own(x)),
+        # x is the txids: those a record holds of the requests before its own.
+        "action_named_before": lambda h, x: (fmt("your wallet named txid {} for an earlier "
+                                                 "request of this action",
+                                                 joined(" and ", map(own, x)))),
         # x is the txids: of several named, which are this action's is the wallet's to say.
         "action_named_some": lambda h, x: (fmt("your wallet's answers have named txid {}",
                                                joined(" and ", map(own, x)))),
