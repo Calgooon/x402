@@ -3365,11 +3365,17 @@ MONEY_CLAUSES = {
         "mark_misplaced": lambda h, x: ("pay takes -- after the method and the address, and one "
                                         "word after it, the body (pay POST <url> -- '-5'): this "
                                         "run made no request"),
-        # x is (the command, the word past its last place, as it was given, the words the
-        # command has a place for, a flag of its own).
+        # x is (the command, the word past its last place, as it was given).
         "no_place": lambda h, x: (fmt("{} has no place for the word {}: this run made no "
                                       "request. {} takes {}; a flag begins with two dashes, as {}",
-                                      x[0], x[1], x[0], x[2], x[3])),
+                                      x[0], x[1], x[0],
+                                      own("a file, a server and a number of minutes"
+                                          if x[0] == "upload" else
+                                          "an action's JSON, quoted as one word"
+                                          if x[0] == "execute-action" else
+                                          "a method, an address and one body, quoted as one word"),
+                                      own("--again" if x[0] == "execute-action"
+                                          else "--max-sats N"))),
         "cap_on_action": lambda h, x: ("execute-action takes no --max-sats: what an action costs "
                                        "is for your wallet to show, and this run did not ask it"),
         "no_header": lambda h, x: (fmt("a {} request cannot carry a multipart payment and the door"
@@ -3802,13 +3808,10 @@ NOT_AGAIN = "pay takes no --again: to buy this request again on purpose, give --
 # one for every run; of the two the lower holds, and with neither there is none.
 MAX_SATS_FLAG = "--max-sats"
 MAX_SATS_ENV = "X402_MAX_SATS"
-# The words each command that asks the wallet to spend has a place for, its flags apart:
-# (how many, what they are, a flag of its own).
-PLACES = {"pay": (3, own("a method, an address and one body, quoted as one word"),
-                  own(MAX_SATS_FLAG + " N")),
-          "upload": (3, own("a file, a server and a number of minutes"),
-                     own(MAX_SATS_FLAG + " N")),
-          "execute-action": (1, own("an action's JSON, quoted as one word"), own("--again"))}
+# How many words each command that asks the wallet to spend has a place for, its flags
+# apart: `pay` a method, an address and a body, `upload` a file, a server and its minutes,
+# `execute-action` its action.
+PLACES = {"pay": 3, "upload": 3, "execute-action": 1}
 
 
 class UsageError(PaymentError):
@@ -3886,10 +3889,9 @@ def known_words(command: str, args: list, public_base: str | None = None,
 def placed(command: str, args: list) -> None:
     """Refuse a word ``command`` has no place for: the first of ``args`` (its words, its
     flags taken out) past its last place (``PLACES``).  Read before any request."""
-    places, taken, flag = PLACES[command]
-    if len(args) > places:
+    if len(args) > PLACES[command]:
         raise UsageError(fmt("{}.", words(HELPER, "no_place", (
-            own(command), args[places], taken, flag), cap=False)))
+            own(command), args[PLACES[command]]), cap=False)))
 
 
 class Cap(int):
