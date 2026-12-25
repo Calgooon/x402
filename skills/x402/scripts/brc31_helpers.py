@@ -14,7 +14,8 @@ Usage:
                                                    Auth + payment request; resumes an open
                                                    record of the same request instead of paying;
                                                    --max-sats N stops before paying when the
-                                                   price quoted is above N satoshis
+                                                   price quoted is above N satoshis; a body that
+                                                   begins with a dash goes last, after --
   brc31_helpers.py retry-payment <METHOD> <url> [body] | <json> | <saved-file>
                                  [--sign-multipart off|on|auto | --sign-multipart-whole]
                                                    Find the record of that request, or action, and
@@ -57,8 +58,9 @@ require_requests()
 import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
-from lib.payment import (NOT_AGAIN, cap_words, handing_over, import_refund, known_words,
-                         paid_request, record_for, request_args, retry_payment, spending_cap)
+from lib.payment import (BODY_MARK, NOT_AGAIN, cap_words, handing_over, import_refund,
+                         known_words, marked_body, paid_request, record_for, request_args,
+                         retry_payment, spending_cap)
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
@@ -91,14 +93,14 @@ def discover(manifest_url):
 
 def _pay_args():
     """(method, url, body, pay_again, the cap on its price) from pay's arguments."""
-    rest = sys.argv[2:]
+    rest, after = marked_body(sys.argv[2:])     # flags stand before --, the body after it
     if "--again" in rest:                       # execute-action's: no word of a request
         _stopped({"error": "UsageError", "message": own(NOT_AGAIN)})
     rest, cap = _capped(rest)
     pay_again = "--pay-again" in rest
     rest = [a for a in rest if a != "--pay-again"]
-    known_words("pay", rest)
-    return (*request_args(rest), pay_again, cap)
+    known_words("pay", rest, after=after)
+    return (*request_args(rest + (after or [])), pay_again, cap)
 
 
 def _capped(rest):
@@ -177,7 +179,7 @@ def main():
             # The multipart signing form is read at retry time: the
             # X402_SIGN_MULTIPART_BOUNDARY switch, --sign-multipart off|on|auto,
             # or --sign-multipart-whole (the same as --sign-multipart on).
-            rest = sys.argv[2:]
+            rest, after = marked_body(sys.argv[2:])
             form = None
             for i, a in enumerate(rest):
                 if a.startswith("--sign-multipart="):
@@ -193,7 +195,7 @@ def main():
                     break
             args = [a for a in rest if a != "--sign-multipart-whole"]
             whole = True if len(args) < len(rest) else None
-            path = record_for(args)
+            path = record_for(args if after is None else [*args, BODY_MARK, *after])
             if form is not None:
                 resp = retry_payment(path, signing=form)
             else:

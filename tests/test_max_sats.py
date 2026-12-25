@@ -9,6 +9,9 @@ no record.  A quote at the cap or below it is paid, and the run prints what a ru
 prints.  A run that goes on from an earlier record makes no new payment request, so no cap
 applies to it, and it says so.  `execute-action` takes no cap.
 
+A word that begins with a dash is a flag the command knows, or the run is refused before any
+request: `pay`'s body that begins with one is the one word after ``--``, sent as it stands.
+
 The same faked door and wallet as tests/test_payment_status.py.  No socket is reached.
 """
 from __future__ import annotations
@@ -23,6 +26,7 @@ import requests
 from conftest import KEY_A
 from lib import payment
 from lib import session as session_mod
+from lib.channels import fmt, own
 from lib.headers import filter_signable_headers
 from lib.serialize import serialize_response
 from test_action_and_kept_copy import ACTION, SECOND, _files, asked  # noqa: F401  (the fixture)
@@ -318,23 +322,30 @@ def test_the_flag_with_no_number_after_it_is_refused(
     assert "--max-sats" in out + err and _records() == []
 
 
-# --- a word that looks like a flag and is none the command knows ----------------------------------
+# --- a word that begins with a dash ---------------------------------------------------------------
 
 # Words beside the flag's own spelling, each with a number.
 NEAR = ["--max-sat {}", "--max {}", "--max_sats {}", "--maxsats {}", "--MAX-SATS {}",
         "-max-sats {}", "--max-sats:{}", "--max-sats{}", "--max-satoshis {}", "--max-sat={}",
         "\u2013max-sats {}", "\u2014max-sats {}", "\u2212\u2212max-sats={}", "\u2014max-sats={}"]
-TAKES = {"pay": "pay takes --pay-again and --max-sats N (or --max-sats=N)",
+TAKES = {"pay": "pay takes --pay-again and --max-sats N (or --max-sats=N). A body that begins "
+                "with a dash goes after --: pay POST <url> -- '-5'",
          "upload": "upload takes --pay-again, --max-sats N (or --max-sats=N) and "
                    "--public-base URL"}
+MARK = ("pay takes -- after the method and the address, and one word after it, the body "
+        "(pay POST <url> -- '-5'): this run made no request.")
 
 
-def _unknown(code, out, err, entry, command, word):
-    told = f'{command} knows no flag "{word}": this run made no request. {TAKES[command]}.'
+def _told(code, out, err, entry, told):
     if entry == "helpers":
         assert code == 1 and json.loads(out) == {"error": "UsageError", "message": told}
     else:
         assert code == 2 and out == "" and err.splitlines() == ["Error: " + told]
+
+
+def _unknown(code, out, err, entry, command, word):
+    _told(code, out, err, entry, fmt("{} knows no flag {}: this run made no request. {}.",
+                                     own(command), word, own(TAKES[command])))
 
 
 @ENTRIES
@@ -374,8 +385,8 @@ def test_upload_refuses_a_flag_it_does_not_know_before_any_request(
                                   "--max-sats 4"])
 def test_every_other_word_that_begins_with_a_dash_is_refused_after_the_command_s_words(
         door, net, storage, monkeypatch, capsys, entry, command, word):  # noqa: F811
-    if word == "--" and entry == "cli":
-        pytest.skip("argparse's own mark: the words after it are no flags")
+    if word == "--" and (command == "pay" or entry == "cli"):
+        pytest.skip("pay's mark for its body, held below; and argparse's own")
     argv = PAY if command == "pay" else storage.argv
     _unknown(*_channels(monkeypatch, capsys, entry, *argv, word), entry, command, word)
     assert door.requests == [] and net.wallet_calls == [] and _records() == []
@@ -397,33 +408,127 @@ def test_a_flag_in_the_place_of_the_public_base_is_refused(
     assert door.requests == [] and net.wallet_calls == [] and _records() == []
 
 
-# A plain-text body may begin with a dash: in the body's place, the last of `pay`'s words.
-BODIES = ["- one item\n- two items", "\u2014 said the cat", "-5", "-", "\u2014Maxine said so",
-          "--- a/file\n+++ b/file"]
+@pytest.mark.parametrize("argv", [["pay", "POST", "name/paid", "--pay"],
+                                  ["pay", "POST", "name/paid", "--max-sat", "4"],
+                                  ["upload", "file", "--max-sat", "4"],
+                                  ["upload", "file", "--public-b", "https://files.example.test"]])
+def test_the_parser_reads_a_flag_by_its_whole_name(argv, capsys):
+    import cli
+    with pytest.raises(SystemExit) as refused:
+        cli.build_parser().parse_args(argv)
+    assert refused.value.code == 2
+
+
+# --- pay's body: a word that begins with a dash is one only after `--` ----------------------------
+
+# Alone where a body would stand: a flag written wrongly, a word pasted with a long dash, a
+# flag and its number quoted as one word, and text that begins with a dash.
+DASHED = ["--mx-sats=100", "--cap=100", "--budget=100", "--dry-run", "--help", "--pay-agian",
+          "--pay", "\u2014cap=100", "\u2014pay-again", "\u2013\u2013max-sats=100", "-m100",
+          "--cap 100", "-5", "-hello", "-", "---", "- one item\n- two items",
+          "\u2014 said the cat", "\u2014Maxine said so", "--- a/file\n+++ b/file",
+          "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----", " -5", "\t- an item"]
+
+
+def _bodies(monkeypatch) -> list:
+    """Every body a door is sent, as it came."""
+    seen, ask = [], requests.request
+
+    def request(method, url, headers, data, timeout, **options):
+        seen.append(data)
+        return ask(method, url, headers, data, timeout, **options)
+    monkeypatch.setattr(requests, "request", request)
+    return seen
 
 
 @ENTRIES
-@pytest.mark.parametrize("body", BODIES)
-@pytest.mark.parametrize("cap", [[], ["--max-sats", "5"]], ids=["no cap", "a cap"])
-def test_a_body_that_begins_with_a_dash_is_a_body(
-        door, monkeypatch, capsys, entry, body, cap):  # noqa: F811
+@pytest.mark.parametrize("word", DASHED)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_word_that_begins_with_a_dash_is_never_the_body_where_it_stands(
+        door, net, monkeypatch, capsys, entry, word, method):  # noqa: F811
+    _quotes(door, monkeypatch, 500)
     door.paid.append(answer(200, KEPT))
-    code, out, _ = _run(monkeypatch, capsys, entry, "pay", *cap, "POST", URL, body)
+    if entry == "cli" and word == "--help":             # the parser's own flag: its usage
+        with pytest.raises(SystemExit) as helped:
+            _channels(monkeypatch, capsys, entry, "pay", method, URL, word)
+        assert helped.value.code == 0 and "usage:" in capsys.readouterr().out
+    else:
+        _unknown(*_channels(monkeypatch, capsys, entry, "pay", method, URL, word),
+                 entry, "pay", word)
+    assert door.requests == [] and net.wallet_calls == [] and net.gets == []
+    assert door.actions == [] and _records() == []
+
+
+@ENTRIES
+@pytest.mark.parametrize("word", [*DASHED, "--max-sats=1", "--max-sats", "--pay-again",
+                                  "--again", "--", "-h"])
+def test_the_word_after_two_dashes_is_the_body_as_it_stands(
+        door, monkeypatch, capsys, entry, word):  # noqa: F811
+    sent = _bodies(monkeypatch)
+    door.paid.append(answer(200, KEPT))
+    code, out, said = _run(monkeypatch, capsys, entry, "pay", "POST", URL, "--", word)
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1
+    assert sent == [b"-5" if word == " -5" else word.encode()] * 2    # JSON goes compact
+    assert "cap of" not in said
+    [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
+    key = payment.request_key("POST", URL, payment.request_digest(word))
+    assert payment._is_of(json.loads(path.read_text()), key, KEY_A)
+
+
+@ENTRIES
+def test_a_cap_before_two_dashes_is_in_force_and_one_after_them_is_the_body(
+        door, net, monkeypatch, capsys, entry):  # noqa: F811
+    code, out, said = _run(monkeypatch, capsys, entry, "pay", "POST", "--max-sats", "4", URL,
+                           "--", "--max-sats=100")
+    assert code == 1 and (out["quoted_sats"], out["max_sats"]) == (5, 4) and line(5, 4) in said
+    assert _spent(door, net) == [] and _records() == []
+    door.quotes = 1
+    door.paid.append(answer(200, KEPT))
+    code, out, _ = _run(monkeypatch, capsys, entry, "pay", "--pay-again", "POST", URL,
+                        "--max-sats=5", "--", "--max-sats=4")
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1
+
+
+@ENTRIES
+@pytest.mark.parametrize("words", [
+    ["POST", URL, "--"], ["POST", URL, "--", "-5", "-6"], ["POST", URL, "--", "--cap", "100"],
+    ["POST", URL, BODY, "--", "-5"], ["POST", "--", URL], ["POST", "--", URL, "-5"],
+    ["--", "POST", URL, "-5"], ["--max-sats", "100", "POST", URL, "--", "-5", "--pay-again"]],
+    ids=lambda words: " ".join("URL" if word == URL else "BODY" if word == BODY else word
+                               for word in words))
+def test_two_dashes_take_one_word_after_them_and_the_method_and_address_before(
+        door, net, monkeypatch, capsys, entry, words):  # noqa: F811
+    _quotes(door, monkeypatch, 500)
+    door.paid.append(answer(200, KEPT))
+    _told(*_channels(monkeypatch, capsys, entry, "pay", *words), entry, MARK)
+    assert door.requests == [] and net.wallet_calls == [] and net.gets == []
+    assert door.actions == [] and _records() == []
+
+
+@ENTRIES
+@pytest.mark.parametrize("body", [BODY, "[-5]", '"-5"', "5", " hello", ' {"input": -5}', "",
+                                  "hello - there", "a-b", "+5", "max-sats 100"])
+def test_a_body_that_begins_with_no_dash_stands_where_it_always_has(
+        door, monkeypatch, capsys, entry, body):  # noqa: F811
+    door.paid.append(answer(200, KEPT))
+    code, out, _ = _run(monkeypatch, capsys, entry, "pay", "POST", URL, body)
     assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1
     [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
     key = payment.request_key("POST", URL, payment.request_digest(body))
     assert payment._is_of(json.loads(path.read_text()), key, KEY_A)
 
 
-def test_the_script_sends_a_one_word_body_and_cli_takes_it_after_two_dashes(
-        door, monkeypatch, capsys):  # noqa: F811
-    for entry, words in (("helpers", ["-hello"]), ("cli", ["--", "-hello"])):
-        door.paid.append(answer(200, KEPT))
-        door.quotes = 1
-        door.txids = [TXID if entry == "helpers" else SECOND]
-        code, out, _ = _run(monkeypatch, capsys, entry, "pay", "POST", URL, *words)
-        assert code == 0 and out["payment"]["txid"] in (TXID, SECOND)
-    assert len(door.actions) == 2
+@ENTRIES
+@pytest.mark.parametrize("body", ["-5", "--pay-again", "--max-sats=1"])
+def test_retry_payment_finds_the_record_by_the_words_pay_was_given(
+        door, monkeypatch, capsys, entry, body):  # noqa: F811
+    door.now[0] = 1060
+    door.manifest = {}
+    door.paid.extend([requests.ConnectionError("lost")] * 10)
+    assert _run(monkeypatch, capsys, entry, "pay", "POST", URL, "--", body)[0] == 1
+    door.paid[:] = [answer(200, KEPT)]
+    code, out, _ = _run(monkeypatch, capsys, entry, "retry-payment", "POST", URL, "--", body)
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1
 
 
 @ENTRIES
@@ -435,6 +540,16 @@ def test_a_file_whose_name_begins_with_a_dash_is_a_file(
     code, out, _ = _run(monkeypatch, capsys, entry, "upload", "\u2014notes.txt",
                         *storage.argv[2:], "--max-sats", "5")
     assert code == 0 and out["amountSats"] == 5 and len(storage.puts) == 1
+
+
+@ENTRIES
+@pytest.mark.parametrize("minutes", ["-5", " -5 "])
+def test_an_upload_s_minutes_are_a_whole_number_with_a_dash_or_none(
+        door, storage, monkeypatch, capsys, entry, minutes):  # noqa: F811
+    door.paid.append(_paid())
+    code, out, _ = _run(monkeypatch, capsys, entry, *storage.argv[:3], minutes)
+    assert code == 0 and out["amountSats"] == 5 and len(storage.puts) == 1
+    assert out["retentionMinutes"] == -5
 
 
 # --- upload ---------------------------------------------------------------------------------------
