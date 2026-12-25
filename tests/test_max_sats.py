@@ -1,16 +1,18 @@
-"""1.1.15: a caller can cap what one call may cost.
+"""A caller can cap what one call may cost.
 
 `pay` and `upload` take ``--max-sats <N>``, a whole number of satoshis, 1 or more, anywhere
-among their words; ``X402_MAX_SATS`` is the same cap for a run that gives no flag, and the
-flag wins.  The cap is held against the quote this run reads, where it reads it
-(``payment._quote_and_pay``): a quote above it stops the run before the wallet is asked to
-pay, in one line that says the price and the cap, with both as numbers on stdout, and leaves
-no record.  A quote at the cap or below it is paid, and the run prints what a run with no cap
-prints.  A run that goes on from an earlier record makes no new payment request, so no cap
-applies to it, and it says so.  `execute-action` takes no cap.
+among their words; ``X402_MAX_SATS`` is a cap for every run of its environment.  Both are
+read, and of two caps the lower holds.  The cap is held against the quote this run reads,
+where it reads it (``payment._quote_and_pay``): a quote above it stops the run before the
+wallet is asked to pay, in one line that says the price, the cap and which of the two it is,
+with the price and the cap as numbers on stdout, and leaves no record.  A quote at the cap or
+below it is paid, and the run prints what a run with no cap prints.  A run that goes on from
+an earlier record makes no new payment request, so no cap applies to it, and it says so.
+`execute-action` takes no cap.
 
 A word that begins with a dash is a flag the command knows, or the run is refused before any
 request: `pay`'s body that begins with one is the one word after ``--``, sent as it stands.
+A word past the last place a command has is refused the same way, by name.
 
 The same faked door and wallet as tests/test_payment_status.py.  No socket is reached.
 """
@@ -40,11 +42,26 @@ HOST = "service.example.test"
 PRICE = "x-bsv-payment-satoshis-required"
 
 
+FLAG, ENVIRONMENT = "--max-sats", "X402_MAX_SATS"
+STOPPED = ("{} quoted {} sats for this call, above the cap of {} sats ({}): this run did not ask "
+           "your wallet to pay, paid nothing and made no payment request. ")
+
+
 def line(quoted: int, cap: int) -> str:
-    return (f"{HOST} quoted {quoted} sats for this call, above the cap of {cap} sats: this run "
-            "did not ask your wallet to pay, paid nothing and made no payment request. To pay "
+    """The stop when the flag's cap held and the environment holds none below the price."""
+    return (STOPPED.format(HOST, quoted, cap, FLAG) + "To pay "
             f"this price, give --max-sats {quoted} or more; with no --max-sats and no "
             "X402_MAX_SATS there is no cap.")
+
+
+def line_of_the_environment(quoted: int, cap: int, held: str = ENVIRONMENT,
+                            both: bool = False) -> str:
+    """The stop when the environment's cap is below the price (``both``: the flag's too);
+    ``held`` is the lower of the two, the one the line names."""
+    who = "each of --max-sats and X402_MAX_SATS" if both else "X402_MAX_SATS"
+    return (STOPPED.format(HOST, quoted, cap, held) + "X402_MAX_SATS is set in the "
+            "environment, and a higher --max-sats does not raise it: of two caps the lower "
+            f"holds. To pay this price, {who} must be {quoted} or more, or not set.")
 
 
 UNUSED = ("The cap of {} sats is for a new payment request: this run goes on from an earlier "
@@ -260,21 +277,95 @@ def test_the_environment_s_cap_holds_for_a_run_with_no_flag(
     monkeypatch.setenv("X402_MAX_SATS", "4")
     code, out, said = _run(monkeypatch, capsys, entry, *PAY)
     assert code == 1 and (out["quoted_sats"], out["max_sats"]) == (5, 4)
-    assert line(5, 4) in said and _spent(door, net) == [] and _records() == []
+    assert line_of_the_environment(5, 4) in said
+    assert _spent(door, net) == [] and _records() == []
+
+
+# --- of two caps, the lower holds -----------------------------------------------------------------
+
+COMMANDS = pytest.mark.parametrize("command", ["pay", "upload"])
+
+
+def _priced(request, door, monkeypatch, command, price=100) -> list:  # noqa: F811
+    """The command's words, at a door that quotes ``price`` for it and serves it once paid."""
+    if command == "pay":
+        argv = list(PAY)
+        door.paid.append(answer(200, KEPT))
+    else:
+        argv = list(request.getfixturevalue("storage").argv)
+        door.paid.append(_paid())
+    _quotes(door, monkeypatch, price)
+    return argv
+
+
+# (the flag's cap, the environment's, the line a price of 100 stops with)
+LOWER = {
+    "the environment's, a flag at the price": (
+        100, 50, line_of_the_environment(100, 50)),
+    "the environment's, a flag far above it": (
+        2_100_000_000_000_000, 99, line_of_the_environment(100, 99)),
+    "the flag's, the environment at the price": (50, 100, line(100, 50)),
+    "the flag's, the environment far above it": (99, 2_100_000_000_000_000, line(100, 99)),
+    "the flag's, the environment below the price too": (
+        40, 80, line_of_the_environment(100, 40, FLAG, both=True)),
+    "the environment's, the flag below the price too": (
+        80, 40, line_of_the_environment(100, 40, both=True)),
+    "both the same": (50, 50, line_of_the_environment(100, 50, both=True)),
+}
 
 
 @ENTRIES
-@pytest.mark.parametrize("flag,environment,paid", [("5", "1", True), ("4", "500000", False),
-                                                   ("5", "no number", True)])
-def test_the_flag_wins_over_the_environment(
-        door, net, monkeypatch, capsys, entry, flag, environment, paid):  # noqa: F811
-    monkeypatch.setenv("X402_MAX_SATS", environment)
-    door.paid.append(answer(200, KEPT))
-    code, out, _ = _run(monkeypatch, capsys, entry, *PAY, "--max-sats", flag)
-    if paid:
-        assert code == 0 and len(door.actions) == 1
+@COMMANDS
+@pytest.mark.parametrize("case", LOWER)
+def test_of_two_caps_the_lower_holds_and_the_stop_names_it(
+        request, door, net, monkeypatch, capsys, entry, command, case):  # noqa: F811
+    flag, environment, told = LOWER[case]
+    argv = _priced(request, door, monkeypatch, command)
+    monkeypatch.setenv("X402_MAX_SATS", str(environment))
+    code, out, err = _channels(monkeypatch, capsys, entry, *argv, "--max-sats", str(flag))
+    assert code == 1 and "Paying" not in err
+    assert _spent(door, net) == [] and _records() == []         # createAction: 0 calls
+    assert door.payments_presented() == [] and len(door.requests) == 1
+    numbers = {"quoted_sats": 100, "max_sats": min(flag, environment)}
+    told = ("" if command == "pay" else "/upload stopped: ") + told
+    if entry == "helpers":
+        assert json.loads(out) == {"message": told, **numbers, "error": (
+            "PaymentError" if command == "pay" else "UploadError")}
+        assert "cap of" not in err
     else:
-        assert code == 1 and out["max_sats"] == 4 and _spent(door, net) == []
+        assert json.loads(out) == numbers
+        assert [said for said in err.splitlines() if "cap of" in said] == [
+            "Error: " + ("Payment error: " if command == "pay" else "") + told]
+
+
+@ENTRIES
+@COMMANDS
+@pytest.mark.parametrize("flag,environment", [(100, 100), (100, 500), (500, 100)])
+def test_two_caps_at_the_price_or_above_it_pay_once(
+        request, door, monkeypatch, capsys, entry, command, flag, environment):  # noqa: F811
+    argv = _priced(request, door, monkeypatch, command)
+    monkeypatch.setenv("X402_MAX_SATS", str(environment))
+    code, out, said = _run(monkeypatch, capsys, entry, *argv, "--max-sats", str(flag))
+    assert code == 0 and len(door.actions) == 1 and len(door.payments_presented()) == 1
+    assert door.actions[0]["outputs"][0]["satoshis"] == 100
+    assert "quoted_sats" not in out and "max_sats" not in out and "cap of" not in said
+    # The one line a run that pays says of what it pays, before the wallet is asked.
+    assert said.count(f"Paying 100 sats to {HOST}: the record is ") == 1
+
+
+@ENTRIES
+@COMMANDS
+@pytest.mark.parametrize("price", [1, 2, 100, 2_100_000_000_000_000])
+def test_a_cap_of_1_stops_at_every_price_above_1_satoshi_and_says_the_price(
+        request, door, net, monkeypatch, capsys, entry, command, price):  # noqa: F811
+    argv = _priced(request, door, monkeypatch, command, price)
+    code, out, said = _run(monkeypatch, capsys, entry, *argv, "--max-sats", "1")
+    if price == 1:                                      # at the cap: paid
+        assert code == 0 and door.actions[0]["outputs"][0]["satoshis"] == 1
+    else:
+        assert code == 1 and (out["quoted_sats"], out["max_sats"]) == (price, 1)
+        assert f"{HOST} quoted {price} sats for this call" in said and "Paying" not in said
+        assert _spent(door, net) == [] and _records() == []
 
 
 # --- a cap that is no whole number of 1 or more ---------------------------------------------------
@@ -308,6 +399,23 @@ def test_a_cap_that_is_no_whole_number_of_1_or_more_is_refused_before_any_reques
         argv += ["--max-sats=" + value]
     code, out, err = _channels(monkeypatch, capsys, entry, *argv)
     _refused(code, json.loads(out) if out else {}, err, entry, named, value)
+    assert door.requests == [] and net.wallet_calls == [] and net.gets == []
+    assert _spent(door, net) == [] and _records() == [] and storage.puts == []
+
+
+@ENTRIES
+@COMMANDS
+@pytest.mark.parametrize("flag,environment,named", [
+    ("5", "no number", ENVIRONMENT), ("500000", "0", ENVIRONMENT), ("5", "", ENVIRONMENT),
+    ("no number", "5", FLAG), ("0", "500000", FLAG), ("1.5", "ten", FLAG)])
+def test_each_cap_is_read_and_one_wrongly_written_is_refused_whatever_the_other_holds(
+        door, net, storage, monkeypatch, capsys, entry, command, flag, environment,  # noqa: F811
+        named):
+    argv = ["pay", "POST", "some-agent/paid", BODY] if command == "pay" else list(storage.argv)
+    monkeypatch.setenv("X402_MAX_SATS", environment)
+    code, out, err = _channels(monkeypatch, capsys, entry, *argv, "--max-sats", flag)
+    _refused(code, json.loads(out) if out else {}, err, entry, named,
+             flag if named == FLAG else environment)
     assert door.requests == [] and net.wallet_calls == [] and net.gets == []
     assert _spent(door, net) == [] and _records() == [] and storage.puts == []
 
@@ -406,6 +514,61 @@ def test_a_flag_in_the_place_of_the_public_base_is_refused(
     argv = [*storage.argv, "--public-base", "--max-sat=4"]
     _unknown(*_channels(monkeypatch, capsys, entry, *argv), entry, "upload", "--max-sat=4")
     assert door.requests == [] and net.wallet_calls == [] and _records() == []
+
+
+# --- a word past a command's last place ---------------------------------------------------------
+
+# What a command line leaves past the last place: a flag written with no dashes, a body the
+# shell split in two, a second body.
+STRAY = [["max-sats", "100"], ["max-sats=100"], ["100"], ["pay-again"], ['"more": 1}'],
+         ['{"a": 1}', '{"b": 2}']]
+ITS_WORDS = {"pay": "pay takes a method, an address and one body, quoted as one word",
+             "upload": "upload takes a file, a server and a number of minutes",
+             "execute-action": "execute-action takes an action's JSON, quoted as one word"}
+DASHES = {"pay": "--max-sats N", "upload": "--max-sats N", "execute-action": "--again"}
+
+
+def _no_place(code, out, err, entry, command, word):
+    _told(code, out, err, entry, fmt(
+        "{} has no place for the word {}: this run made no request. {}; a flag begins with "
+        "two dashes, as {}.", own(command), word, own(ITS_WORDS[command]), own(DASHES[command])))
+
+
+@ENTRIES
+@pytest.mark.parametrize("stray", STRAY, ids=" ".join)
+@pytest.mark.parametrize("flags", [[], ["--max-sats", "100"], ["--pay-again"]], ids=" ".join)
+def test_pay_refuses_a_word_past_its_body_before_any_request(
+        door, net, monkeypatch, capsys, entry, stray, flags):  # noqa: F811
+    _quotes(door, monkeypatch, 500)
+    door.paid.append(answer(200, KEPT))
+    for argv in ([*PAY, *flags, *stray], [*PAY, *stray, *flags], ["pay", *flags, *REQUEST, *stray]):
+        _no_place(*_channels(monkeypatch, capsys, entry, *argv), entry, "pay", stray[0])
+        assert door.requests == [] and net.wallet_calls == [] and net.gets == []
+        assert door.actions == [] and _records() == []
+
+
+@ENTRIES
+@pytest.mark.parametrize("stray", STRAY, ids=" ".join)
+def test_upload_refuses_a_word_past_its_minutes_before_any_request(
+        door, net, storage, monkeypatch, capsys, entry, stray):  # noqa: F811
+    door.paid.append(_paid())
+    for argv in ([*storage.argv, *stray], [*storage.argv, "--max-sats", "5", *stray],
+                 [*storage.argv, *stray, "--public-base", "https://files.example.test"]):
+        _no_place(*_channels(monkeypatch, capsys, entry, *argv), entry, "upload", stray[0])
+        assert door.requests == [] and net.wallet_calls == [] and storage.puts == []
+        assert door.actions == [] and _records() == []
+
+
+@pytest.mark.parametrize("stray", [["again"], ["max-sats", "5"], [json.dumps(ACTION)],
+                                   ["--agian"]], ids=" ".join)
+@pytest.mark.parametrize("flags", [[], ["--again"]], ids=" ".join)
+def test_execute_action_refuses_a_word_past_its_action_before_the_wallet_is_asked(
+        asked, net, monkeypatch, capsys, stray, flags):  # noqa: F811
+    argv = ["execute-action", json.dumps(ACTION), *flags, *stray]
+    _no_place(*_channels(monkeypatch, capsys, "helpers", *argv), "helpers", "execute-action",
+              stray[0])
+    assert asked.waits == [] and net.wallet_calls == []
+    assert _files("pending") == _files("closed") == []
 
 
 @pytest.mark.parametrize("argv", [["pay", "POST", "name/paid", "--pay"],

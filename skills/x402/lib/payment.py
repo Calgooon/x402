@@ -3341,10 +3341,12 @@ MONEY_CLAUSES = {
                                          x[0], x[1])),
         "quote_expired": lambda h, x: ("the quote expired before the wallet was asked; this run "
                                        "made no payment request"),
-        # A cap on one call's price.  x is (the door, the price it quoted, the cap).
+        # A cap on one call's price.  x is (the door, the price it quoted, the cap, the
+        # name of what held it: the flag, or the environment's).
         "over_cap": lambda h, x: (fmt("{} quoted {} sats for this call, above the cap of {} "
-                                      "sats: this run did not ask your wallet to pay, paid "
-                                      "nothing and made no payment request", x[0], x[1], x[2])),
+                                      "sats ({}): this run did not ask your wallet to pay, paid "
+                                      "nothing and made no payment request",
+                                      x[0], x[1], x[2], x[3])),
         # x is the cap.
         "cap_unused": lambda h, x: (fmt("the cap of {} sats is for a new payment request: this "
                                         "run goes on from an earlier record of this request and "
@@ -3363,6 +3365,11 @@ MONEY_CLAUSES = {
         "mark_misplaced": lambda h, x: ("pay takes -- after the method and the address, and one "
                                         "word after it, the body (pay POST <url> -- '-5'): this "
                                         "run made no request"),
+        # x is (the command, the word past its last place, as it was given, the words the
+        # command has a place for, a flag of its own).
+        "no_place": lambda h, x: (fmt("{} has no place for the word {}: this run made no "
+                                      "request. {} takes {}; a flag begins with two dashes, as {}",
+                                      x[0], x[1], x[0], x[2], x[3])),
         "cap_on_action": lambda h, x: ("execute-action takes no --max-sats: what an action costs "
                                        "is for your wallet to show, and this run did not ask it"),
         "no_header": lambda h, x: (fmt("a {} request cannot carry a multipart payment and the door"
@@ -3472,6 +3479,12 @@ MONEY_CLAUSES = {
         # x is the price quoted.
         "raise_cap": lambda h, x: (fmt("to pay this price, give --max-sats {} or more; with no "
                                        "--max-sats and no X402_MAX_SATS there is no cap", x)),
+        # x is (the price quoted, whether the flag's cap is below it too).
+        "raise_env": lambda h, x: (fmt("X402_MAX_SATS is set in the environment, and a higher "
+                                       "--max-sats does not raise it: of two caps the lower "
+                                       "holds. To pay this price, {} must be {} or more, or not "
+                                       "set", own("each of --max-sats and X402_MAX_SATS" if x[1]
+                                                  else "X402_MAX_SATS"), x[0])),
         "retry_by_hand": lambda h, x: (fmt("while the quote is open (until {}), present this same "
                                            "payment again, never a new one: {}", x[0], x[1])),
         "import_cmd": lambda h, x: fmt("import its refund by hand: {}", x),
@@ -3785,10 +3798,17 @@ def _guard(key: tuple, identity: str, pay_again: bool,
 # What `pay` answers to `execute-action`'s flag, before any request: both entry points say it.
 NOT_AGAIN = "pay takes no --again: to buy this request again on purpose, give --pay-again"
 
-# A cap on one call's price: `pay` and `upload` take the flag, and without it the
-# environment's value; neither given, there is none.
+# A cap on one call's price: `pay` and `upload` take the flag, and the environment holds
+# one for every run; of the two the lower holds, and with neither there is none.
 MAX_SATS_FLAG = "--max-sats"
 MAX_SATS_ENV = "X402_MAX_SATS"
+# The words each command that asks the wallet to spend has a place for, its flags apart:
+# (how many, what they are, a flag of its own).
+PLACES = {"pay": (3, own("a method, an address and one body, quoted as one word"),
+                  own(MAX_SATS_FLAG + " N")),
+          "upload": (3, own("a file, a server and a number of minutes"),
+                     own(MAX_SATS_FLAG + " N")),
+          "execute-action": (1, own("an action's JSON, quoted as one word"), own("--again"))}
 
 
 class UsageError(PaymentError):
@@ -3842,9 +3862,10 @@ def known_words(command: str, args: list, public_base: str | None = None,
     """Refuse a word that begins with a dash, of any of ``_DASH``'s kinds, blank space
     before it or none, among ``args``: what is left of a `pay`'s or an `upload`'s words
     once its own flags are taken out (``public_base``: the word taken as that flag's).
-    Read before any request, by both entry points.
+    Then a word past the command's last place (``placed``).  Read before any request, by
+    both entry points.
 
-    `pay` has no place for such a word: a body that begins with a dash is the one word
+    `pay` has no place for a word that begins with a dash: a body that begins with a dash is the one word
     after ``--`` (``after``: the words that stood there, None with no ``--``), and before
     it stand the method and the address and no body.  `upload` has two, neither of them
     free text: its file, the first word, when a file of that name is there, and its
@@ -3859,31 +3880,52 @@ def known_words(command: str, args: list, public_base: str | None = None,
             own(command), word), cap=False)))
     if after is not None and (len(after) != 1 or len(args) != 2):
         raise UsageError(fmt("{}.", words(HELPER, "mark_misplaced", cap=False)))
+    placed(command, args)
 
 
-def spending_cap(given: str | None = None) -> int | None:
-    """The cap for a `pay` or an `upload`, in satoshis: ``given`` (the flag's number) or,
-    with no flag, ``X402_MAX_SATS``; None when neither is there.  A whole number of 1 or
-    more, in the digits 0 to 9: anything else is a UsageError that names what held it."""
-    name = MAX_SATS_FLAG
-    if given is None:
-        name, given = MAX_SATS_ENV, os.environ.get(MAX_SATS_ENV)
-        if given is None:
-            return None
-    try:
-        cap = int(given) if re.fullmatch("[0-9]+", given) else 0
-    except ValueError:                          # more digits than a number is read from
-        cap = 0
-    if cap < 1:
-        raise UsageError(fmt("{}.", words(HELPER, "cap_unread", (own(name), given))))
-    return cap
+def placed(command: str, args: list) -> None:
+    """Refuse a word ``command`` has no place for: the first of ``args`` (its words, its
+    flags taken out) past its last place (``PLACES``).  Read before any request."""
+    places, taken, flag = PLACES[command]
+    if len(args) > places:
+        raise UsageError(fmt("{}.", words(HELPER, "no_place", (
+            own(command), args[places], taken, flag), cap=False)))
+
+
+class Cap(int):
+    """The cap in force for one call, in satoshis: the lower of the flag's (``flag``) and
+    the environment's (``env``), each None where it was not given."""
+
+    def __new__(cls, flag: int | None, env: int | None):
+        cap = super().__new__(cls, min(each for each in (flag, env) if each is not None))
+        cap.flag, cap.env = flag, env
+        return cap
+
+
+def spending_cap(given: str | None = None) -> Cap | None:
+    """The cap for a `pay` or an `upload`: the lower of ``given`` (the flag's number) and
+    ``X402_MAX_SATS``, or the one that is there; None when neither is.  Both are read, and
+    each that is there is a whole number of 1 or more, in the digits 0 to 9: anything else
+    is a UsageError that names what held it, whatever the other holds."""
+    read = []
+    for name, value in ((MAX_SATS_FLAG, given), (MAX_SATS_ENV, os.environ.get(MAX_SATS_ENV))):
+        try:
+            cap = None if value is None else int(value) if re.fullmatch("[0-9]+", value) else 0
+        except ValueError:                      # more digits than a number is read from
+            cap = 0
+        if cap is not None and cap < 1:
+            raise UsageError(fmt("{}.", words(HELPER, "cap_unread", (own(name), value))))
+        read.append(cap)
+    return None if read == [None, None] else Cap(*read)
 
 
 def _over_cap(quoted: int, cap: int, url: str, marked: list) -> PaymentError:
     """The stop for a quote above the cap, before anything is asked of the wallet that pays:
-    the price and the cap in one line and as numbers (``quoted_sats``, ``max_sats``).
-    Nothing of the request is on disk; the records a ``--pay-again`` run marked
-    (``marked``) say again what they said before it."""
+    the price, the cap and which of the two it is (the environment's where they are the
+    same) in one line, and the first two as numbers (``quoted_sats``, ``max_sats``).  Its
+    next step names each cap that stands below the price; a cap a caller of the library
+    gave (a plain number) is read as the flag's.  Nothing of the request is on disk; the
+    records a ``--pay-again`` run marked (``marked``) say again what they said before it."""
     from urllib.parse import urlparse
     for path in marked:
         try:
@@ -3896,9 +3938,13 @@ def _over_cap(quoted: int, cap: int, url: str, marked: list) -> PaymentError:
         except (OSError, ValueError, AttributeError):
             continue                            # moved or closed meanwhile: left as it is
     _ENDING_RECORD[0] = None                    # the stop is no earlier record's
+    flag, env = (cap.flag, cap.env) if isinstance(cap, Cap) else (cap, None)
+    held = MAX_SATS_ENV if env is not None and (flag is None or env <= flag) else MAX_SATS_FLAG
+    step = (words(NEXT, "raise_cap", quoted) if env is None or env >= quoted else
+            words(NEXT, "raise_env", (quoted, flag is not None and flag < quoted)))
     stop = PaymentError(fmt("{}. {}.", words(HELPER, "over_cap", (
-        named_host(urlparse(url).netloc), quoted, cap), cap=False), words(NEXT, "raise_cap", quoted)))
-    stop.quoted_sats, stop.max_sats = quoted, cap
+        named_host(urlparse(url).netloc), quoted, int(cap), own(held)), cap=False), step))
+    stop.quoted_sats, stop.max_sats = quoted, int(cap)
     return stop
 
 
