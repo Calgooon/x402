@@ -13,9 +13,12 @@ Usage:
   brc31_helpers.py pay <METHOD> <url> [body] [--pay-again]
                                                    Auth + payment request; resumes an open
                                                    record of the same request instead of paying
-  brc31_helpers.py retry-payment <saved-file> [--sign-multipart off|on|auto | --sign-multipart-whole]
-                                                   Present the identical saved payment again; on a
-                                                   record already served, get the door's kept answer
+  brc31_helpers.py retry-payment <METHOD> <url> [body] | <json> | <saved-file>
+                                 [--sign-multipart off|on|auto | --sign-multipart-whole]
+                                                   Find the record of that request, or action, and
+                                                   present the identical saved payment again; on a
+                                                   record already served, get the door's kept answer;
+                                                   on an action's, say what is known. Never pays
   brc31_helpers.py import-refund <saved-file>      Import a saved refund without resending
   brc31_helpers.py upload <file> [server] [retention_min] [--public-base URL] [--pay-again]
                                                    UHRP file upload (pay /upload + PUT + public URL)
@@ -52,11 +55,12 @@ require_requests()
 import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
-from lib.payment import handing_over, paid_request, retry_payment, import_refund
+from lib.payment import (handing_over, import_refund, paid_request, record_for, request_args,
+                         retry_payment)
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
-from lib.channels import Unwritten, data, ended, fmt, install, own, say
+from lib.channels import Unwritten, body_text, data, ended, fmt, install, own, say
 
 
 def discover(manifest_url):
@@ -88,10 +92,7 @@ def _pay_args():
     rest = sys.argv[2:]
     pay_again = "--pay-again" in rest
     rest = [a for a in rest if a != "--pay-again"]
-    method = rest[0].upper()
-    url = registry.resolve(rest[1])
-    body = rest[2] if len(rest) > 2 else None
-    return method, url, body, pay_again
+    return (*request_args(rest), pay_again)
 
 
 def _pay_from_args():
@@ -179,10 +180,11 @@ def main():
                     break
             args = [a for a in rest if a != "--sign-multipart-whole"]
             whole = True if len(args) < len(rest) else None
+            path = record_for(args)
             if form is not None:
-                resp = retry_payment(args[0], signing=form)
+                resp = retry_payment(path, signing=form)
             else:
-                resp = retry_payment(args[0], sign_whole=whole)
+                resp = retry_payment(path, sign_whole=whole)
         else:
             from lib.payment import open_records_notice
             method, url, body, _ = _pay_args()
@@ -194,7 +196,7 @@ def main():
             "status": resp.status_code,
             "verdict": resp.signature_verdict,
             "headers": dict(resp.headers),
-            "body": resp.text,
+            "body": body_text(resp),
         }
         if hasattr(resp, "refund_result"):
             result["refund"] = resp.refund_result

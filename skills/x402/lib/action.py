@@ -70,15 +70,40 @@ def _canonical(params: dict) -> dict:
     return asked
 
 
-def execute(action: dict, again: bool = False) -> dict:
-    """Ask the wallet for ``action`` once; its result, or ActionStop with what is known."""
+def _asked(action: dict) -> tuple:
+    """What the wallet is asked for ``action``, and the name of its record."""
     options, labels = action.get("options"), action.get("labels")
     description = action.get("description")
     params = {"description": "Agent action" if description is None else description,
               "outputs": action["outputs"] or [], "options": {} if options is None else options,
               "labels": LABELS if labels is None else labels}
+    return params, "action-" + payment.request_digest(json.dumps(_canonical(params)))
+
+
+def record_of(action: dict) -> Path:
+    """The newest record of ``action``, open or closed; a stop when it has none."""
+    if "outputs" not in action:
+        raise payment.PaymentError("This JSON names no outputs: give retry-payment the action as "
+                                   "execute-action takes it.")
+    _, name = _asked(action)
+    found = []
+    for folder in (payment.PENDING_DIR, payment._closed_dir()):
+        path = folder / f"{name}.json"
+        if path.is_file():
+            try:
+                found.append((json.loads(path.read_text())["created_at"], path))
+            except (OSError, ValueError, KeyError, TypeError):
+                found.append((float("inf"), path))      # it is not passed over for an older one
+    if not found:
+        raise payment.PaymentError(fmt("{}.", words(HELPER, "action_unrecorded")))
+    return payment.newest(found)
+
+
+def execute(action: dict, again: bool = False) -> dict:
+    """Ask the wallet for ``action`` once; its result, or ActionStop with what is known."""
+    params, name = _asked(action)
+    options = params["options"]
     no_send = isinstance(options, dict) and bool(options.get("noSend"))
-    name = "action-" + payment.request_digest(json.dumps(_canonical(params)))
     path = payment.PENDING_DIR / f"{name}.json"
     with payment._RecordLock(name) as held:
         if not held:

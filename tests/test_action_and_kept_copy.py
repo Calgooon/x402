@@ -523,6 +523,17 @@ def _nameless(ours):
     return rows, _at(3, lambda rows, limit: _swap(rows, 98, 0, *_bare(NEW)))
 
 
+def _unsigned(txid):
+    """Actions not signed yet all carry one ``txid`` that names nothing; each has a reference
+    of its own.  One stands on either side of ours, two places apart."""
+    def build(ours):
+        rows = [{"txid": txid, "reference": row["txid"], "status": "unsigned",
+                 "description": "other", "outputs": []} for row in ROWS[:101]]
+        rows, new = [*rows[:49], ours, *rows[49:99]], rows[99:]
+        return rows, _at(3, lambda rows, limit: _swap(rows, 98, 0, *new))
+    return build
+
+
 # How the list is and what happens as it is read, and whether the read then finds the
 # transaction (else it is not known).  Look 1 is the count, look 2 the page from 50 on,
 # look 3 the one before it; with 301 actions three pages from the end, then three from
@@ -556,6 +567,8 @@ MISSED = {
     "oldest first, two more and two fewer, read from the start": (_from_the_start, True),
     "one more and one fewer at every look": (_never_the_same, False),
     "two more and two fewer, no action with a txid or a reference": (_nameless, True),
+    "two more and two fewer, unsigned actions known by reference": (_unsigned("0" * 64), True),
+    "the same, their txid an empty text": (_unsigned(""), True),
 }
 
 
@@ -650,6 +663,7 @@ STANDS = {"the review-actions answer": (FakeResponse(400, REVIEW), [SECOND]),
                  "an object that is no bytes": {"tx": {"a": 1}}}.items()},
           "a success that names one only as sent": (
               {"sendWithResults": [{"txid": SECOND, "status": "sending"}]}, [SECOND]),
+          "a success with a transaction's bytes and no txid": ({"tx": [1, 2, 3]}, []),
           "the wallet's timeout": (FakeResponse(408, {"message": "timed out"}), []),
           "the wallet's timeout, no JSON": (FakeResponse(408), []),
           "the wallet's timeout, naming one": (
@@ -682,7 +696,7 @@ def test_after_an_answer_that_may_stand_beside_a_payment_only_the_user_s_word_pa
 
 
 @BUYS
-@pytest.mark.parametrize("answer", [{}, {"tx": [1, 2, 3]}, {"signableTransaction": {}}])
+@pytest.mark.parametrize("answer", [{}, {"tx": []}, {"signableTransaction": {}}])
 def test_a_success_that_names_no_transaction_is_a_lost_answer(
         paying, door, storage, monkeypatch, capsys, answer, buys):  # noqa: F811
     if buys == "pay":

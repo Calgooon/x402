@@ -423,7 +423,11 @@ def _close(record: dict, path: Path, state: str, said: _Said, status=None,
 
 
 def _answered(record: dict, path: Path, status: int, body, headers=None):
-    """A response that carries a kept or polled answer as the paid answer."""
+    """A response that carries a kept or polled answer as the paid answer: bytes and text as
+    they came, anything else as JSON."""
+    if isinstance(body, str):
+        body, headers = body.encode("utf-8", "surrogatepass"), headers or {
+            "content-type": "text/plain; charset=utf-8"}
     response = requests.Response()
     response.status_code = status
     response.reason = "OK" if status < 400 else "ERR"
