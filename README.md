@@ -142,7 +142,7 @@ Results are on stdout (the JSON result, and a paid response body as the service 
 
 `X402_MAX_SATS` is a cap for every `pay` and `upload` run of its environment. Both are read, and of two caps the lower holds: a flag above the environment's cap does not raise it. The stop names the cap that held, `--max-sats` or `X402_MAX_SATS`, and `max_sats` is that cap; where the environment's is below the price, the stop says that a higher flag does not raise it. A value that is no whole number of 1 or more, in the flag or in the environment, is refused by name before any request, whatever the other holds. With neither there is no cap.
 
-The cap bounds one call, in satoshis; the helper knows no rate. A caller with a budget for several calls passes on each what is left of it: a run that pays says `Paying <N> sats to <host>` on stderr before it asks the wallet. A caller whose budget is in another money passes `--max-sats 1`: a quote above 1 satoshi stops the run, which pays nothing and says the price in satoshis. `execute-action` takes none: what an action costs is for the wallet to show. All of it is held by `tests/test_max_sats.py`.
+The cap bounds one call, in satoshis; the helper knows no rate. A caller with a budget for several calls passes on each what is left of it: a run that pays says `Paying <N> sats to <host>` on stderr before it asks the wallet to pay. A caller whose budget is in another money passes `--max-sats 1`: a quote above 1 satoshi stops the run, which pays nothing and says the price in satoshis. `execute-action` takes none: what an action costs is for the wallet to show. All of it is held by `tests/test_max_sats.py`.
 
 ## Examples
 

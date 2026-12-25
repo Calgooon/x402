@@ -158,6 +158,7 @@ def net(monkeypatch, tmp_path):
     monkeypatch.setattr(session_mod, "SESSION_DIR", tmp_path / "sessions")
     monkeypatch.delenv("X402_WALLET_URL", raising=False)
     monkeypatch.delenv("METANET_URL", raising=False)
+    monkeypatch.delenv("X402_MAX_SATS", raising=False)  # a test that wants a cap sets its own
     metanet.reset_identity_cache()
     yield fake
     metanet.reset_identity_cache()
