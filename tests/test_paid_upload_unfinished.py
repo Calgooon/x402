@@ -302,7 +302,9 @@ def test_retry_upload_gives_a_stored_file_s_result_every_time(
     storage.file.unlink()                           # it needs the record only
     for _ in range(2):
         code, out, _ = _run(monkeypatch, capsys, entry, "retry-upload", str(_closed_path()))
-        assert code == 0 and out == first
+        when = "This is the answer to the payment made at 1970-01-01T00:16:40Z, 0 s ago. "
+        assert code == 0 and out == dict(first, paid_at="1970-01-01T00:16:40Z", paid_ago="0 s",
+                                         message=when + first["message"])
     assert len(storage.puts) == 1 and len(door.actions) == 1
 
 

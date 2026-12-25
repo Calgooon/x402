@@ -265,7 +265,8 @@ def test_the_table_reaches_every_history_look_and_verdict():
 # The forms a call site uses (payment.words), not money_words.
 SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "presented_none",
               "not_this_try", "lost_answer", "waiting", "keeps_looking", "paying", "resuming",
-              "another_run", "another_starting", "another_presenting", "save_failed",
+              "another_run", "another_starting", "another_begun", "another_presenting",
+              "save_failed",
               "quote_expired", "no_header", "refund_printed", "wallet_holds", "pay_again",
               "retry_by_hand", "import_cmd", "read_record", "undelivered", "boundary", "unsaved",
               "refund_unsaved", "refund_failed", "refund_txid_bad", "no_refund", "no_saved_answer",
@@ -281,7 +282,7 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "read_job", "served_unkept_on", "status_wait", "another_asking",
               # How a paid answer whose first copy did not arrive was got (_say_recovered).
               "recovered_again", "recovered_kept", "recovered_asked",
-              "first_lost", "first_unwritten", "first_given",
+              "first_lost", "first_unwritten", "first_given", "earlier_payment",
               # A given answer asked for again (payment_status.give_again).
               "no_route", "no_word", "copy_unknown", "settled", "ask_copy_later",
               # A refund beside a final word, and a paid upload's file.

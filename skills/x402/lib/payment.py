@@ -1396,6 +1396,9 @@ def refund_links(record: dict | None) -> dict:
 # The payment record the running `pay` or `retry-payment` last wrote or read: the one
 # its ending is about (``_ending``).
 _ENDING_RECORD: list = [None]
+# This run has asked the wallet for a payment of its own (``_pay_once``): its answer is
+# that payment's.  Any other answer is an earlier payment's, and says when (``_dated``).
+_PAID_HERE: list = [False]
 
 
 def _noted(record: dict) -> dict:
@@ -1410,10 +1413,11 @@ def _ending(entry):
     ending").  When the record the run ended on keeps a refund link, the answer or the
     stop carries it as ``refund_links`` (the entry points print it on stdout), and its
     message carries 1.1.8's routes line; so does every ending of a record the door's
-    status route answered.  No ending adds them for itself."""
+    status route answered.  No ending adds them for itself.  An answer to a payment this run
+    did not make says when that payment was made (``_dated``)."""
     @functools.wraps(entry)
     def run(*args, **kwargs):
-        _ENDING_RECORD[0] = None
+        _ENDING_RECORD[0], _PAID_HERE[0] = None, False
         _ASKED_UNTIL.clear()
         try:
             response = entry(*args, **kwargs)
@@ -1424,9 +1428,23 @@ def _ending(entry):
             if isinstance(stop, PaymentError):
                 _carry(stop, _ENDING_RECORD[0])
             raise
+        _dated(response, _ENDING_RECORD[0])
         _carry(response, _ENDING_RECORD[0])
         return response
     return run
+
+
+def _dated(response, record: dict | None) -> None:
+    """An answer to a payment an earlier run made says when: ``paid_at`` and ``paid_ago`` in
+    the payment's outcome object, and the words first in its message and on one line."""
+    state = getattr(response, "payment_state", None)
+    if (_PAID_HERE[0] or record is None or not isinstance(state, dict)
+            or hasattr(response, "paid_when")):         # said by the retry this run made
+        return
+    response.paid_when = fields, at = paid_when(record)
+    said = words(HELPER, "earlier_payment", at)
+    state.update(fields, message=str(fmt("{}. {}", said, own(state["message"]))))
+    say("{}.", said)
 
 
 def _carry(ending, record: dict | None) -> None:
@@ -2557,6 +2575,13 @@ class _RecordLock:
             self.fd = None
 
 
+def _request_lock(identity: str, key: tuple) -> _RecordLock:
+    """The lock of one request from one wallet identity: a `pay` holds it from before it
+    asks for the 402 until its record is on disk."""
+    return _RecordLock("request-" + hashlib.sha256(
+        json.dumps([identity, *key]).encode("utf-8")).hexdigest())
+
+
 def request_key(method: str, url: str, digest: str) -> tuple:
     """What makes two paid requests the same request: the door (scheme, host,
     port), the method, the path and query, and ``digest`` (``request_digest``)."""
@@ -2988,6 +3013,30 @@ def _at(seconds) -> str:
     return fmt("at a time not recorded")
 
 
+def paid_when(record: dict) -> tuple[dict, own]:
+    """When a record was made (its ``created_at``), as its payment's time or its action's:
+    the fields ``paid_at`` (UTC) and ``paid_ago`` (by this machine's clock), and the words.
+    A record that does not say has no field; a clock set back since then, no ``paid_ago``."""
+    made = record.get("created_at")
+    if not isinstance(made, (int, float)):
+        return {}, _at(made)
+    at, passed = own(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(made))), time.time() - made
+    if passed < 0:
+        return {"paid_at": at}, fmt("at {}", at)
+    ago = _ago(int(passed))
+    return {"paid_at": at, "paid_ago": ago}, fmt("at {}, {} ago", at, ago)
+
+
+def _ago(seconds: int) -> own:
+    """A length of time, short: "14 s", "5 min", "7 h 12 min", "3 d", "3 d 5 h"."""
+    minutes, hours, days = seconds // 60, seconds // 3600, seconds // 86400
+    if not hours:
+        return fmt("{} min", minutes) if minutes else fmt("{} s", seconds)
+    large, small = ((fmt("{} d", days), (hours % 24, own("h"))) if days else
+                    (fmt("{} h", hours), (minutes % 60, own("min"))))
+    return fmt("{} {} {}", large, *small) if small[0] else large
+
+
 def _t(h: History) -> str:
     return fmt("payment {}", own(h.txid)) if h.txid else fmt("a payment")   # a checked 64-hex txid
 
@@ -3175,6 +3224,9 @@ MONEY_CLAUSES = {
         "another_starting": lambda h, x: (fmt("another run of this helper has been starting a "
                                               "payment for this same request for {} seconds; this "
                                               "run made no payment request", x)),
+        "another_begun": lambda h, x: ("another run of this helper is working on this same request "
+                                       "now; this run presented nothing and made no payment "
+                                       "request"),
         "another_asking": lambda h, x: (fmt("another run of this helper is asking the door what "
                                             "happened to a payment already made for this same "
                                             "request (record {}); this run made no payment "
@@ -3290,6 +3342,8 @@ MONEY_CLAUSES = {
                                         "payment was made"),
         "recovered_asked": lambda h, x: ("this answer came from asking the door what happened to "
                                          "the payment, and no second payment was made"),
+        # x is when, as paid_when says it.
+        "earlier_payment": lambda h, x: fmt("this is the answer to the payment made {}", x),
         # A given answer asked for again (payment_status.give_again), with none to give.
         "no_route": lambda h, x: (fmt("{} offers no route that gives the kept answer to {}",
                                       h.host, _t(h))),
@@ -3693,9 +3747,14 @@ def record_for(args: list) -> str | Path:
 
 def _record_of_request(method: str, url: str, body) -> Path:
     """The newest record of this request, open or closed, paid from this wallet identity.
-    With none, a stop.  The wallet is asked who it is only when a record here is at the
-    request's address."""
+    With none, a stop; and a stop while another run holds the request's lock: its record may
+    not be written yet.  The wallet is asked who it is only when a run has left a request's
+    lock here, or a record here is at the request's address."""
     key = request_key(method, url, request_digest(body))
+    if any((PENDING_DIR.parent / "locks").glob("request-*")):
+        with _request_lock(_identity_now(), key) as held:
+            if not held:
+                raise PaymentError(fmt("{}. Let that run finish.", words(HELPER, "another_begun")))
     found, unsaid = [], 0
     for folder in (PENDING_DIR, _closed_dir()):
         for entry in sorted(folder.glob("*.json")) if folder.is_dir() else ():
@@ -3779,8 +3838,10 @@ def _retry_open(path: Path, sign_whole, signing) -> requests.Response:
     else:                                   # renamed by its txid, or closed, since printed
         path, record = _current_record(path, {"request_id": path.stem})
     if isinstance(record.get("action"), dict):
-        from lib.action import said
-        raise PaymentError(said(record))
+        from lib.action import facts, said
+        stop = PaymentError(said(record))
+        stop.action = facts(record)
+        raise stop
     if record.get("state") == REFUND_STATE:
         raise PaymentError(fmt("{}.", words(NEXT, "refund_file", (
             own(path), _recovery_command(path, "import-refund")))))
@@ -3963,8 +4024,7 @@ def paid_request(
     except Exception:
         pass
     # One run at a time from the guard until its record is on disk.
-    request_lock = _RecordLock("request-" + hashlib.sha256(
-        json.dumps([identity, *key]).encode("utf-8")).hexdigest())
+    request_lock = _request_lock(identity, key)
     if not request_lock.acquire(REQUEST_LOCK_WAIT):
         # A presented payment of this request, still open: that run asks the door about it.
         asking = [path for path, record in _same_request(key, identity)
@@ -4056,6 +4116,7 @@ def _pay_once(method, url, headers, body, payment_req, session, server_base, exp
 
     # 2. The one wallet call that pays.  Never repeated for this request.  It
     # waits as long as the quote lives: the wallet may be showing its owner a sheet.
+    _PAID_HERE[0] = True
     # First, on one line, where the record is and how to finish if this run is
     # stopped (a kill never reaches a later line).
     say("{}", words(HELPER, "paying", (fmt("{} sats to {}", payment_req.satoshis,

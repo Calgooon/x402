@@ -58,7 +58,7 @@ def given(result: dict) -> None:
 
 def stop_fields(exc) -> dict:
     """What a stop carries on the data channel beside its message."""
-    return {key: getattr(exc, key) for key in ("refund_links", "upload")
+    return {key: getattr(exc, key) for key in ("refund_links", "upload", "action")
             if getattr(exc, key, None)}
 
 
@@ -251,6 +251,17 @@ def _after_paid(resp, data: bytes, facts: dict, base: str, verify: bool) -> dict
         result["message"] = str(fmt("{}{} {}", own(state.get("message") or ""),
                                     own(payment._stop_mark(state.get("message") or "")),
                                     own(result["message"]))).strip()
+    return _dated(result, resp.paid_when) if hasattr(resp, "paid_when") else result
+
+
+def _dated(result: dict, when: tuple) -> dict:
+    """A result of an earlier payment says when it was made (``when``: payment.paid_when), as
+    `pay`'s answer does (payment._dated)."""
+    fields, at = when
+    said = payment.words(payment.HELPER, "earlier_payment", at)
+    result.update(fields)
+    if said not in result["message"]:           # it can hold the paid answer's own message
+        result["message"] = str(fmt("{}. {}", said, own(result["message"])))
     return result
 
 
@@ -284,7 +295,7 @@ def retry_upload(path: str | Path, verify: bool = True) -> dict:
     if not isinstance(facts, dict):
         raise UploadError(fmt("Record {} is not an upload's: it names no file.", own(path)))
     if "stored_at" in facts or found_stored(record, path):
-        return _result(record["upload"], path, verify)
+        return _dated(_result(record["upload"], path, verify), payment.paid_when(record))
     if payment.slot_of(record, time.time()) != "slot":
         raise _carried(_stop(fmt("Nothing was uploaded"), path, record.get("txid")),
                        _links_of(record))
@@ -298,7 +309,8 @@ def retry_upload(path: str | Path, verify: bool = True) -> dict:
         raise _carried(_stop(fmt("{} is not the file this record is for: its bytes have changed",
                                  facts["file"]), path, record.get("txid")), _links_of(record))
     try:
-        return _send_file(facts, data, path, verify, record.get("txid"))
+        return _dated(_send_file(facts, data, path, verify, record.get("txid")),
+                      payment.paid_when(record))
     except UploadError as exc:
         raise _carried(exc, _links_of(record))
 

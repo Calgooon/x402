@@ -310,7 +310,7 @@ def test_ii_a_payment_the_source_refused_then_had_is_presented_once(buyer, mode,
     bundles["good"] = True
     b.wallet(_lost, listing(["failed-sent"], mode, txid_of))
     b.outcomes.append(OK)
-    code, out = b.step(["retry-payment", str(path)], P("helper.served"))
+    code, out = b.step(["retry-payment", str(path)], P("helper.served helper.earlier_payment"))
     assert code == 0 and len(b.actions) == 1 and "Do not pay again" not in out
     failed = " wallet.failed_at" if mode == LISTS_FAILED else ""
     assert _closed_words(b) == P("wallet.listed_sent helper.presented door.delivered next.ignore"
@@ -473,7 +473,8 @@ def test_xi_a_served_call_whose_close_was_interrupted_then_pay(buyer, mode):
     assert code == 0
     b.mp.setattr(payment, "_close_record", real)
     b.outcomes.append(OK)
-    b.step(b.pay_argv, P("helper.resuming next.pay_again helper.served"), then=False)
+    b.step(b.pay_argv, P("helper.resuming next.pay_again helper.served helper.earlier_payment"),
+           then=False)
     assert len(b.actions) == 1
 
 

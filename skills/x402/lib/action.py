@@ -111,9 +111,11 @@ def execute(action: dict, again: bool = False) -> dict:
                                  words(HELPER, "action_busy", own(path))))
         earlier = _earlier(path, no_send)
         if earlier and not again:
-            raise ActionStop(fmt("{} {}. Record: {}. {}.", _known(earlier),
-                                 words(HELPER, "action_not_asked"), own(earlier[0][0]),
-                                 words(NEXT, "action_again")))
+            stop = ActionStop(fmt("{} {}. Record: {}. {}.", _known(earlier),
+                                  words(HELPER, "action_not_asked"), own(earlier[0][0]),
+                                  words(NEXT, "action_again")))
+            stop.action = facts(earlier[0][1])
+            raise stop
         if earlier:
             say("{} {}.", _known(earlier),
                 words(HELPER, "action_second", own("made" if no_send else "sent")))
@@ -299,10 +301,16 @@ def _known(earlier: list) -> own:
     return joined(" ", [said(record) for _, record in earlier])
 
 
+def facts(record: dict) -> dict:
+    """An action's report on stdout, beside its message: its txid, when the wallet named one,
+    and when the wallet was asked (``payment.paid_when``)."""
+    return {"txid": next(iter(reversed(_txids(record))), None), **payment.paid_when(record)[0]}
+
+
 def said(record: dict) -> own:
     """What an action's record knows, and what to do."""
-    state, at = record["state"], payment._at(record.get("created_at"))
-    lead = words(HELPER, "action_asked", at)
+    state = record["state"]
+    lead = words(HELPER, "action_asked", payment.paid_when(record)[1])
     if state in (SENT, MADE):
         txid = record.get("txid")
         named = own(txid) if valid_txid(txid) else None
