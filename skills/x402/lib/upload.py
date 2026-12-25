@@ -29,7 +29,7 @@ import urllib.parse
 import requests
 
 from lib import registry
-from lib.channels import fmt, joined, library_unsaid, own
+from lib.channels import fmt, joined, library_unsaid, own, say
 from pathlib import Path
 
 from lib import payment, payment_status
@@ -265,6 +265,19 @@ def _dated(result: dict, when: tuple) -> dict:
     return result
 
 
+def _given_later(result: dict, record: dict) -> dict:
+    """What `retry-upload` gives: always an earlier payment's, said on stderr as for `pay`."""
+    when = payment.paid_when(record)
+    say("{}.", payment.words(payment.HELPER, "earlier_payment", when[1]))
+    return _dated(result, when)
+
+
+def unsaid(message: str) -> str:
+    """A result's message, less the sentence stderr has already: when it was paid for."""
+    dated = message.startswith(payment.words(payment.HELPER, "earlier_payment", own("")))
+    return message.split(". ", 1)[1] if dated else message
+
+
 def _kept(record: Path | None) -> dict:
     """What a payment's record keeps of its upload ({} when it cannot be read)."""
     try:
@@ -295,7 +308,7 @@ def retry_upload(path: str | Path, verify: bool = True) -> dict:
     if not isinstance(facts, dict):
         raise UploadError(fmt("Record {} is not an upload's: it names no file.", own(path)))
     if "stored_at" in facts or found_stored(record, path):
-        return _dated(_result(record["upload"], path, verify), payment.paid_when(record))
+        return _given_later(_result(record["upload"], path, verify), record)
     if payment.slot_of(record, time.time()) != "slot":
         raise _carried(_stop(fmt("Nothing was uploaded"), path, record.get("txid")),
                        _links_of(record))
@@ -309,8 +322,7 @@ def retry_upload(path: str | Path, verify: bool = True) -> dict:
         raise _carried(_stop(fmt("{} is not the file this record is for: its bytes have changed",
                                  facts["file"]), path, record.get("txid")), _links_of(record))
     try:
-        return _dated(_send_file(facts, data, path, verify, record.get("txid")),
-                      payment.paid_when(record))
+        return _given_later(_send_file(facts, data, path, verify, record.get("txid")), record)
     except UploadError as exc:
         raise _carried(exc, _links_of(record))
 

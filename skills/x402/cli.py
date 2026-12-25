@@ -456,13 +456,13 @@ def cmd_retry_upload(args):
 
 
 def _uploaded(result: dict) -> int:
-    from lib.upload import given
+    from lib.upload import given, unsaid
     data(result)
     given(result)
     if result.get("publicURL"):
         say("Public URL: {}", result["publicURL"])
     if result.get("message"):
-        say("{}", own(result["message"]))
+        say("{}", own(unsaid(result["message"])))
     refund = result.get("refund")
     if refund and refund.get("accepted") is False:
         print_err("{}", _import_saved(refund))   # beside the upload's answer, the exit is 0
