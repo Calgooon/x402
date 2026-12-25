@@ -59,8 +59,8 @@ import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
 from lib.payment import (BODY_MARK, NOT_AGAIN, cap_words, handing_over, import_refund,
-                         known_words, marked_body, paid_request, record_for, request_args,
-                         retry_payment, spending_cap)
+                         known_words, marked_body, paid_request, placed, record_for,
+                         request_args, retry_payment, spending_cap)
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
@@ -104,8 +104,9 @@ def _pay_args():
 
 
 def _capped(rest):
-    """(``rest`` without --max-sats and its number, the cap: the flag's, else the
-    environment's, else None).  One that cannot be read stops here, before any request."""
+    """(``rest`` without --max-sats and its number, the cap: the lower of the flag's and
+    the environment's, None with neither).  One that cannot be read stops here, before any
+    request."""
     rest, given = cap_words(rest)
     return rest, spending_cap(given)
 
@@ -289,8 +290,11 @@ def main():
         if capped is not None:                  # an action's cost is the wallet's to show
             _stopped({"error": "UsageError",
                       "message": words(HELPER, "cap_on_action", cap=False)})
-        action_data = json.loads([a for a in rest if a != "--again"][0])
-        result = execute(action_data, again="--again" in rest)
+        again = "--again" in rest
+        rest = [a for a in rest if a != "--again"]
+        placed("execute-action", rest)          # one word, the action: no other is passed over
+        action_data = json.loads(rest[0])
+        result = execute(action_data, again=again)
         try:
             data({**result, "description": action_data.get("description")})
         except Unwritten as cut:

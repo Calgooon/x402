@@ -476,7 +476,8 @@ def _uploaded(result: dict) -> int:
 # ---------------------------------------------------------------------------
 
 CAP_HELP = ("A cap on this call's price: when the door quotes more than N satoshis, stop "
-            "before the wallet is asked (default: X402_MAX_SATS; with neither, no cap).")
+            "before the wallet is asked. X402_MAX_SATS is a cap too: of the two the lower "
+            "holds; with neither, no cap.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -700,9 +701,9 @@ def _flags_first(argv: list) -> list:
 
 def _known_words(argv: list, after=None) -> None:
     """Refuse a word of a `pay` or an `upload` that begins with a dash and is no flag it
-    knows, as the script does (``payment.known_words``; ``after``: the words after `pay`'s
-    ``--``).  The parser's own marks are no such word: ``-h``, ``--help``, and an
-    `upload`'s first ``--``, after which it reads no flags."""
+    knows, or stands past its last place, as the script does (``payment.known_words``;
+    ``after``: the words after `pay`'s ``--``).  The parser's own marks are no such word:
+    ``-h``, ``--help``, and an `upload`'s first ``--``, after which it reads no flags."""
     at = next((i for i, word in enumerate(argv) if not word.startswith("-")), None)
     if at is None or argv[at] not in ("pay", "upload"):
         return
@@ -741,7 +742,7 @@ def _main() -> int:
         return 2                    # as argparse refuses a flag
     if args.command in ("pay", "upload"):
         from lib.payment import spending_cap
-        try:                        # the flag's cap, else the environment's: read before any request
+        try:                        # the lower of the flag's cap and the environment's
             args.max_sats = spending_cap(args.max_sats)
         except UsageError as refused:
             print_err("{}", refused)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.16
+
+- **Of two caps, the lower holds.** `--max-sats` and `X402_MAX_SATS` are both read on every `pay` and `upload`, and the cap in force is the lower: a flag above the environment's cap does not raise it. The stop for a price above the cap names the one that held, `--max-sats` or `X402_MAX_SATS`, and its next step fits it; `max_sats` on stdout is the cap that held. Each of the two that is there must be a whole number of 1 or more: one that is not is refused by name before any request, whatever the other holds.
+- **A word with no place is refused.** `pay` takes a method, an address and one body and `upload` a file, a server and its minutes, at both entry points, and `execute-action` its action: a word past the last of them is refused by name before any request (`this run made no request`), so a flag written with no dashes, or a body the shell split in two, stops the run.
+- **The skill says how a budget is kept.** The cap bounds one call, so a budget for several calls is passed as what is left of it; a budget in another money is never converted: `--max-sats 1` gets the price in satoshis and pays nothing at any price above 1 satoshi; `X402_MAX_SATS` is the user's to set.
+- **Every other run prints what it always has**, but for the stop's line, which names its cap: a run with one cap or none, and a command whose words each have a place, go on as before.
+
 ## 1.1.15
 
 - **A caller can cap what one call may cost.** `pay` and `upload` take `--max-sats <N>`; `X402_MAX_SATS` is the same cap for a run that gives no flag, and the flag wins. A price quoted above the cap stops the run before the wallet is asked to pay: one line says the price, the cap and how to go on, stdout holds `quoted_sats` and `max_sats`, and no record is written. A run that goes on from an earlier record is not capped, and says so.
