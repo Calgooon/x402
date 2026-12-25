@@ -1743,6 +1743,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
     fallback_open = (fallback and multipart and signing == SIGNING_AUTO
                      and not record.get("signing_fallback_used"))
     last_error = fmt("no answer")
+    unsent = None             # the last try's own words, when the wallet could not sign it
     retry_after = None
     ordinary_retries = 0
     unavailable_attempts = 0
@@ -1809,7 +1810,7 @@ def _send_pending(record: dict, path: Path, max_retries: int,
             log.error("%s", message)
             raise PaymentError(message)
         record.update(sending)
-        other_form = False
+        other_form, unsent = False, None
         try:
             response = authenticated_request(
                 method=record["method"], url=record["url"],
@@ -1828,9 +1829,12 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         except Exception as exc:
             # The wallet has already broadcast. Local signing failures must
             # also retain the journal and can never restart payment creation.
-            last_error = getattr(exc, "unsent", None) or fmt(
-                "the send failed ({})", own(type(exc).__name__))
-            no_answer(started)
+            unsent = getattr(exc, "unsent", None)
+            last_error = unsent or fmt("the send failed ({})", own(type(exc).__name__))
+            if _never_left(exc):
+                record["sends"] -= 1                # nothing was sent on this try
+            else:
+                no_answer(started)
             continue
         _hear_wait(record, response)
         status = response.status_code
@@ -1937,9 +1941,9 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         asked = _ask_door(record, path)
         if asked is not None:
             return asked
-    raise _unresolved(record, path, (fmt("the sends ran out: {}", last_error)
-                                     if _window_open(record) else fmt("sends ended ({})",
-                                                                      last_error)))
+    raise _unresolved(record, path, unsent or (
+        fmt("the sends ran out: {}", last_error) if _window_open(record)
+        else fmt("sends ended ({})", last_error)))
 
 
 def _ask_door(record: dict, path: Path):
@@ -1957,6 +1961,12 @@ def _served_words(record: dict) -> str:
         return words(HELPER, "served")
     return words(HELPER, "served_part" if back and type(record.get("satoshis")) is int
                  else "served_back", (back, record.get("satoshis")))
+
+
+def _never_left(exc: Exception) -> bool:
+    """The wallet could not take this send to sign, for its size, and no earlier part of it
+    (one answered 401) reached the door: nothing was sent."""
+    return bool(getattr(exc, "unsent", None)) and not getattr(exc, "after_send", False)
 
 
 def _present_again(record: dict, path: Path, wait):
@@ -1984,8 +1994,11 @@ def _present_again(record: dict, path: Path, wait):
         if not getattr(exc, "after_send", False):
             record["sends"] -= 1                # nothing was sent on this try
         return None
-    except Exception:
-        record["answer_lost"] = True
+    except Exception as exc:
+        if _never_left(exc):
+            record["sends"] -= 1                # nothing was sent on this try
+        else:
+            record["answer_lost"] = True
         return None
     _hear_wait(record, response)
     signed = bool(response.content) and getattr(response, "signature_verdict", None) == "signed"
@@ -3339,6 +3352,13 @@ MONEY_CLAUSES = {
         # x is (the flag or the environment's name, what it held).
         "cap_unread": lambda h, x: (fmt("{} must be a whole number of satoshis, 1 or more, and "
                                         "is {}: this run made no request", x[0], x[1])),
+        # x is (the command, the word as it was given).
+        "flag_unknown": lambda h, x: (fmt("{} knows no flag {}: this run made no request. {} "
+                                          "takes --pay-again{} --max-sats N (or --max-sats=N){}",
+                                          x[0], x[1], x[0],
+                                          own("," if x[0] == "upload" else " and"),
+                                          own(" and --public-base URL" if x[0] == "upload"
+                                              else ""))),
         "cap_on_action": lambda h, x: ("execute-action takes no --max-sats: what an action costs "
                                        "is for your wallet to show, and this run did not ask it"),
         "no_header": lambda h, x: (fmt("a {} request cannot carry a multipart payment and the door"
@@ -3788,6 +3808,36 @@ def cap_words(args: list) -> tuple:
     return rest, given
 
 
+# What a dash is: the hyphen, and each sign it is turned into when a command is pasted
+# from a page.
+_DASH = "[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]"
+_CAP_SHAPED = re.compile(rf"\s*{_DASH}+max(\S*|.?sat.*)", re.IGNORECASE | re.DOTALL)
+
+
+def known_words(command: str, args: list, public_base: str | None = None) -> None:
+    """Refuse a word that begins with a dash among ``args``: what is left of a `pay`'s or
+    an `upload`'s words once its own flags are taken out (``public_base``: the word taken
+    as that flag's).  Read before any request, by both entry points.  Every place is
+    checked, and three may hold such a word:
+
+    - `pay`'s body, the third word, which is any text: refused only when it is shaped as
+      the cap (dashes, then "max"), or has no space in it and another word after it;
+    - `upload`'s file, the first word, when a file of that name is there;
+    - `upload`'s minutes, the third word, when it is a number."""
+    for at, word in enumerate([*args, *([] if public_base is None else [public_base])]):
+        if not re.match(rf"\s*{_DASH}", word):
+            continue
+        if at < len(args):
+            if command == "upload" and (at == 0 and os.path.isfile(word)
+                                        or at == 2 and re.fullmatch("-[0-9]+", word)):
+                continue
+            if (command == "pay" and at == 2 and not _CAP_SHAPED.fullmatch(word)
+                    and (len(args) == 3 or re.search(r"\s", word))):
+                continue
+        raise UsageError(fmt("{}.", words(HELPER, "flag_unknown", (
+            own(command), word), cap=False)))
+
+
 def spending_cap(given: str | None = None) -> int | None:
     """The cap for a `pay` or an `upload`, in satoshis: ``given`` (the flag's number) or,
     with no flag, ``X402_MAX_SATS``; None when neither is there.  A whole number of 1 or
@@ -4080,8 +4130,9 @@ def _retry_locked(path: Path, record: dict, signing, sign_whole) -> requests.Res
         fallback = not (last.get("status") == 401 and not last.get("signed"))
     record["state"] = "presenting"
     # A record on disk may have been sent already (the save before a send is not
-    # undone by a crash), so the next send is never treated as the first.
-    record["sends"] = max(record.get("sends", 0), 1)
+    # undone by a crash), so one that holds no count is taken as sent once; a 0 is the
+    # count after a try the wallet did not sign: nothing was sent.
+    record.setdefault("sends", 1)
     return _send_pending(record, path, MAX_PAYMENT_ATTEMPTS, sign_whole, signing,
                          other_form=other_form, fallback=fallback)
 

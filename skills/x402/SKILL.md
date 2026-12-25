@@ -64,7 +64,7 @@ Handshake is automatic - never call it manually before `auth` or `pay`.
 
 3. **Route** - Match user intent to an endpoint:
    - `auth: true`, no payment → use **`auth`**
-   - `payment` with satoshis → use **`pay`** (do NOT ask user to confirm - consent is implicit by invoking this skill; typical costs are 1-100 sats). To bound what a call may cost, pass `--max-sats <N>` to `pay` or `upload` (where the user gave a budget, pass it): when the price quoted is above N the helper stops before paying and says the price, so tell the user the price and ask.
+   - `payment` with satoshis → use **`pay`** (do NOT ask user to confirm - consent is implicit by invoking this skill; typical costs are 1-100 sats). To bound what a call may cost, pass `--max-sats <N>` (satoshis, not dollars or cents) to `pay` or `upload`, always where the user gave a budget; for a budget in another money, pass a number you are sure is low enough. When the price quoted is above N the helper stops before paying and says the price in satoshis: then ask the user.
    - `auth: false` → plain curl, no skill needed
 
 4. **Call** - Run the appropriate command. For requests with a JSON body, pass it as the 4th argument:

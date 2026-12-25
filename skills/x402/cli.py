@@ -581,6 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- pay ---
     p_pay = subparsers.add_parser(
         "pay",
+        allow_abbrev=False,         # a flag is its whole name, as the script reads it
         help="BRC-31 auth + BRC-29 payment request (handles 402).",
     )
     p_pay.add_argument(
@@ -627,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- upload ---
     p_up = subparsers.add_parser(
         "upload",
+        allow_abbrev=False,
         help="UHRP file upload (pay /upload + PUT bytes + derive public URL).",
     )
     p_up.add_argument("file", help="Path to the file to upload.")
@@ -682,7 +684,33 @@ def _flags_first(argv: list) -> list:
             *(word for word in words if word not in flags)]
 
 
+def _known_words(argv: list) -> None:
+    """Refuse a word of a `pay` or an `upload` that looks like a flag and is none it knows,
+    as the script does (``payment.known_words``).  The parser's own marks are no such word:
+    ``-h``, ``--help``, and the first ``--``, after which it reads no flags."""
+    at = next((i for i, word in enumerate(argv) if not word.startswith("-")), None)
+    if at is None or argv[at] not in ("pay", "upload"):
+        return
+    from lib.payment import cap_words, known_words
+    command, rest, base = argv[at], cap_words(argv[at + 1:])[0], None
+    if "--" in rest:
+        rest.remove("--")
+    if command == "upload" and "--public-base" in rest:
+        i = rest.index("--public-base")
+        base = rest[i + 1] if i + 1 < len(rest) else None       # none: the parser says so
+        del rest[i:i + 2]
+    flags = ("--pay-again", "-h", "--help", *(("--again",) if command == "pay" else ()))
+    known_words(command, [word for word in rest if word not in flags and not (
+        command == "upload" and word.startswith("--public-base="))], base)
+
+
 def _main() -> int:
+    from lib.payment import UsageError
+    try:
+        _known_words(sys.argv[1:])
+    except UsageError as refused:
+        print_err("{}", refused)
+        return 2                    # as argparse refuses a flag
     parser = build_parser()
     args = parser.parse_args(_flags_first(sys.argv[1:]))
     if args.command == "pay" and args.again:
@@ -690,7 +718,7 @@ def _main() -> int:
         print_err("{}", own(NOT_AGAIN))
         return 2                    # as argparse refuses a flag
     if args.command in ("pay", "upload"):
-        from lib.payment import UsageError, spending_cap
+        from lib.payment import spending_cap
         try:                        # the flag's cap, else the environment's: read before any request
             args.max_sats = spending_cap(args.max_sats)
         except UsageError as refused:

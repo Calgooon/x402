@@ -243,19 +243,54 @@ def test_a_refusal_the_wallet_cannot_take_is_not_called_unsigned(
                          ids=["too large", "another failure"])
 def test_a_paid_send_the_wallet_cannot_take_to_sign_says_so_and_another_failure_keeps_its_words(
         door, monkeypatch, capsys, entry, refusal):  # noqa: F811
-    """The send that carries the payment is larger than the request that was quoted."""
+    """The send that carries the payment is larger than the request that was quoted.  What
+    this wallet did not sign was not sent, and the record counts no send of it."""
     door.manifest = {}
-    sizes = _wallet(monkeypatch, sign=refusal, large=lambda data: b"x-bsv-payment" in data)
+    signs = []                                  # not empty: this wallet signs any request
+    sizes = _wallet(monkeypatch, sign=refusal,
+                    large=lambda data: not signs and b"x-bsv-payment" in data)
     code, out, said = _run(monkeypatch, capsys, entry, *PAY)
     [record] = [json.loads(file.read_text()) for file in payment.PENDING_DIR.glob("*.json")]
     assert code == 1 and len(door.actions) == 1 and door.payments_presented() == []
-    assert (record["state"], record["sends"], record["answer_lost"]) == ("presenting", 4, True)
     if refusal is TOO_LARGE:
-        assert "the sends ran out: y" + SIGNING.format(max(sizes["createSignature"]))[1:] in said
-        assert "the send failed" not in said
+        assert (record["state"], record["sends"]) == ("presenting", 0)
+        assert "answer_lost" not in record
+        assert f"Payment {TXID}: y{SIGNING.format(max(sizes['createSignature']))[1:]}" in said
+        assert "this helper has not presented it to service.example.test" in said.lower()
+        assert "presented it to service.example.test 4 times" not in said
+        assert "no answer arrived" not in said and "the send" not in said
+        # A later run says the same of it, and presents it once the wallet signs it.
+        code, out, said = _run(monkeypatch, capsys, entry, "retry-payment", *REQUEST)
+        assert code == 1 and "no answer arrived" not in said and "has not presented it" in said
+        signs.append(True)
+        door.paid.append(answer(200, KEPT))
+        code, out, said = _run(monkeypatch, capsys, entry, *PAY)
+        assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 1
     else:
+        assert (record["state"], record["sends"], record["answer_lost"]) == (
+            "presenting", 4, True)
         assert "the sends ran out: the send failed (AuthRequestError). " in said
         assert "could not take a request this large" not in said
+
+
+@ENTRIES
+def test_a_send_that_reached_the_door_stays_counted_when_the_next_signing_is_refused(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    """The door answered the send 401; the wallet does not sign the same request anew."""
+    door.manifest = {}
+    signed = []
+
+    def large(data):
+        if b"x-bsv-payment" not in data or b"POST" not in data:     # the send, to sign
+            return False
+        signed.append(data)
+        return len(signed) > 1
+    _wallet(monkeypatch, sign=TOO_LARGE, large=large)
+    door.paid.append(answer(401, None, False))
+    code, out, said = _run(monkeypatch, capsys, entry, *PAY)
+    [record] = [json.loads(file.read_text()) for file in payment.PENDING_DIR.glob("*.json")]
+    assert code == 1 and len(door.actions) == 1 and len(door.payments_presented()) == 1
+    assert record["sends"] == 1 and "has not presented it" not in said
 
 
 # --- two records of one request -------------------------------------------------------------------
