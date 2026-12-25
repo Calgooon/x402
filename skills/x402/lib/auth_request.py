@@ -363,7 +363,7 @@ def authenticated_request(
                 sign_whole_multipart_content_type=sign_whole_multipart_content_type,
                 _paid=_paid,
             )
-        except QuoteWindowClosed as exc:
+        except AuthRequestError as exc:       # QuoteWindowClosed too
             exc.after_send = True             # the send answered 401 did reach the door
             raise
 

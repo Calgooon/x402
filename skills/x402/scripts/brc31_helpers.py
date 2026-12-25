@@ -57,8 +57,8 @@ require_requests()
 import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
-from lib.payment import (NOT_AGAIN, cap_words, handing_over, import_refund, paid_request,
-                         record_for, request_args, retry_payment, spending_cap)
+from lib.payment import (NOT_AGAIN, cap_words, handing_over, import_refund, known_words,
+                         paid_request, record_for, request_args, retry_payment, spending_cap)
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
@@ -97,6 +97,7 @@ def _pay_args():
     rest, cap = _capped(rest)
     pay_again = "--pay-again" in rest
     rest = [a for a in rest if a != "--pay-again"]
+    known_words("pay", rest)
     return (*request_args(rest), pay_again, cap)
 
 
@@ -262,6 +263,7 @@ def main():
             i = rest.index("--public-base")
             public_base = rest[i + 1]
             del rest[i : i + 2]
+        known_words("upload", rest, public_base)
         if len(rest) < 1:
             _stopped({"error": "UsageError", "message":
                       own("upload <file> [server] [retention_min] [--public-base URL]")})

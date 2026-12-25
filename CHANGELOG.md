@@ -3,10 +3,11 @@
 ## 1.1.15
 
 - **A caller can cap what one call may cost.** `pay` and `upload` take `--max-sats <N>`; `X402_MAX_SATS` is the same cap for a run that gives no flag, and the flag wins. A price quoted above the cap stops the run before the wallet is asked to pay: one line says the price, the cap and how to go on, stdout holds `quoted_sats` and `max_sats`, and no record is written. A run that goes on from an earlier record is not capped, and says so.
-- **A wallet that cannot take a request for its size is said as that.** An answer the wallet answers HTTP 413 to when asked to check it has the verdict `NOT VERIFIED`, with its size; a request it cannot sign says the same and is not sent. Neither is called a bad signature.
+- **A flag is its whole name, at both entry points.** `pay` and `upload` refuse, by name and before any request, a word that begins with a dash and is no flag of theirs, and say which they take; the cap is `--max-sats N` or `--max-sats=N`. A body, or a file's name, may still begin with a dash.
+- **A wallet that cannot take a request for its size is said as that.** An answer the wallet answers HTTP 413 to when asked to check it has the verdict `NOT VERIFIED`, with its size; a request it cannot sign says the same, is not sent, and is not counted as sent. Neither is called a bad signature.
 - **A stop names its own record's links.** With two records of one request, a stop for one carries that record's refund links only.
 - **An action's earlier requests are said as earlier.** A record with no txid of its own names those of earlier requests as that, in the run that asked and in every run after it.
-- **A run with no cap prints what it always has.**
+- **A run with no cap prints what it always has**, but for the words above that hold for every run: the refusal of an unknown flag, the wallet's refusal for size, whose links a stop names, and how a run with `--again` that learns nothing ends.
 
 ## 1.1.14
 
