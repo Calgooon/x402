@@ -743,8 +743,8 @@ CLOSED_KEEPS = (
     "wallet_tie", "request_tie",
 )
 # What a record closed as served-not-kept, or an upload's until its result is given, keeps
-# besides, for every released version of this helper to read (this one reads the ties).  No
-# other closed record holds the wallet's key or a digest of the body alone.
+# besides, for every version of this helper from 1.1.9 on to read (this one reads the ties).
+# No other closed record holds the wallet's key or a digest of the body alone.
 UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made), a saved

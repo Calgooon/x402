@@ -56,8 +56,11 @@ KEPT_ROW = pytest.mark.parametrize("row", [row for row in ROWS if ROWS[row][2] i
 
 @pytest.fixture
 def typed(door, monkeypatch):  # noqa: F811
-    """The door, each answer's type read as the HTTP library reads it."""
+    """The door, each answer's type read as the HTTP library reads it.  The library's guess
+    at an encoding nobody set is wrong for every text here, whichever version is installed:
+    a text comes out right only where its encoding is set before it is read."""
     door.type = JSON
+    monkeypatch.setattr(requests.Response, "apparent_encoding", "utf-16")
 
     def request(method, url, **kwargs):
         response = door._request(method, url, **kwargs)
