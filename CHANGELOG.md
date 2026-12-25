@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.17
+
+- **The skill keeps a budget over several calls by making them one at a time.** Each call is begun after the last has ended and is given what is left of the budget as its `--max-sats`; with nothing left the skill asks the user, and after the user's yes to a price it passes that price as the cap.
+- **The helper's code is 1.1.16's.** Its cap bounds one call; the budget over several is held by the skill's words (`skills/x402/SKILL.md`, step 3).
+
 ## 1.1.16
 
 - **Of two caps, the lower holds.** `--max-sats` and `X402_MAX_SATS` are both read on every `pay` and `upload`, and the cap in force is the lower: a flag above the environment's cap does not raise it. The stop for a price above the cap names the one that held, `--max-sats` or `X402_MAX_SATS`, and its next step fits it; `max_sats` on stdout is the cap that held. Each of the two that is there must be a whole number of 1 or more: one that is not is refused by name before any request, whatever the other holds.

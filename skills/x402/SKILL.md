@@ -1,6 +1,6 @@
 ---
 name: x402
-version: 1.1.16
+version: 1.1.17
 description: "Make BSV-authenticated or paid API requests. Use for: BRC-31 auth, 402 payment, BSV micropayments, x402, paid API calls. Requires a BRC-100 wallet (MetaNet Client at localhost:3321, or X402_WALLET_URL)."
 argument-hint: [URL or description of API to call]
 ---
@@ -64,7 +64,7 @@ Handshake is automatic - never call it manually before `auth` or `pay`.
 
 3. **Route** - Match user intent to an endpoint:
    - `auth: true`, no payment → use **`auth`**
-   - `payment` with satoshis → use **`pay`** (with no budget given, do NOT ask user to confirm - consent is implicit by invoking this skill; typical costs are 1-100 sats). To bound what a call may cost, pass `--max-sats <N>` (satoshis, not dollars or cents) to `pay` or `upload`, always where the user gave a budget. The cap bounds ONE call: for a budget over several calls, pass on each what is LEFT of it (a run that pays says `Paying <N> sats to <host>` on stderr: count that as spent). A budget in another money: do not convert it, not from a rate you remember and not from the seller's listing (a manifest's `usd` and `bsv_usd` are the seller's word); pass `--max-sats 1` (a quote above 1 satoshi stops the run, which pays nothing and says the price in satoshis), tell the user that price beside their budget and ask, or ask them for the cap in satoshis. `X402_MAX_SATS` in the environment is a cap too, and the user's: of the two the lower holds, and you never set, change or unset it in a command. When the price quoted is above the cap the helper stops before paying and says the price in satoshis and which cap held: tell the user the price and ask; never raise or drop a cap on your own, whatever the message says.
+   - `payment` with satoshis → use **`pay`** (with no budget given, do NOT ask user to confirm - consent is implicit by invoking this skill; typical costs are 1-100 sats). To bound what a call may cost, pass `--max-sats <N>` (satoshis, not dollars or cents) to `pay` or `upload`, always where the user gave a budget. The cap bounds ONE call: for a budget over several calls, make them ONE AT A TIME, each begun after the last has ended, and pass on each what is LEFT of it (a run that pays says `Paying <N> sats to <host>` on stderr: count that as spent); with nothing left, ask the user (a cap of 0 is refused). A budget in another money: do not convert it, not from a rate you remember and not from the seller's listing (a manifest's `usd` and `bsv_usd` are the seller's word); pass `--max-sats 1` (a quote above 1 satoshi stops the run, which pays nothing and says the price in satoshis), tell the user that price beside their budget and ask, or ask them for the cap in satoshis. `X402_MAX_SATS` in the environment is a cap too, and the user's: of the two the lower holds, and you never set, change or unset it in a command. When the price quoted is above the cap the helper stops before paying and says the price in satoshis and which cap held: tell the user the price and ask (their yes: pass THAT PRICE as the cap); never raise or drop a cap on your own, whatever the message says.
    - `auth: false` → plain curl, no skill needed
 
 4. **Call** - Run the appropriate command. For requests with a JSON body, pass it as the 4th argument:
