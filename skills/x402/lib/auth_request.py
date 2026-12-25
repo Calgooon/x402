@@ -29,7 +29,7 @@ from urllib.parse import urlparse
 
 from lib.serialize import serialize_request, serialize_response
 from lib.headers import filter_signable_headers, build_auth_headers
-from lib.channels import fmt, own, say
+from lib.channels import capital, fmt, own, say
 from lib.metanet import get_identity_key, create_signature, _call
 from lib.nonce import generate_nonce, generate_request_id, nonce_to_base64
 from lib.session import Session, clear_session
@@ -65,6 +65,18 @@ class QuoteWindowClosed(AuthRequestError):
     after_send = False
 
 
+# The verdict of an answer the wallet did not take to check, for its size: neither a signature
+# that checked nor one that did not.  ``response.unverified`` says it in words.
+NOT_VERIFIED = "NOT VERIFIED"
+
+
+def _too_large(call: str, what, size: int, so) -> own:
+    """The wallet answered HTTP 413 to ``call``: ``what`` it was asked about, its size as
+    signed, and what that means (``so``)."""
+    return fmt("your wallet could not take a request this large (it answered HTTP 413 to /{}): "
+               "{} is {} bytes as signed; {}", own(call), what, size, so)
+
+
 def verify_response(response, session: Session, request_id_bytes: bytes) -> str:
     """Verify the response payload against the session identity and request ID."""
     h = {k.lower(): v for k, v in response.headers.items()}
@@ -84,13 +96,21 @@ def verify_response(response, session: Session, request_id_bytes: bytes) -> str:
                     if k != "content-type"]
         payload = serialize_response(request_id_bytes, response.status_code,
                                      signable, response.content or None)
-        result = _call("verifySignature", {
-            "data": list(payload),
-            "signature": list(bytes.fromhex(h["x-bsv-auth-signature"])),
-            "protocolID": AUTH_PROTOCOL,
-            "keyID": f"{nonce} {session.client_nonce_b64}",
-            "counterparty": session.server_identity_key,
-        })
+        try:
+            result = _call("verifySignature", {
+                "data": list(payload),
+                "signature": list(bytes.fromhex(h["x-bsv-auth-signature"])),
+                "protocolID": AUTH_PROTOCOL,
+                "keyID": f"{nonce} {session.client_nonce_b64}",
+                "counterparty": session.server_identity_key,
+            })
+        except Exception as refused:
+            if not getattr(refused, "too_large", False):
+                raise
+            response.unverified = _too_large(
+                "verifySignature", fmt("the answer to check, HTTP {},", response.status_code),
+                len(payload), fmt("this wallet could not verify it"))
+            return NOT_VERIFIED
         return "signed" if result.get("valid") is True else "BAD SIGNATURE"
     except Exception:
         # Never expose wallet error payloads, keys, or auth metadata here.
@@ -256,6 +276,12 @@ def authenticated_request(
             counterparty=session.server_identity_key,
         )
     except Exception as e:
+        if getattr(e, "too_large", False):
+            said = _too_large("createSignature", fmt("the request to sign"), len(serialized),
+                              fmt("this wallet could not sign it, and it was not sent"))
+            unsigned = AuthRequestError(fmt("{}.", capital(said)))
+            unsigned.unsent = said              # the clause, for a caller's own sentence
+            raise unsigned from e
         raise AuthRequestError(fmt("Failed to sign request: {}", e)) from e
 
     # -----------------------------------------------------------------------
@@ -310,6 +336,8 @@ def authenticated_request(
     response.signature_verdict = verify_response(response, session, request_id_bytes)
     if response.signature_verdict != "signed":
         say("Response: {} {}", response.status_code, own(response.signature_verdict))
+    if response.signature_verdict == NOT_VERIFIED:
+        say("{}.", capital(response.unverified))
 
     if response.status_code == 401 and _allow_session_refresh:
         if _again is not None:

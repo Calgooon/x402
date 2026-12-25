@@ -56,10 +56,14 @@ def given(result: dict) -> None:
         payment.result_given(Path(result["record"]))
 
 
+# What a stop carries on the data channel beside its message: the last two are the price a
+# door quoted and the cap it was above (payment._over_cap).
+STOP_FIELDS = ("refund_links", "upload", "action", "quoted_sats", "max_sats")
+
+
 def stop_fields(exc) -> dict:
     """What a stop carries on the data channel beside its message."""
-    return {key: getattr(exc, key) for key in ("refund_links", "upload", "action")
-            if getattr(exc, key, None)}
+    return {key: getattr(exc, key) for key in STOP_FIELDS if getattr(exc, key, None)}
 
 
 def _carried(error: UploadError, ending) -> UploadError:
@@ -165,6 +169,7 @@ def do_upload(
     public_base: str | None = None,
     verify: bool = True,
     pay_again: bool = False,
+    max_sats: int | None = None,
 ) -> dict:
     """Upload ``file_path`` to a UHRP storage ``server`` and return its URL.
 
@@ -172,7 +177,8 @@ def do_upload(
     Returns a dict with ``publicURL`` (or ``None`` + a ``note`` when it can't
     be derived), the ``objectKey``, sats paid, when the hosting ends, the payment's
     ``record`` and a verify result.  Until ``given(result)`` is called, the same upload
-    gives this result again and pays nothing.
+    gives this result again and pays nothing.  ``max_sats``: a cap on the price of the
+    upload's own payment, as ``paid_request`` takes it.
     """
     if not os.path.isfile(file_path):
         raise UploadError(fmt("file not found: {}", file_path))
@@ -194,10 +200,12 @@ def do_upload(
     try:
         # Another file of the same size is another request: the key carries its sha256.
         resp = paid_request("POST", f"{base}/upload", body=body, pay_again=pay_again,
-                            request_tag="file-sha256:" + facts["sha256"], upload=facts)
+                            request_tag="file-sha256:" + facts["sha256"], upload=facts,
+                            max_sats=max_sats)
     except PaymentError as exc:
         stop = UploadError(fmt("/upload stopped: {}", exc))
-        stop.upload = getattr(exc, "upload", None)
+        for key in ("upload", "quoted_sats", "max_sats"):
+            setattr(stop, key, getattr(exc, key, None))
         raise _carried(stop, exc) from exc
     try:
         return _after_paid(resp, data, facts, base, verify)

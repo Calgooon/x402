@@ -566,5 +566,9 @@
  [
   "error",
   "pay takes no --again: to buy this request again on purpose, give --pay-again"
+ ],
+ [
+  "flag",
+  "--max-sats"
  ]
 ]

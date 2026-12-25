@@ -317,29 +317,31 @@ def said(record: dict) -> own:
         named = own(txid) if valid_txid(txid) else None
         form = "action_sent" if state == SENT and named else "action_unsent"
         return fmt("{}. {}. {}{}.", lead, words(HELPER, form, named),
-                   _named(record, txid, later=True), words(NEXT, "not_again"))
+                   _named(record, txid), words(NEXT, "not_again"))
     if state == NOT_SENT:
         return fmt("{}. {}.", lead, words(HELPER, "action_not_made" if record["action"]["no_send"]
                                           else "action_not_sent"))
-    return fmt("{}. {}", lead, _open_words(record, later=True))
+    return fmt("{}. {}", lead, _open_words(record))
 
 
-def _named(record: dict, said=None, later: bool = False) -> own:
-    """The txids the wallet named, but the one already ``said``.  ``later``: to a run after
-    the one that asked, a record with no txid of its own holds an earlier request's."""
+def _named(record: dict, said=None) -> own:
+    """The txids the wallet named, but the one already ``said``.  A record with no txid of
+    its own holds only those of earlier requests, and they are said so: to the run that
+    asked and to every run after it."""
     txids = list(dict.fromkeys(_txids(record)))
     left = [txid for txid in txids if txid != said]
     if not left:
         return own("")
-    if later and not valid_txid(record.get("txid")):
-        return fmt("{}. ", words(HELPER, "action_named_before", left))
+    if not valid_txid(record.get("txid")):
+        return fmt("{}. ", words(HELPER, "action_named_before", *left) if len(left) == 1
+                   else words(HELPER, "action_named_earlier", left))
     return fmt("{}. ", words(HELPER, "action_named", *left) if len(txids) == 1
                else words(HELPER, "action_named_some", left))
 
 
-def _open_words(record: dict, later: bool = False) -> own:
+def _open_words(record: dict) -> own:
     kept = record["action"]
     named = kept["description"]
     return fmt("{}. {}{}. {}.", words(COND, "action_may_be", own(
-        "MADE" if kept["no_send"] else "SENT")), _named(record, later=later), words(NEXT, "action_look", fmt(
+        "MADE" if kept["no_send"] else "SENT")), _named(record), words(NEXT, "action_look", fmt(
             " (described as {})", str(named)) if named else own("")), words(NEXT, "not_again"))

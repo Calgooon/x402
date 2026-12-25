@@ -124,8 +124,8 @@ The `/x402` command is the entry point. You can use it conversationally or with 
 | `/x402 list` | List all registered agents with capabilities and pricing |
 | `/x402 discover <agent>` | Fetch the x402-info manifest - endpoints, schemas, pricing, error codes |
 | `/x402 auth <METHOD> <agent/path>` | Make a BRC-31 authenticated request (no payment) |
-| `/x402 pay <METHOD> <agent/path> [body] [--pay-again]` | Make an authenticated + paid request (auto-handles 402 flow, auto-internalizes refunds); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase, except one the door served and keeps no answer for ("One request, one payment") |
-| `upload <file> [server] [minutes]` | Pay for a place for the file, send it there, and return its public URL; run again after a run that did not finish, it uses the same paid place, or gives the stored file's result, and says when it was paid for |
+| `/x402 pay <METHOD> <agent/path> [body] [--pay-again] [--max-sats N]` | Make an authenticated + paid request (auto-handles 402 flow, auto-internalizes refunds); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase, except one the door served and keeps no answer for ("One request, one payment"); with `--max-sats N`, stops before paying when the price quoted is above N satoshis ("A cap on what a call may cost") |
+| `upload <file> [server] [minutes] [--max-sats N]` | Pay for a place for the file (no more than the cap, when one is given), send it there, and return its public URL; run again after a run that did not finish, it uses the same paid place, or gives the stored file's result, and says when it was paid for |
 | `retry-upload <record>` | Send a paid upload's file again to the place its payment bought, or give a stored file's result; never pays ("A paid upload that does not finish") |
 | `retry-payment <METHOD> <agent/path> [body]`, `retry-payment <json>` or `retry-payment <record>` | After a cut-off: finds the record of that request (as given to `pay`) or action (as given to `execute-action`), or takes the record's path ("The request finds its record"). Presents a saved payment again, never a new one; for a served request, gets the answer the service kept ("A given answer can be asked for again"); for an action, says what is known and asks the wallet nothing. Each says when the payment was made, or the wallet asked ("An earlier payment's answer says when") |
 | `/x402 execute-action <json> [--again]` | Broadcast a pending action template (e.g. a 1Sat inscription) returned by `pay`, after you confirm; the same action is asked of your wallet once ("One action, one request to the wallet") |
@@ -135,6 +135,12 @@ The `/x402` command is the entry point. You can use it conversationally or with 
 Agent names (`banana`, `bsv-storage`, `whisper`, etc.) resolve automatically. Full URLs work too.
 
 Results are on stdout (the JSON result, and a paid response body as the service sent it); what the helper says while it works is on stderr, one line per message. When a command of `scripts/brc31_helpers.py` stops with an error, its sentence, what to do next included, is the JSON `message` on stdout and may not also be on stderr, so read both; `cli.py` prints that sentence on stderr, as `Error: ...`. When the result of `execute-action` cannot be written to stdout, stderr says that the transaction was sent, its txid and inscription id, and that the action must not be executed again (under `noSend`, that it was made and not sent); the exit code is 1.
+
+### A cap on what a call may cost
+
+`pay` and `upload` take `--max-sats <N>`, a whole number of satoshis, 1 or more, anywhere among their words. The helper holds the cap against the price in the service's signed 402 that this run reads, the quote it then pays (`_quote_and_pay` in `lib/payment.py`). When that price is above N the run stops before the wallet is asked for anything that spends: it exits 1, says in one line the price, the cap and how to go on, and puts both on stdout as numbers, `quoted_sats` and `max_sats`. It writes no payment record, and the earlier records a `--pay-again` run passes over are left as they were. A price at N or below is paid, and the run prints what a run with no cap prints. A run that goes on from an earlier record makes no new payment request, so no cap applies to it, and it says so in a line.
+
+`X402_MAX_SATS` is the same cap for every `pay` and `upload` run that gives no flag; the flag wins. A value that is no whole number of 1 or more, in the flag or in the environment, is refused by name before any request. With neither there is no cap. `execute-action` takes none: what an action costs is for the wallet to show. All of it is held by `tests/test_max_sats.py`.
 
 ## Examples
 
@@ -195,7 +201,8 @@ All payment is automatic - no confirmation prompts for typical micropayments (1â
 
 | Version | State |
 |:--|:--|
-| **1.1.14** | Current. An answer to an earlier payment says when it was paid for. |
+| **1.1.15** | Current. A caller can cap what one call may cost. |
+| 1.1.14 | Superseded. Update when convenient. |
 | 1.1.13 | Superseded. Update when convenient. |
 | 1.1.12 | Superseded. Update when convenient. |
 | 1.1.11 | Superseded. Update when convenient. |
@@ -397,7 +404,7 @@ Every wallet call goes to `X402_WALLET_URL` (default `http://localhost:3321`). S
 
 BRC-31 sessions are cached in `~/.local/share/brc31-sessions/` as `SHA256(server_url + "\n" + client_identity_key)[:16].json`, and each file records the identity that opened it. A session is only reused by the wallet that opened it: when the wallet reports a different identity key, the helper handshakes afresh. Session files from versions before 1.1.1 (keyed by server URL only) are deleted on first use.
 
-Authenticated responses include a verdict column beside the HTTP status: `signed`, `UNSIGNED`, or `BAD SIGNATURE`. Both `auth` and `pay` verify BRC-104 response signatures with the session's server identity, request ID, status, signed headers, and raw body, including 400/402/500 refusals. Missing or invalid signatures print a warning and make the command exit nonzero. An unverified 402 never triggers payment.
+Authenticated responses include a verdict column beside the HTTP status: `signed`, `UNSIGNED`, `BAD SIGNATURE`, or `NOT VERIFIED`. `NOT VERIFIED` is an answer the wallet did not take to check, for its size (it answered HTTP 413): the helper says so, with the size of the answer as signed, and does not call it a bad signature; a request the wallet cannot take to sign is said the same way, and is not sent (`tests/test_exact_statements.py`). Both `auth` and `pay` verify BRC-104 response signatures with the session's server identity, request ID, status, signed headers, and raw body, including 400/402/500 refusals. Missing or invalid signatures print a warning and make the command exit nonzero. An unverified 402 never triggers payment.
 
 Both session entries report a clear error when no URL is supplied. To preview all cached session filenames without deleting anything or prompting:
 
@@ -415,6 +422,7 @@ Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the perma
 
 See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
 
+- **1.1.15** - `pay` and `upload` take `--max-sats <N>` (or `X402_MAX_SATS`): a price quoted above the cap stops the run before the wallet is asked to pay, with the price and the cap in one line and as numbers. A wallet that cannot take a request for its size is said as that, a stop names its own record's links, and an action's earlier requests are said as earlier.
 - **1.1.14** - An answer to an earlier payment, and what is known of an earlier action, say when it was paid for or asked, in UTC and as how long ago; `retry-payment` given a request says so when another run of it is still working, and gives no answer meanwhile.
 - **1.1.13** - `retry-payment` takes the request as `pay` takes it, or the action as `execute-action` takes it, and finds its record itself; it still never pays and never asks the wallet for a transaction. A record's path is followed when the record has closed, a kept answer is given as the text the service signed, and a closed record holds two digests by which the same request from the same wallet finds it.
 - **1.1.12** - `execute-action` writes the action's record before it asks the wallet, waits five minutes for an approval, says each ending as it is known, and does not ask again for the same action unless `--again` says so; `retry-payment` on the record of a served request gives the answer the service kept, or one line saying there is none, and never pays.

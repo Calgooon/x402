@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.15
+
+- **A caller can cap what one call may cost.** `pay` and `upload` take `--max-sats <N>`; `X402_MAX_SATS` is the same cap for a run that gives no flag, and the flag wins. A price quoted above the cap stops the run before the wallet is asked to pay: one line says the price, the cap and how to go on, stdout holds `quoted_sats` and `max_sats`, and no record is written. A run that goes on from an earlier record is not capped, and says so.
+- **A wallet that cannot take a request for its size is said as that.** An answer the wallet answers HTTP 413 to when asked to check it has the verdict `NOT VERIFIED`, with its size; a request it cannot sign says the same and is not sent. Neither is called a bad signature.
+- **A stop names its own record's links.** With two records of one request, a stop for one carries that record's refund links only.
+- **An action's earlier requests are said as earlier.** A record with no txid of its own names those of earlier requests as that, in the run that asked and in every run after it.
+- **A run with no cap prints what it always has.**
+
 ## 1.1.14
 
 - **An earlier payment's answer says when it was paid for.** Every answer to a payment another run made (`retry-payment`, a `pay` or `upload` that goes on from an earlier record, `retry-upload`) holds `paid_at` and `paid_ago`, and says both in words on stdout and stderr. A record that does not hold its time is said to be so.

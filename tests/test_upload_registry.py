@@ -45,5 +45,5 @@ def test_skill_helper_defaults_to_registry_storage(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["helper", "upload", "report.txt"])
     module.main()
     assert calls == [("report.txt", "bsv-storage", {
-        "retention_minutes": 525600, "public_base": None, "pay_again": False,
+        "retention_minutes": 525600, "public_base": None, "pay_again": False, "max_sats": None,
     })]

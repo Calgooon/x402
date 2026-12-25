@@ -1,6 +1,6 @@
 ---
 name: x402
-version: 1.1.14
+version: 1.1.15
 description: "Make BSV-authenticated or paid API requests. Use for: BRC-31 auth, 402 payment, BSV micropayments, x402, paid API calls. Requires a BRC-100 wallet (MetaNet Client at localhost:3321, or X402_WALLET_URL)."
 argument-hint: [URL or description of API to call]
 ---
@@ -45,10 +45,10 @@ All operations use the helper script bundled with this skill. All commands outpu
 | `python3 ./scripts/brc31_helpers.py list` | List all agents from the x402agency.com registry |
 | `python3 ./scripts/brc31_helpers.py discover <name_or_url>` | Learn server endpoints, auth requirements, costs |
 | `python3 ./scripts/brc31_helpers.py auth <METHOD> <name_or_url> [body]` | Authenticated request (no payment) |
-| `python3 ./scripts/brc31_helpers.py pay <METHOD> <name_or_url> [body] [--pay-again]` | Authenticated + paid request (auto-handles 402); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase (pays again), except one the door served and keeps no answer for (it stops); `--pay-again` only on the user's decision |
+| `python3 ./scripts/brc31_helpers.py pay <METHOD> <name_or_url> [body] [--pay-again] [--max-sats N]` | Authenticated + paid request (auto-handles 402); resumes an open record of the same request instead of paying again; a request already served or refunded is a new purchase (pays again), except one the door served and keeps no answer for (it stops); `--pay-again` only on the user's decision |
 | `python3 ./scripts/brc31_helpers.py retry-payment <METHOD> <name_or_url> [body]`, or `retry-payment '<action_json>'` | After a cut-off, with the same request `pay` was given, or the same action `execute-action` was given: finds its record, and presents the saved payment again (or one the wallet made after its answer was lost), gives the paid answer again from the copy the agent kept, or says what is known of the action. Never a new payment or transaction. A record's path is taken too |
 | `python3 ./scripts/brc31_helpers.py import-refund <saved-file>` | Import a saved refund without resending the payment |
-| `python3 ./scripts/brc31_helpers.py upload <file> <name_or_url> [retention_min] [--public-base URL]` | UHRP file upload: pays `/upload`, PUTs the bytes, returns the public URL |
+| `python3 ./scripts/brc31_helpers.py upload <file> <name_or_url> [retention_min] [--public-base URL] [--max-sats N]` | UHRP file upload: pays `/upload`, PUTs the bytes, returns the public URL |
 | `python3 ./scripts/brc31_helpers.py retry-upload <record>` | Sends a paid upload's file again to the place its payment bought, or gives a stored file's result; never pays |
 | `python3 ./scripts/brc31_helpers.py identity` | Get wallet's 66-char hex identity key |
 | `python3 ./scripts/brc31_helpers.py execute-action <json> [--again]` | Execute a pending action template once (broadcasts inscription tx after user confirms); `--again` only on the user's decision |
@@ -64,7 +64,7 @@ Handshake is automatic - never call it manually before `auth` or `pay`.
 
 3. **Route** - Match user intent to an endpoint:
    - `auth: true`, no payment → use **`auth`**
-   - `payment` with satoshis → use **`pay`** (do NOT ask user to confirm - consent is implicit by invoking this skill; typical costs are 1-100 sats)
+   - `payment` with satoshis → use **`pay`** (do NOT ask user to confirm - consent is implicit by invoking this skill; typical costs are 1-100 sats). To bound what a call may cost, pass `--max-sats <N>` to `pay` or `upload` (where the user gave a budget, pass it): when the price quoted is above N the helper stops before paying and says the price, so tell the user the price and ask.
    - `auth: false` → plain curl, no skill needed
 
 4. **Call** - Run the appropriate command. For requests with a JSON body, pass it as the 4th argument:
