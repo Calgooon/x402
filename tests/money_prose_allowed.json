@@ -562,5 +562,9 @@
  [
   "error",
   "Give retry-payment a record's path, a request as `pay` takes it, or an action as `execute-action` takes it."
+ ],
+ [
+  "error",
+  "pay takes no --again: to buy this request again on purpose, give --pay-again"
  ]
 ]
