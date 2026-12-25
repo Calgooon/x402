@@ -40,5 +40,5 @@ The hosted checks run all five on every pull request to main (`.github/workflows
 ## What it never does
 - It never says where the money is when it does not know. It says what the wallet and the agent told it, and what to do next: `tests/test_money_words.py`. An answer the wallet could not take to check, for its size, is said as that and not as a bad signature; a txid the wallet named for an earlier request of an action is said as that: `tests/test_exact_statements.py`.
 - A run that fails never makes a second payment to cure it. A request already served or refunded is settled: buying it again is a new purchase.
-- It sets no price limit of its own: what may be spent is for the user's wallet to allow, and for the cap the payer gives.
+- It sets no price limit of its own: what may be spent is for the user's wallet to allow, and what one call may cost for the cap the payer gives. A budget over several calls is held by the skill's words, not by the helper, whose cap bounds one call: Claude makes the calls one at a time, each begun after the last has ended, and passes on each what is left of it (`skills/x402/SKILL.md`).
 - The skill tells Claude never to publish a prepared transaction on its own: it shows the cost and asks the user first (`skills/x402/SKILL.md`).

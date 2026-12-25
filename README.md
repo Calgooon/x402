@@ -142,7 +142,7 @@ Results are on stdout (the JSON result, and a paid response body as the service 
 
 `X402_MAX_SATS` is a cap for every `pay` and `upload` run of its environment. Both are read, and of two caps the lower holds: a flag above the environment's cap does not raise it. The stop names the cap that held, `--max-sats` or `X402_MAX_SATS`, and `max_sats` is that cap; where the environment's is below the price, the stop says that a higher flag does not raise it. A value that is no whole number of 1 or more, in the flag or in the environment, is refused by name before any request, whatever the other holds. With neither there is no cap.
 
-The cap bounds one call, in satoshis; the helper knows no rate. A caller with a budget for several calls passes on each what is left of it: a run that pays says `Paying <N> sats to <host>` on stderr before it asks the wallet to pay. A caller whose budget is in another money passes `--max-sats 1`: a quote above 1 satoshi stops the run, which pays nothing and says the price in satoshis. `execute-action` takes none: what an action costs is for the wallet to show. All of it is held by `tests/test_max_sats.py`.
+The cap bounds one call, in satoshis; the helper knows no rate. A budget over several calls is kept by the skill's words (`skills/x402/SKILL.md`, step 3), not by the helper: the skill makes the calls one at a time, each begun after the last has ended, and passes on each what is left of the budget, counting as spent what a run that pays says on stderr before it asks the wallet to pay, `Paying <N> sats to <host>`. A caller whose budget is in another money passes `--max-sats 1`: a quote above 1 satoshi stops the run, which pays nothing and says the price in satoshis. `execute-action` takes none: what an action costs is for the wallet to show. What the helper does here is held by `tests/test_max_sats.py`.
 
 ## Examples
 
@@ -203,7 +203,8 @@ All payment is automatic - no confirmation prompts for typical micropayments (1â
 
 | Version | State |
 |:--|:--|
-| **1.1.16** | Current. Of two caps the lower holds; a word with no place is refused. |
+| **1.1.17** | Current. The skill keeps a budget over several calls one call at a time. |
+| 1.1.16 | Superseded. Update when convenient. |
 | 1.1.15 | Superseded. Update when convenient. |
 | 1.1.14 | Superseded. Update when convenient. |
 | 1.1.13 | Superseded. Update when convenient. |
@@ -425,6 +426,7 @@ Run checks with `python3 -m pytest -q`. `tests/test_one_payment.py` is the perma
 
 See [CHANGELOG.md](CHANGELOG.md). Update; a copy older than 1.1.3 (1.1.2 included) should be updated before it is used for a payment.
 
+- **1.1.17** - The skill keeps a budget over several calls by making them one at a time, each begun after the last has ended, and passing on each what is left of it; the helper's cap bounds one call, and its code is 1.1.16's.
 - **1.1.16** - Of `--max-sats` and `X402_MAX_SATS` the lower holds, and the stop says which held; `pay`, `upload` and `execute-action` refuse, by name and before any request, a word past their last place.
 - **1.1.15** - `pay` and `upload` take `--max-sats <N>` (or `X402_MAX_SATS`): a price quoted above the cap stops the run before the wallet is asked to pay, with the price and the cap in one line and as numbers. A wallet that cannot take a request for its size is said as that, a stop names its own record's links, and an action's earlier requests are said as earlier.
 - **1.1.14** - An answer to an earlier payment, and what is known of an earlier action, say when it was paid for or asked, in UTC and as how long ago; `retry-payment` given a request says so when another run of it is still working, and gives no answer meanwhile.
