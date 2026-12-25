@@ -1,0 +1,335 @@
+"""1.1.13: a record is found by the request, or the action, itself.
+
+`retry-payment` takes a record's path, or in its place what `pay` takes (the request) or what
+`execute-action` takes (the action's JSON), and goes on with that request's own record,
+wherever it now is.  It makes no payment and asks the wallet for no transaction, whatever it
+is given.  A record's path is followed when the record has moved, and a paid answer is printed
+in one form however often it is given.
+
+The same faked door and wallet as tests/test_payment_status.py.  No socket is reached.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+import requests
+
+import test_payment_status
+from lib import channels, metanet, payment, registry
+from test_action_and_kept_copy import (ACTION, LATE, NO_SEND, SECOND, WAS_SENT, Asked, _disk,
+                                       _execute, _files, asked)  # noqa: F401  (the fixture)
+from test_paid_upload_unfinished import ENTRIES, _paid, _run, storage  # noqa: F401
+from test_payment_status import (KEPT, SERVED, SERVER, TXID, URL, answer,
+                                 door)  # noqa: F401  (the fixture)
+from test_served_and_given import BODY, PAY, REPLAYED
+
+REQUEST = PAY[1:]
+OTHER_BODY = '{"input": "other"}'
+OTHER = ["POST", URL, OTHER_BODY]
+NO_RECORD = "This request has no record here"
+
+
+def _retry(monkeypatch, capsys, entry, *argv):
+    return _run(monkeypatch, capsys, entry, "retry-payment", *argv)
+
+
+def _buy(door, monkeypatch, capsys, request, txid, body, *flags):  # noqa: F811
+    """``request`` paid with ``txid`` and served with ``body``, a minute after the last."""
+    door.now[0] += 60
+    door.quotes, door.txids = 1, [txid]
+    door.paid.append(answer(200, body))
+    code, out, _ = _run(monkeypatch, capsys, "helpers", "pay", *request, *flags)
+    assert code == 0
+    return out
+
+
+def _asks_about(door, monkeypatch, txid, body):  # noqa: F811
+    """The door keeps ``body`` for the payment ``txid``; the status route of any other fails."""
+    monkeypatch.setattr(test_payment_status, "ROUTE", f"{SERVER}/payments/{txid}")
+    door.status.append(answer(200, {"txid": txid, "state": "served", "kept_at": 1,
+                                    "answer": {"status": 200, "body": body}}))
+
+
+# --- the request's own record -------------------------------------------------------------------
+
+@ENTRIES
+@pytest.mark.parametrize("which", ["the first", "the second"])
+def test_of_two_requests_to_one_address_each_gets_its_own_answer(
+        door, monkeypatch, capsys, entry, which):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, {"answer": "one"})
+    _buy(door, monkeypatch, capsys, OTHER, SECOND, {"answer": "two"})
+    request, txid, body = ((REQUEST, TXID, {"answer": "one"}) if which == "the first" else
+                           (OTHER, SECOND, {"answer": "two"}))
+    _asks_about(door, monkeypatch, txid, body)
+    disk, presented = _disk(), len(door.payments_presented())
+    code, out, said = _retry(monkeypatch, capsys, entry, *request)
+    assert code == 0 and out["payment"]["txid"] == txid, said
+    assert (json.loads(out["body"]) if entry == "helpers" else out)["answer"] == body["answer"]
+    assert len(door.actions) == 2 and len(door.payments_presented()) == presented
+    assert _disk() == disk
+
+
+@ENTRIES
+def test_an_open_payment_is_gone_on_with(door, monkeypatch, capsys, entry):  # noqa: F811
+    door.paid.extend([requests.ConnectionError("lost")] * 10)
+    door.manifest = {}
+    assert _run(monkeypatch, capsys, entry, *PAY)[0] == 1
+    [path] = payment.PENDING_DIR.glob("*.json")
+    door.now[0] = json.loads(path.read_text())["created_at"] + 60
+    door.paid[:] = [answer(200, KEPT)]
+    # The same JSON body in another order and spacing is the same request, as for `pay`.
+    code, out, _ = _retry(monkeypatch, capsys, entry, "post", URL, '{ "input" : "hello" }')
+    assert code == 0 and out["payment"]["recovered"] == "presented_again"
+    assert len(door.actions) == 1 and len(set(door.payments_presented())) == 1
+
+
+@ENTRIES
+@pytest.mark.parametrize("ends", ["open", "delivered", "refused"])
+def test_the_request_does_what_its_record_s_path_does(
+        door, monkeypatch, capsys, entry, ends):  # noqa: F811
+    if ends == "refused":
+        Asked(monkeypatch).how = {"error": "User denied the request"}
+    door.paid.append(answer(200, KEPT) if ends == "delivered" else answer(402, {"code": "NO"}))
+    _run(monkeypatch, capsys, entry, *PAY)
+    [path] = [f for folder in ("pending", "closed")
+              for f in (payment.PENDING_DIR.parent / folder).glob("*.json")]
+    disk, seen = _disk(), []
+    for argv in ([str(path)], REQUEST):
+        door.now[0] = 1000 + 400
+        door.status[:] = [answer(200, SERVED)] if ends == "delivered" else []
+        door.manifest = {"capabilities": {"paymentStatus": "/payments/{txid}"}
+                         if ends == "delivered" else {}}
+        for file, content in disk.items():
+            open(file, "wb").write(content)
+        seen.append(_retry(monkeypatch, capsys, entry, *argv))
+    assert seen[0] == seen[1] and str(path) in seen[0][2]
+
+
+@ENTRIES
+@pytest.mark.parametrize("request_", [REQUEST, REQUEST[:2], [*REQUEST, "--pay-again"]],
+                         ids=["a body", "no body", "--pay-again"])
+def test_a_request_with_no_record_is_said_in_one_line(
+        door, net, monkeypatch, capsys, entry, request_):  # noqa: F811
+    code, out, said = _retry(monkeypatch, capsys, entry, *request_)
+    line = out["message"] if entry == "helpers" else said.strip()
+    assert code == 1 and "\n" not in line and NO_RECORD in line
+    assert "knows of no payment it made for it on this machine" in line and "30 days" in line
+    assert net.wallet_calls == [] and door.actions == [] and door.requests == []
+
+
+def test_another_request_s_record_is_not_this_one_s(door, net, monkeypatch, capsys):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    calls, asked_for = len(net.wallet_calls), len(door.requests)
+    for request in (OTHER, REQUEST[:2], ["PUT", *REQUEST[1:]], ["POST", URL + "?a=1", BODY]):
+        code, out, _ = _retry(monkeypatch, capsys, "helpers", *request)
+        assert code == 1 and NO_RECORD in out["message"] and TXID not in out["message"]
+    assert len(net.wallet_calls) == calls and len(door.requests) == asked_for
+    assert len(door.actions) == 1
+
+
+@ENTRIES
+def test_of_a_request_bought_twice_the_newest_is_taken_and_each_is_named(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, SECOND, {"answer": "one"})
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, {"answer": "two"}, "--pay-again")
+    _asks_about(door, monkeypatch, TXID, {"answer": "two"})
+    code, out, said = _retry(monkeypatch, capsys, entry, *REQUEST)
+    assert code == 0 and out["payment"]["txid"] == TXID and len(door.actions) == 2
+    closed = payment.PENDING_DIR.parent / "closed"
+    [line] = [each for each in said.splitlines() if "2 records here" in each]
+    assert line.index(str(closed / f"{TXID}.json")) < line.index(str(closed / f"{SECOND}.json"))
+
+
+@ENTRIES
+@pytest.mark.parametrize("how", ["no digest", "cannot be read"])
+def test_a_record_that_does_not_say_its_request_is_not_said_to_be_none(
+        door, monkeypatch, capsys, entry, how):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    path = payment.PENDING_DIR.parent / "closed" / f"{TXID}.json"
+    record = json.loads(path.read_text())
+    del record["request_sha256"], record["identity_key"]    # as 1.1.12 closed it
+    path.write_text(json.dumps(record) if how == "no digest" else "{")
+    code, _, said = _retry(monkeypatch, capsys, entry, *REQUEST)
+    assert code == 1 and "cannot say whether" in said and "knows of no payment" not in said
+    assert "1 of the records here" in said and TXID not in said
+
+
+def test_an_upload_s_record_is_not_said_to_be_none(
+        door, storage, monkeypatch, capsys):  # noqa: F811
+    door.paid.append(_paid())
+    assert _run(monkeypatch, capsys, "helpers", *storage.argv)[0] == 0
+    code, out, _ = _retry(monkeypatch, capsys, "helpers", "POST", SERVER + "/upload",
+                          '{"fileSize":5,"retentionPeriod":60}')
+    assert code == 1 and "cannot say whether" in out["message"] and len(door.actions) == 1
+
+
+def test_a_request_paid_from_another_wallet_is_not_read_out(
+        door, monkeypatch, capsys, use_wallet):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    use_wallet("http://localhost:3322")
+    code, out, said = _retry(monkeypatch, capsys, "helpers", *REQUEST)
+    assert code == 1 and "Use the wallet identity that created this payment" in out["message"]
+    assert TXID not in said and len(door.actions) == 1
+
+
+@ENTRIES
+def test_a_name_from_the_registry_is_the_same_request(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    monkeypatch.setattr(registry, "_get_registry", lambda: {
+        "agents": [{"name": "writer", "url": SERVER}]})
+    _asks_about(door, monkeypatch, TXID, KEPT)
+    code, out, _ = _retry(monkeypatch, capsys, entry, "POST", "Writer" + URL[len(SERVER):], BODY)
+    assert code == 0 and out["payment"]["txid"] == TXID
+
+
+@ENTRIES
+def test_a_multipart_form_is_named_beside_a_request_too(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    taken = []
+
+    def retry(path, sign_whole=None, signing=None):
+        taken.append((path, sign_whole, signing))
+        raise payment.PaymentError("stop")
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    for module in ("cli", "scripts.brc31_helpers"):
+        monkeypatch.setattr(payment, "retry_payment", retry)
+        monkeypatch.setattr(f"{module}.retry_payment", retry, raising=False)
+    _retry(monkeypatch, capsys, entry, "--sign-multipart", "on", *REQUEST)
+    _retry(monkeypatch, capsys, entry, *REQUEST, "--sign-multipart-whole")
+    path = payment.PENDING_DIR.parent / "closed" / f"{TXID}.json"
+    assert taken == [(path, None, "on"), (path, True, None)]
+
+
+# --- an action's own record ---------------------------------------------------------------------
+
+@ENTRIES
+def test_a_closed_action_s_record_is_found_by_the_action(
+        asked, door, monkeypatch, capsys, entry):  # noqa: F811
+    assert _execute(monkeypatch, capsys)[0] == 0
+    other = dict(ACTION, description="another")
+    door.now[0] += 60
+    asked.how = {"txid": SECOND}
+    assert _execute(monkeypatch, capsys, other)[0] == 0
+    disk, looks = _disk(), asked.looks
+    # The same action in another spelling, as for `execute-action`.
+    same = {"labels": ["app:x402"], "outputs": [{"lockingScript": "51 ", "satoshis": 1.0}],
+            "description": "inscribe", "options": {"noSend": False}}
+    for action in (ACTION, same):
+        for argv in ([json.dumps(action)], [" " + json.dumps(action, indent=1), "--again"]):
+            code, _, said = _retry(monkeypatch, capsys, entry, *argv)
+            assert code == 1 and all(word in said for word in WAS_SENT) and SECOND not in said
+    assert len(asked.waits) == 2 and asked.looks == looks and _disk() == disk
+
+
+@ENTRIES
+def test_an_open_action_s_record_is_found_and_the_wallet_is_asked_nothing(
+        asked, door, net, monkeypatch, capsys, entry):  # noqa: F811
+    asked.how = LATE
+    _execute(monkeypatch, capsys)
+    calls = len(net.wallet_calls)
+    code, _, said = _retry(monkeypatch, capsys, entry, json.dumps(ACTION))
+    assert code == 1 and "MAY STILL BE SENT" in said
+    assert len(asked.waits) == 1 and asked.looks == 0 and len(net.wallet_calls) == calls
+
+
+@ENTRIES
+def test_of_an_action_asked_for_twice_the_newest_is_taken_and_each_is_named(
+        asked, door, monkeypatch, capsys, entry):  # noqa: F811
+    _execute(monkeypatch, capsys)
+    door.now[0] += 60
+    asked.how = LATE
+    _execute(monkeypatch, capsys, ACTION, "--again")
+    code, _, said = _retry(monkeypatch, capsys, entry, json.dumps(ACTION))
+    assert code == 1 and "MAY STILL BE SENT" in said and "WAS SENT" not in said
+    [line] = [each for each in said.splitlines() if "2 records here" in each]
+    assert line.index(str(_files("pending")[0])) < line.index(str(_files("closed")[0]))
+    assert len(asked.waits) == 2
+
+
+@ENTRIES
+def test_an_action_with_no_record_is_said_in_one_line(
+        asked, net, monkeypatch, capsys, entry):  # noqa: F811
+    _execute(monkeypatch, capsys)
+    calls = len(net.wallet_calls)
+    code, _, said = _retry(monkeypatch, capsys, entry, json.dumps(NO_SEND))
+    assert code == 1 and "This action has no record here" in said and TXID not in said
+    assert len(asked.waits) == 1 and asked.looks == 0 and len(net.wallet_calls) == calls
+
+
+# --- how what is given is read ------------------------------------------------------------------
+
+@ENTRIES
+@pytest.mark.parametrize("argv,says", [
+    (['{"outputs": ['], "Expecting value"), (['{"description": "x"}'], "names no outputs"),
+    (["/a/record.json", "POST"], "is given alone"), (["record.json", URL, BODY], "is given alone"),
+    (["/a/record.json"], "Record \"/a/record.json\" is gone")],
+    ids=["JSON cut short", "no action", "a path and more", "a path in a method's place", "a path"])
+def test_what_is_none_of_the_three_is_a_stop(
+        asked, door, net, monkeypatch, capsys, entry, argv, says):  # noqa: F811
+    code, out, said = _retry(monkeypatch, capsys, entry, *argv)
+    assert code == 1 and says in (out["message"] if entry == "helpers" else said)
+    assert asked.waits == [] and net.wallet_calls == [] and door.requests == []
+
+
+# --- a record's path is followed ----------------------------------------------------------------
+
+@ENTRIES
+def test_an_action_s_open_path_is_followed_once_it_has_closed(
+        asked, monkeypatch, capsys, entry):  # noqa: F811
+    _execute(monkeypatch, capsys)
+    moved = payment.PENDING_DIR / _files("closed")[0].name
+    assert not moved.exists()
+    code, _, said = _retry(monkeypatch, capsys, entry, str(moved))
+    assert code == 1 and all(word in said for word in WAS_SENT) and "is gone" not in said
+    assert len(asked.waits) == 1
+
+
+@ENTRIES
+def test_a_payment_s_open_path_is_followed_by_either_of_its_names(
+        door, monkeypatch, capsys, entry):  # noqa: F811
+    _buy(door, monkeypatch, capsys, REQUEST, TXID, KEPT)
+    door.status.append(answer(200, SERVED))
+    code, out, _ = _retry(monkeypatch, capsys, entry, str(payment.PENDING_DIR / f"{TXID}.json"))
+    assert code == 0 and out["payment"]["recovered"] == "door_kept_copy"
+
+
+# --- the answer's text --------------------------------------------------------------------------
+
+TEXTS = {
+    "no spaces": (b'{"b":[1,2.50],"a":"x"}', '{"b":[1,2.5],"a":"x"}'),
+    "letters and escapes": ('{"a":"é \\u00e9 \\/ 😀"}'.encode(), '{"a":"é é / 😀"}'),
+    "small and large numbers": (b'{"a":3.5e-7,"b":1e21}', '{"a":3.5e-07,"b":1e+21}'),
+    "text": (b"Hello, world", "Hello, world"),
+}
+
+
+@pytest.mark.parametrize("text", TEXTS)
+def test_an_answer_given_again_has_the_same_text(door, monkeypatch, capsys, text):  # noqa: F811
+    sent, form = TEXTS[text]
+    door.paid.append(answer(200, sent))
+    code, first, _ = _run(monkeypatch, capsys, "helpers", *PAY)
+    assert code == 0 and first["body"] == form
+    try:
+        kept = json.loads(sent)
+    except ValueError:
+        kept = sent.decode()
+    door.status.append(answer(200, dict(SERVED, answer={"status": 200, "body": kept})))
+    code, again, _ = _retry(monkeypatch, capsys, "helpers", *REQUEST)
+    assert code == 0 and again["body"] == first["body"]
+
+
+@pytest.mark.parametrize("sent", ['{"a": 1, "a": 2}', '{"a": 0.12345678901234567890123}',
+                                  '{"a": 1e999}', '{"a": NaN}', "", "{"])
+def test_a_text_that_one_form_would_change_is_given_as_it_came(sent):
+    response = requests.Response()
+    response._content, response.encoding = sent.encode(), "utf-8"
+    assert channels.body_text(response) == sent
+
+
+def test_an_all_zero_txid_names_no_action():
+    assert metanet._named({"txid": "0" * 64, "reference": "r"}) == "r"
+    assert metanet._named({"txid": SECOND, "reference": "r"}) == SECOND
+    nameless = {"txid": "0" * 64, "description": "x"}
+    assert metanet._named(nameless) == nameless

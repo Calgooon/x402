@@ -547,7 +547,7 @@ def test_a_refund_refused_beside_a_delivered_answer_exits_0_and_names_its_import
     code = _main(monkeypatch, entry, "pay", "POST", URL, BODY)
     captured = capsys.readouterr()
     assert code == 0 and "import-refund" in captured.out + captured.err
-    assert '"ok": true' in captured.out.replace('\\"', '"')
+    assert '"ok":true' in captured.out.replace('\\"', '"').replace('": ', '":')
 
 
 def test_served_not_kept_with_a_refund_refused_stays_open_and_a_plain_pay_stops(

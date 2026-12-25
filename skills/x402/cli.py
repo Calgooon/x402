@@ -33,7 +33,7 @@ from lib.auth_request import authenticated_request, AuthRequestError
 from lib.session import load_session, clear_session, clear_all_sessions, Session
 from lib.metanet import get_identity_key, MetaNetClientError
 from lib import registry
-from lib.channels import Unwritten, checked, data, ended, fmt, install, one_line, own, say
+from lib.channels import Unwritten, body_text, checked, data, ended, fmt, install, one_line, own, say
 
 # The verbs this helper sends; any other method named on the command line is quoted.
 HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
@@ -119,10 +119,7 @@ def print_response(resp, label: str = "Response"):
     body = resp.text
     if body:
         say("Body")
-        try:
-            data(json.dumps(json.loads(body), indent=2))   # as 1.1.7 printed it
-        except (json.JSONDecodeError, ValueError):
-            data(body)
+        data(body_text(resp, indent=2))
     else:
         say("Body: (empty)")
 
@@ -411,11 +408,13 @@ def cmd_pay(args):
 
 def cmd_retry_payment(args):
     """Present a saved payment again without creating a new transaction."""
+    from lib.payment import record_for
     try:
+        path = record_for(args.record)
         if args.sign_multipart is not None:
-            response = retry_payment(args.file, signing=args.sign_multipart)
+            response = retry_payment(path, signing=args.sign_multipart)
         else:
-            response = retry_payment(args.file, sign_whole=True if args.sign_multipart_whole else None)
+            response = retry_payment(path, sign_whole=True if args.sign_multipart_whole else None)
     except (PaymentError, OSError, ValueError) as exc:
         print_stop(exc)
         return 1
@@ -594,8 +593,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Buy this request again on purpose, past an earlier record of it that this "
              "command will not settle.")
 
-    p_retry = subparsers.add_parser("retry-payment", help="Replay a saved payment.")
-    p_retry.add_argument("file", help="Saved payment JSON file.")
+    p_retry = subparsers.add_parser("retry-payment", help="Go on with a saved payment; never a new one.")
+    p_retry.add_argument(
+        "record", nargs="+", metavar="RECORD | METHOD URL [BODY] | ACTION",
+        help="A record's path, or in its place the arguments `pay` was given, or the action's "
+             "JSON `execute-action` was given: their record is found.")
+    p_retry.add_argument(
+        "--pay-again", "--again", action="store_true",
+        help="Taken with a copied command; changes nothing here.")
     p_retry.add_argument(
         "--sign-multipart-whole", action="store_true",
         help="Sign a multipart content type whole, boundary included (the reference's form); "

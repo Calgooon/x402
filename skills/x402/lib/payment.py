@@ -739,11 +739,10 @@ CLOSED_KEEPS = (
     # An action the wallet was asked for (1.1.12, lib/action.py), and every txid the wallet
     # named for it, or in its error to a payment, in order.
     "action", "txids",
+    # Who paid for which request (a digest, never the body): the request finds its record
+    # (1.1.13, record_for; _same_request, for the closed records `pay` still looks at).
+    "identity_key", "request_sha256",
 )
-# What a record closed as served-not-kept, or as a paid upload whose result has not been
-# given (slot_of), keeps besides: who paid for which request (a digest, never the body), so a
-# plain run of that request still finds it (_same_request).
-UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made), a saved
 # refund answer (a record is closed only once the wallet took that refund in) and an
@@ -819,9 +818,7 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
         closed.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(closed, 0o700)
         record.update(state=state, closed_at=time.time(), closed_status=status)
-        keys = (*CLOSED_KEEPS,
-                *(UNKEPT_KEEPS if state == SERVED_UNKEPT or "upload" in record else ()))
-        kept = {key: record[key] for key in keys if key in record}
+        kept = {key: record[key] for key in CLOSED_KEEPS if key in record}
         target = closed / path.name
         _save_pending(kept, target)
         if path.resolve() != target.resolve():
@@ -1342,7 +1339,7 @@ def _update_upload(path: Path, change) -> None:
         record = json.loads(path.read_text())
         record["upload"] = change(record["upload"])
         if "given_at" in record["upload"] and record.get("closed_at") is not None:
-            for key in UNKEPT_KEEPS:
+            for key in ("identity_key", "request_sha256"):
                 record.pop(key, None)
         _save_pending(record, path)
     except (OSError, ValueError, KeyError) as exc:
@@ -2993,8 +2990,8 @@ MONEY_CLAUSES = {
         STANDS: lambda h, x: (fmt("your wallet {} (asked {})",
                                   fmt("named txid {} and gave no transaction to present",
                                       joined(" and ", map(own, h.txids))) if h.txids else
-                                  own("gave no transaction to present, and did not say that "
-                                      "nothing was sent"),
+                                  own("gave no transaction this helper can present, and did "
+                                      "not say that nothing was sent"),
                                   _at(h.made_at))),
         "listed_sent": lambda h, x: (fmt("your wallet listed {} of {} as sent (status {}, asked "
                                          "{})", _t(h), _amount(h), h.status, _at(h.seen_at))),
@@ -3180,6 +3177,23 @@ MONEY_CLAUSES = {
                                             x[1])),
         "action_busy": lambda h, x: (fmt("another run of this helper is asking your wallet for "
                                          "this action now (record {}); this run did not ask", x)),
+        # What `retry-payment` found for a request, or an action (record_for).
+        "request_unrecorded": lambda h, x: (
+            "this request has no record here: this helper knows of no payment it made for it on "
+            "this machine (a closed record is kept 30 days); this run presented nothing and made no "
+            "payment request"),
+        "request_unsaid": lambda h, x: (fmt(
+            "no record here names this request, and {} of the records here for its address, or "
+            "that cannot be read, do not say which request they are of (an `upload`'s, or one "
+            "closed before 1.1.13), so this helper cannot say whether it was paid for; this run "
+            "presented nothing and made no payment request; the path `pay` or `upload` printed "
+            "first names its record", x)),
+        "action_unrecorded": lambda h, x: (
+            "this action has no record here: this helper knows of no time it asked your wallet for "
+            "it on this machine (a closed record is kept 30 days); this run did not ask"),
+        "records_found": lambda h, x: (fmt("there are {} records here of what was asked, the "
+                                           "newest first: {}; this run takes the newest", x[0],
+                                           x[1])),
         "action_unsaved": lambda h, x: fmt("could not write the action's record {} ({})", x[0],
                                            x[1]),
         # x is SENT or MADE, in small letters.
@@ -3605,6 +3619,78 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
     return None
 
 
+def request_args(args: list) -> tuple:
+    """(method, url, body) as `pay` takes them: the url a full address, or a registry name."""
+    from lib import registry
+    return args[0].upper(), registry.resolve(args[1]), args[2] if len(args) > 2 else None
+
+
+def record_for(args: list) -> str | Path:
+    """The record `retry-payment` is asked about.  What it is given is one of three, told
+    apart by its first word and by how many there are, so nothing can be read as two:
+
+    - an action (what `execute-action` takes): the first word begins with ``{``, as no
+      record's path this helper prints and no method does;
+    - a record's path: one word;
+    - a request (what `pay` takes): two words or more, the first a method, which has no
+      ``/`` and no ``.`` in it.
+
+    ``--pay-again`` and ``--again``, copied from those commands, change nothing here."""
+    words_given = [arg for arg in args if arg != "--pay-again"]
+    first = next((arg for arg in words_given if arg != "--again"), None)
+    if first is None:
+        raise PaymentError("Give retry-payment a record's path, a request as `pay` takes it, or "
+                           "an action as `execute-action` takes it.")
+    if first.lstrip().startswith("{"):
+        from lib.action import record_of
+        return record_of(json.loads(first))
+    if len(words_given) == 1:
+        return first
+    if "/" in first or "." in first:
+        raise PaymentError(fmt("{} is no method: a record's path is given alone, and a request "
+                               "begins with its method.", first))
+    return _record_of_request(*request_args(words_given))
+
+
+def _record_of_request(method: str, url: str, body) -> Path:
+    """The newest record of this request, open or closed, paid from this wallet identity.
+    With none, a stop: the wallet is not asked even who it is."""
+    key = request_key(method, url, request_digest(body))
+    found, unsaid = [], 0
+    for folder in (PENDING_DIR, _closed_dir()):
+        for entry in sorted(folder.glob("*.json")) if folder.is_dir() else ():
+            try:
+                record = json.loads(entry.read_text())
+                if "action" in record or record.get("state") == REFUND_STATE:
+                    continue
+                own_key = _record_key(record)
+                place = own_key or request_key(record["method"], record["url"], "")
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                unsaid += 1
+                continue
+            if own_key == key:
+                found.append((record.get("created_at") or 0, entry, record))
+            elif place[:-1] == key[:-1] and (own_key is None or "upload" in record):
+                unsaid += 1
+    if not found:
+        raise PaymentError(fmt("{}.", words(HELPER, "request_unsaid" if unsaid else
+                                            "request_unrecorded", unsaid)))
+    identity = _identity_now()
+    found = [each for each in found if each[2].get("identity_key") in (None, identity)]
+    if not found:
+        raise PaymentError("Use the wallet identity that created this payment to retry it.")
+    return newest([(at, entry) for at, entry, _ in found])
+
+
+def newest(found: list) -> Path:
+    """The path last ``created_at`` of these (created_at, path); of several, each is named."""
+    paths = [path for _, path in sorted(found, key=lambda each: each[0], reverse=True)]
+    if len(paths) > 1:
+        say("{}.", words(HELPER, "records_found", (len(paths), joined(", ", [
+            own(path) for path in paths]))))
+    return paths[0]
+
+
 @_ending
 def retry_payment(path: str | Path, sign_whole: bool | None = None,
                   signing: str | None = None, resumed: bool = False) -> requests.Response:
@@ -3683,6 +3769,12 @@ def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
     """The record as it is on disk now: renamed by its txid, or closed, since it was read."""
     if path.is_file():
         return path, _noted(json.loads(path.read_text()))
+    closed = _closed_dir() / path.name
+    if closed.is_file():                    # a record keeps its name when it closes
+        moved = json.loads(closed.read_text())
+        if isinstance(moved.get("action"), dict):
+            return closed, moved
+        record = moved
     request_id = record.get("request_id")
     for folder in (PENDING_DIR, _closed_dir()):
         for entry in sorted(folder.glob("*.json")) if folder.is_dir() else ():

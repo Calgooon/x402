@@ -298,6 +298,8 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "action_not_made", "action_not_asked", "action_waiting", "action_busy",
               "action_unsaved", "action_second", "action_look", "action_again", "action_may_be",
               "action_named", "action_named_some", "action_unlisted", "action_listed",
+              # What was found for a request, or an action (record_for).
+              "request_unrecorded", "request_unsaid", "action_unrecorded", "records_found",
               # A door's asked wait, and a saved refund's file.
               "asked_wait", "refund_file"}
 

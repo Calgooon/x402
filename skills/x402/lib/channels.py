@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import unicodedata
+from decimal import Decimal
 
 # The longest a source's words are quoted in a sentence, in characters.
 QUOTE_LIMIT = 200
@@ -115,6 +116,34 @@ def one_line(text, limit: int | None = None) -> str:
     """``text`` on one line: each line break and control character a space; cut at ``limit``."""
     line = _NOT_IN_A_LINE.sub(" ", str(text))
     return line[:limit] + "..." if limit is not None and len(line) > limit else line
+
+
+def body_text(response, indent: int | None = None) -> str:
+    """THE one form an answer's body is printed in, however it was got and however often it
+    is given: JSON written anew, with no space between its parts (with ``indent``: spread
+    over lines, in ASCII).  A body that is no JSON, or whose JSON would lose something (a
+    digit, a member named twice), is its text as it came."""
+    def number(text: str) -> float:
+        value = float(text)
+        if Decimal(text) != Decimal(repr(value)):
+            raise ValueError(text)
+        return value
+
+    def members(pairs: list) -> dict:
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("a member named twice")
+        return dict(pairs)
+
+    def constant(name: str):
+        raise ValueError(name)                          # NaN and Infinity are no JSON
+
+    try:
+        said = json.loads(response.content, parse_float=number, parse_constant=constant,
+                          object_pairs_hook=members)
+        return json.dumps(said, indent=indent, ensure_ascii=indent is not None,
+                          separators=(",", ":") if indent is None else None)
+    except (ValueError, ArithmeticError, RecursionError):
+        return response.text
 
 
 def data(value) -> None:

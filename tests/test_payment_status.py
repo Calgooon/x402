@@ -120,7 +120,8 @@ class Door:
         response = requests.Response()
         response.status_code = status
         response.url = url
-        response._content = json.dumps(body).encode() if body is not None else b""
+        response._content = (body if isinstance(body, bytes) else
+                             json.dumps(body).encode() if body is not None else b"")
         from lib.session import load_session
         response.headers.update({
             "x-bsv-auth-request-id": headers["x-bsv-auth-request-id"],

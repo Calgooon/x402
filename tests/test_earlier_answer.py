@@ -206,7 +206,7 @@ TABLE = [
     ("No transaction, its quote over, and the wallet holds an unsent payment for it", STOP,
      lambda f: not _open(f) and f["now"] == payment.LISTS_UNSENT),
     ("No transaction, its quote over, the wallet's answer may stand beside a transaction (an "
-     "error or a success that gives no usable transaction, but names one or says how one was "
+     "error or a success that gives no usable transaction, but names one, gives its bytes or says how one was "
      "sent; the review-actions error; a timeout, HTTP 408), and the wallet lists nothing or cannot be asked", STOP, _stands),
     ("No transaction, its quote over, and the wallet listed an unsent payment and cannot be "
      "asked now", STOP,

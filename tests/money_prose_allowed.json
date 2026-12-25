@@ -329,14 +329,6 @@
  ],
  [
   "help",
-  "Replay a saved payment."
- ],
- [
-  "help",
-  "Saved payment JSON file."
- ],
- [
-  "help",
   "UHRP file upload (pay /upload + PUT bytes + derive public URL)."
  ],
  [
@@ -554,5 +546,21 @@
  [
   "key",
   "SENT"
+ ],
+ [
+  "error",
+  "This JSON names no outputs: give retry-payment the action as execute-action takes it."
+ ],
+ [
+  "help",
+  "A record's path, or in its place the arguments `pay` was given, or the action's JSON `execute-action` was given: their record is found."
+ ],
+ [
+  "help",
+  "Go on with a saved payment; never a new one."
+ ],
+ [
+  "error",
+  "Give retry-payment a record's path, a request as `pay` takes it, or an action as `execute-action` takes it."
  ]
 ]

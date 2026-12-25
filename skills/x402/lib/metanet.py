@@ -60,7 +60,8 @@ class MetaNetClientError(Exception):
     failure, or an error that is no object.
     ``stands``: the answer may stand beside a transaction the wallet made
     (``_beside_a_transaction``), whatever its list shows; ``txids``: those it names.
-    An error's, or a success's that gives createAction no transaction to use.
+    An error's, or a success's that gives createAction no transaction to use (one that
+    gives a transaction's bytes and no txid stands too).
     ``refused``: THE ONE TEST, for an action and a payment, of an error that says no.
     """
 
@@ -357,8 +358,8 @@ def create_action(
     result = _call("createAction", params, timeout=timeout)
 
     def unusable(message: own) -> MetaNetClientError:
-        stands, txids = _beside_a_transaction(200, result)
-        return MetaNetClientError(message, stands=stands, txids=txids)
+        stands, txids = _beside_a_transaction(200, result)      # or it gives one, unnamed
+        return MetaNetClientError(message, stands=stands or bool(result.get("tx")), txids=txids)
 
     if "txid" not in result:
         raise unusable(fmt("Unexpected createAction response (missing 'txid'): {}", result))
@@ -461,8 +462,9 @@ def _count(answer) -> int:
 
 def _named(action: dict):
     """What says that two pages hold the same action: its txid, else its reference, else all
-    of it."""
-    return action.get("txid") or action.get("reference") or action
+    of it.  An empty or all-zero txid, as an action not signed yet may carry, is no name."""
+    txid = action.get("txid")
+    return txid if txid and str(txid).strip("0") else action.get("reference") or action
 
 
 def _changed(total: int) -> _Missed:
