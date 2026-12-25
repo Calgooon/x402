@@ -446,6 +446,10 @@ ROWS = [{"txid": f"{i:064x}", "status": "completed", "description": "other", "ou
         for i in range(1, 301)]
 
 
+NEW = ROWS[200:202]
+FROM_START = 5                                  # the look that reads the list's first page
+
+
 def _at(look, act):
     """``act`` on the rows (and the limit), at that one look."""
     return lambda now, rows, limit: act(rows, limit) if now == look else None
@@ -462,7 +466,8 @@ def _place(at, look, act):
 
 
 def _leaves(ours):
-    return [*ROWS[:50], ours, *ROWS[50:]], _at(5, lambda rows, limit: rows.__delitem__(0))
+    return [*ROWS[:50], ours, *ROWS[50:]], _at(FROM_START + 1, lambda rows, limit: (
+        rows.__delitem__(slice(0, 2))))
 
 
 def _short(ours):
@@ -478,9 +483,41 @@ def _changing(ours):
     return ROWS[:100], lambda look, rows, limit: rows.append(ROWS[look % 300])
 
 
+def _swap(rows, removed, at, *added):
+    """As many actions leave the list, from ``removed`` on, as are ``added`` at ``at``."""
+    del rows[removed:removed + len(added)]
+    rows[at:at] = added
+
+
+def _late_one(ours):
+    return ROWS[:100], _at(3, lambda rows, limit: _swap(rows, 10, 99, ours))
+
+
+def _from_the_start(ours):
+    """301 actions, so 100 are read from each end; then those from the start, upward."""
+    return [*ROWS[:50], ours, *ROWS[50:]], _at(FROM_START + 1, lambda rows, limit: _swap(
+        rows, 5, 299, *NEW))
+
+
+def _never_the_same(ours):
+    return ROWS[:100], lambda look, rows, limit: _swap(rows, 99, 0, ROWS[100 + look % 200])
+
+
+def _bare(rows):
+    """Actions that carry neither a txid nor a reference."""
+    return [{"status": "completed", "description": row["txid"], "outputs": []} for row in rows]
+
+
+def _nameless(ours):
+    rows = _bare(ROWS[:99])
+    rows.insert(49, ours)
+    return rows, _at(3, lambda rows, limit: _swap(rows, 98, 0, *_bare(NEW)))
+
+
 # How the list is and what happens as it is read, and whether the read then finds the
 # transaction (else it is not known).  Look 1 is the count, look 2 the page from 50 on,
-# look 3 the page from 0 on; with ``_leaves`` four pages, two from each end.
+# look 3 the one before it; with 301 actions three pages from the end, then three from
+# the start.
 MISSED = {
     "newest first, one more between two pages": (
         _place(49, 3, lambda rows, limit, ours: rows.insert(0, ROWS[200])), True),
@@ -499,6 +536,14 @@ MISSED = {
     "a page that fails after the count": (
         _place(25, 3, lambda rows, limit, ours: FakeResponse(400, {"message": "not now"})), False),
     "a list that never stops changing": (_changing, False),
+    "newest first, one more and one fewer": (
+        _place(49, 3, lambda rows, limit, ours: _swap(rows, 99, 0, NEW[0])), True),
+    "newest first, two more and two fewer": (
+        _place(49, 3, lambda rows, limit, ours: _swap(rows, 98, 0, *NEW)), True),
+    "oldest first, one more and one fewer": (_late_one, True),
+    "oldest first, two more and two fewer, read from the start": (_from_the_start, True),
+    "one more and one fewer at every look": (_never_the_same, False),
+    "two more and two fewer, no action with a txid or a reference": (_nameless, True),
 }
 
 
@@ -541,16 +586,58 @@ def test_a_list_that_settles_is_read_again_and_shows_nothing(asked, door, monkey
     asked.turn = _at(3, lambda rows, limit: rows.append(ROWS[200]))
     code, out, _ = _execute(monkeypatch, capsys)
     assert code == 1 and "NOT SENT" in out["message"] and _state() == NOT_SENT
-    assert asked.looks == 3 + 4                 # the count and its pages, twice
+    assert asked.looks == 3 + 4                 # cut short at its third look, then read whole
 
 
-# --- an error that may stand beside a payment, and a wallet's own failure ----------------------
+@pytest.mark.parametrize("known", ["txid", "reference"])
+def test_an_action_is_the_same_one_on_two_pages_by_what_names_it(
+        asked, monkeypatch, capsys, known):
+    asked.how = REFUSED
+    asked.listed = [{known: row["txid"], "status": "sending", "description": "other",
+                     "outputs": []} for row in ROWS[:100]]
+
+    def turn(look, rows, limit):
+        for row in rows:
+            row["status"] = f"at look {look}"
+    asked.turn = turn
+    code, out, _ = _execute(monkeypatch, capsys)
+    assert code == 1 and "NOT SENT" in out["message"] and _state() == NOT_SENT
+    assert asked.looks == 4                     # the count and three pages, read once
+
+
+def test_the_pages_of_a_read_overlap_by_one_action_and_reach_as_deep(monkeypatch):
+    for total, pages in ((0, 0), (1, 1), (50, 1), (51, 2), (100, 3), (5000, 103), (5001, 104),
+                         (10_000, 206), (12_000, 206)):
+        asks, rows = [], [{"txid": f"{i:064x}"} for i in range(total)]
+
+        def listing(method, params, timeout=30):
+            asks.append(params)
+            at = params.get("offset", 0)
+            return {"totalActions": total, "actions": rows[at:at + params["limit"]]}
+        monkeypatch.setattr(metanet, "_call", listing)
+        assert metanet.scan_actions(lambda action: False, metanet.SCAN_CAP)[0] == []
+        spans = sorted((ask["offset"], ask["offset"] + ask["limit"]) for ask in asks[1:])
+        assert len(spans) == pages and all(stop - start <= 50 for start, stop in spans)
+        read = {at for span in spans for at in range(*span)}
+        assert read == {*range(min(total, 5000)), *range(max(0, total - 5000), total)}
+        apart = [after[0] - before[1] for before, after in zip(spans, spans[1:])]
+        assert [gap for gap in apart if gap != -1] == ([2000] if total == 12_000 else [])
+
+
+# --- an answer that may stand beside a payment, and a wallet's own failure ----------------------
 
 STANDS = {"the review-actions answer": (FakeResponse(400, REVIEW), [SECOND]),
           "the review-actions code alone": (FakeResponse(400, {"code": 5, "message": "no"}), []),
           "a txid": ({"error": "no", "txid": SECOND}, [SECOND]),
           "a txid in a 5xx": (FakeResponse(500, {"message": "no", "txid": SECOND}), [SECOND]),
           "two txids": (FakeResponse(400, dict(REVIEW, txid=OTHER_TXID)), [OTHER_TXID, SECOND]),
+          **{f"a success with a txid and {what}": (dict({"txid": SECOND}, **tx), [SECOND])
+             for what, tx in {
+                 "no transaction": {}, "a null one": {"tx": None}, "an empty one": {"tx": []},
+                 "text for one": {"tx": "beef"}, "no bytes for one": {"tx": [1, 256]},
+                 "an object that is no bytes": {"tx": {"a": 1}}}.items()},
+          "a success that names one only as sent": (
+              {"sendWithResults": [{"txid": SECOND, "status": "sending"}]}, [SECOND]),
           "the wallet's timeout": (FakeResponse(408, {"message": "timed out"}), []),
           "the wallet's timeout, no JSON": (FakeResponse(408), []),
           "the wallet's timeout, naming one": (
@@ -559,7 +646,7 @@ STANDS = {"the review-actions answer": (FakeResponse(400, REVIEW), [SECOND]),
 
 @BUYS
 @pytest.mark.parametrize("error", STANDS)
-def test_after_an_error_that_may_stand_beside_a_payment_only_the_user_s_word_pays(
+def test_after_an_answer_that_may_stand_beside_a_payment_only_the_user_s_word_pays(
         paying, door, storage, monkeypatch, capsys, error, buys):  # noqa: F811
     if buys == "pay":
         monkeypatch.setattr("test_payment_status.URL", URL)
@@ -580,6 +667,19 @@ def test_after_an_error_that_may_stand_beside_a_payment_only_the_user_s_word_pay
     assert path.is_file()
     _run(monkeypatch, capsys, "helpers", *argv, "--pay-again")
     assert len(paying.waits) == 2
+
+
+@BUYS
+@pytest.mark.parametrize("answer", [{}, {"tx": [1, 2, 3]}, {"signableTransaction": {}}])
+def test_a_success_that_names_no_transaction_is_a_lost_answer(
+        paying, door, storage, monkeypatch, capsys, answer, buys):  # noqa: F811
+    if buys == "pay":
+        monkeypatch.setattr("test_payment_status.URL", URL)
+    paying.how = answer
+    _run(monkeypatch, capsys, "helpers", *_buy(buys, storage))
+    [path] = payment.PENDING_DIR.glob("*.json")
+    record = json.loads(path.read_text())
+    assert record["wallet_call"] == "no-answer" and "txids" not in record
 
 
 def test_a_payment_named_then_listed_unsent_then_gone_still_waits_for_the_user(

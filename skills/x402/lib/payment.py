@@ -552,13 +552,7 @@ def create_payment(
     except Exception as e:
         raise PaymentError(fmt("Failed to create payment transaction: {}", e)) from e
 
-    txid = result.get("txid", "unknown")
-    tx_bytes = result.get("tx")
-    if tx_bytes is None:
-        raise PaymentError(
-            fmt("createAction returned no transaction data. Response: {}", result)
-        )
-
+    txid, tx_bytes = result["txid"], result["tx"]
     log.info("Payment tx created: txid=%s, size=%d bytes", txid, len(tx_bytes))
     tx_b64 = base64.b64encode(tx_bytes).decode("ascii")
     # camelCase keys to match the server; no senderIdentityKey (BRC-31 carries it).
@@ -2694,13 +2688,13 @@ def _status_class(status) -> str:
     return LISTS_UNSENT
 
 
-# The wallet's error may stand beside a transaction it made (MetaNetClientError.stands).
+# The wallet's answer may stand beside a transaction it made (MetaNetClientError.stands).
 STANDS = "stands"
 
 
 def _wallet_call(record: dict) -> str:
     """How the one createAction call ended: ``refused`` (the wallet answered no),
-    ``unreachable`` (the connection was never made), STANDS (an error that may stand
+    ``unreachable`` (the connection was never made), STANDS (an answer that may stand
     beside a transaction) or ``no-answer`` (a timeout, a dropped connection, a killed
     run, the wallet's own failure, or a record from before 1.1.8)."""
     call = record.get("wallet_call")
@@ -2775,7 +2769,7 @@ def earlier_answer(record: dict, now: float, lists_now) -> tuple[str, str]:
 
 # A look made before a stop speaks (earlier_answer's, or the one bounded read)
 # holds the request's locks, so it has one overall time budget, about one wallet
-# call's timeout: a deep read of a slow wallet (up to 201 calls) that runs past
+# call's timeout: a deep read of a slow wallet (up to 207 calls) that runs past
 # it is "could not be asked", and the stop still prints its sentence.
 STOP_LOOK_BUDGET = 30
 
@@ -2830,7 +2824,7 @@ CLAUSE_KIND = {WALLET: SEEN, DOOR: SEEN, SOURCE: SEEN, HELPER: DID, NEXT: DO, CO
 # The DO form for each verdict of earlier_answer; a STOP's follows its reason.
 NEXT_FOR = {RESUME: "resume", WAIT: "wait", STOP: "stop", IGNORE: "ignore"}
 # A STOP whose record holds no payment: the wallet could not be asked (look again
-# once it can), it holds one unsent (what the buyer can do there), or its error may
+# once it can), it holds one unsent (what the buyer can do there), or its answer may
 # stand beside one (only the buyer's word pays anew).
 STOP_FOR = {"unknown": "stop_ask", "unsent-unknown": "stop_ask", "unsent": "stop_unsent",
             STANDS: "stop_stands", "served-unkept": "buy_again"}
@@ -2893,7 +2887,7 @@ class History(NamedTuple):
     asked_at: float | None = None
     slot_until: float | None = None     # when a paid upload's place ends (_slot_until)
     back: int | None = None             # what came back beside a served answer (_returned)
-    txids: tuple = ()                   # those the wallet's error named
+    txids: tuple = ()                   # those the wallet's answer named
 
 
 class Said(NamedTuple):
@@ -2996,9 +2990,11 @@ MONEY_CLAUSES = {
                                       _amount(h), _at(h.made_at))),
         "refused": lambda h, x: (fmt("your wallet answered that it refused to make the payment "
                                      "(asked {})", _at(h.made_at))),
-        STANDS: lambda h, x: (fmt("your wallet answered with an error that {} (asked {})",
-                                  fmt("names txid {}", joined(" and ", map(own, h.txids)))
-                                  if h.txids else own("does not say that nothing was sent"),
+        STANDS: lambda h, x: (fmt("your wallet {} (asked {})",
+                                  fmt("named txid {} and gave no transaction to present",
+                                      joined(" and ", map(own, h.txids))) if h.txids else
+                                  own("gave no transaction to present, and did not say that "
+                                      "nothing was sent"),
                                   _at(h.made_at))),
         "listed_sent": lambda h, x: (fmt("your wallet listed {} of {} as sent (status {}, asked "
                                          "{})", _t(h), _amount(h), h.status, _at(h.seen_at))),
