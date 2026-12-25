@@ -423,16 +423,15 @@ def _close(record: dict, path: Path, state: str, said: _Said, status=None,
 
 
 def _answered(record: dict, path: Path, status: int, body, headers=None):
-    """A response that carries a kept or polled answer as the paid answer: bytes and text as
-    they came, anything else as JSON."""
-    if isinstance(body, str):
-        body, headers = body.encode("utf-8", "surrogatepass"), headers or {
-            "content-type": "text/plain; charset=utf-8"}
+    """A response that carries a kept or polled answer as the paid answer: bytes as they
+    came, anything else as JSON."""
     response = requests.Response()
     response.status_code = status
     response.reason = "OK" if status < 400 else "ERR"
     response._content = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
     response.headers.update(headers or {"content-type": "application/json"})
+    if headers is None:
+        response.encoding = "utf-8"             # made here, or cut from the route's answer
     response.url = record.get("url")
     response.signature_verdict = "signed"
     return response
@@ -658,10 +657,36 @@ def _refund_txid(response) -> str | None:
 
 def _kept_answer(said: _Said) -> dict | None:
     """The answer the door kept, beside ``served``: one whose status is below 400, which
-    is returned with that status."""
+    is returned with that status.  Its body is that member's text, cut from the signed
+    answer as it came: never parsed and written again."""
     answer = said.body.get("answer")
     status = answer.get("status") if isinstance(answer, dict) else None
-    return answer if type(status) is int and 200 <= status < 400 and "body" in answer else None
+    if not (type(status) is int and 200 <= status < 400 and "body" in answer):
+        return None
+    content = said.response.content
+    try:
+        text = content.decode(json.detect_encoding(content))
+    except UnicodeDecodeError:
+        text = said.response.text
+    return {"status": status, "body": _member(_member(text, "answer"), "body").encode("utf-8")}
+
+
+def _member(text: str, name: str) -> str | None:
+    """The text of the member ``name`` of the JSON object ``text``, which has been read as
+    JSON before; of one named twice the last, as a reader of the JSON sees it."""
+    read, space, found = json.JSONDecoder().raw_decode, re.compile(r"[ \t\n\r]*"), None
+    at = space.match(text).end()
+    while text[at] != "}":                      # at the object's start, or a comma
+        at = space.match(text, at + 1).end()
+        if text[at] == "}":
+            break
+        key, at = read(text, at)
+        start = space.match(text, space.match(text, at).end() + 1).end()
+        _, at = read(text, start)
+        if key == name:
+            found = text[start:at]
+        at = space.match(text, at).end()
+    return found
 
 
 def give_again(record: dict, path: Path):
@@ -809,6 +834,8 @@ def give_saved(record: dict, path: Path):
         return _answered(record, path, kept["status"], base64.b64decode(kept["body"]),
                          kept["headers"])
     response, how = saved(record["ungiven"]), record["ungiven"]["recovered"]
+    if how == payment.DOOR_KEPT_COPY:
+        response.encoding = "utf-8"             # as it was cut (_kept_answer)
     record["answered"] = True
     waiting, refund = payment._waiting_refund(record), None
     if waiting is not None and waiting.txid != _refund_txid(response):

@@ -3,9 +3,9 @@
 ## 1.1.13
 
 - **A record is found by the request itself.** `retry-payment` takes, in place of a record's path, the arguments `pay` was given or the JSON `execute-action` was given, finds that request's or action's own record, open or closed, and goes on with it. It never makes a payment and never asks the wallet for a transaction. With no record it says so in one line; with several it takes the newest and names each.
-- **What a closed record keeps.** Also your wallet's public identity key and a digest of the request's body, never the body, for the 30 days the record is kept.
+- **What a closed record keeps.** Two digests that let the same request from the same wallet find it, for the 30 days the record is kept: never your wallet's identity key, the body, or a digest of the body alone.
 - **A record's path is followed.** The path of an open record, an action's too, leads to the same record once it has closed.
-- **One form for a paid answer.** A JSON body is printed the same way each time the answer is given; one that is no JSON is printed as it came.
+- **A paid answer's text is never rewritten.** An answer given again from the agent's kept copy is the text its signed answer holds: a string keeps its quotes, a number its digits.
 - **The wallet's list and answers.** An all-zero or empty txid names no action when two pages of the list are compared, and after a success that gives a transaction's bytes and no txid, `pay` and `upload` buy anew only with `--pay-again`.
 
 ## 1.1.12

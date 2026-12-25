@@ -739,9 +739,9 @@ CLOSED_KEEPS = (
     # An action the wallet was asked for (1.1.12, lib/action.py), and every txid the wallet
     # named for it, or in its error to a payment, in order.
     "action", "txids",
-    # Who paid for which request (a digest, never the body): the request finds its record
-    # (1.1.13, record_for; _same_request, for the closed records `pay` still looks at).
-    "identity_key", "request_sha256",
+    # Whose record it is, and of which request (1.1.13, _tie): never the wallet's key, and no
+    # digest of the body alone.
+    "wallet_tie", "request_tie",
 )
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made), a saved
@@ -818,6 +818,11 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
         closed.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(closed, 0o700)
         record.update(state=state, closed_at=time.time(), closed_status=status)
+        if record.get("identity_key"):
+            record["wallet_tie"] = _tie(record, record["identity_key"])
+            key = _record_key(record)
+            if key is not None:
+                record["request_tie"] = _tie(record, record["identity_key"], key)
         kept = {key: record[key] for key in CLOSED_KEEPS if key in record}
         target = closed / path.name
         _save_pending(kept, target)
@@ -1339,7 +1344,7 @@ def _update_upload(path: Path, change) -> None:
         record = json.loads(path.read_text())
         record["upload"] = change(record["upload"])
         if "given_at" in record["upload"] and record.get("closed_at") is not None:
-            for key in ("identity_key", "request_sha256"):
+            for key in ("wallet_tie", "request_tie", "identity_key", "request_sha256"):
                 record.pop(key, None)
         _save_pending(record, path)
     except (OSError, ValueError, KeyError) as exc:
@@ -1532,11 +1537,10 @@ def _unresolved(record: dict, path: Path, reason: str) -> PaymentError:
 
 def import_refund(path: str | Path) -> dict:
     """Import a saved response's refund without sending another paid request."""
-    from lib.metanet import get_identity_key
     from lib.refund import parse_refund, process_refund
     path = Path(path).expanduser()
     record = json.loads(path.read_text())
-    if record.get("identity_key") and record["identity_key"] != get_identity_key():
+    if _another_wallet_s(record):
         raise PaymentError("Use the wallet identity that created this payment to import its refund.")
     if not isinstance(record.get("response"), dict):
         raise PaymentError(fmt("{}.", words(HELPER, "no_saved_answer", (
@@ -2609,6 +2613,31 @@ def _record_key(record: dict) -> tuple | None:
     return request_key(record["method"], record["url"], digest)
 
 
+def _tie(record: dict, identity: str, key: tuple = ()) -> str:
+    """What a closed record holds of its wallet (``wallet_tie``), and of its wallet and its
+    request together (``request_tie``): the sha256 of the JSON list of the wallet's identity
+    key, the record's own id and, for the second, every part of the request's key
+    (``request_key``).  Two records carry different ones, whoever paid and for whatever."""
+    return hashlib.sha256(json.dumps(
+        [identity, record.get("request_id"), *key]).encode("utf-8")).hexdigest()
+
+
+def _another_wallet_s(record: dict) -> bool:
+    """The record, open or closed, says it was paid from another wallet identity than the one
+    asked now: compared before anything of it is read out."""
+    if "wallet_tie" in record:
+        return record["wallet_tie"] != _tie(record, _identity_now())
+    return record.get("identity_key") not in (None, _identity_now())
+
+
+def _is_of(record: dict, key: tuple, identity: str) -> bool:
+    """THE one test that a record, open or closed, is of this request and paid from this
+    wallet identity.  One closed before 1.1.13 may hold the identity key itself."""
+    if "request_tie" in record:
+        return record["request_tie"] == _tie(record, identity, key)
+    return record.get("identity_key") == identity and _record_key(record) == key
+
+
 def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
     """Records of this request, paid from this wallet identity, newest first: every
     one in pending/, and those closed as served-not-kept (the door served the
@@ -2622,13 +2651,13 @@ def _same_request(key: tuple, identity: str) -> list[tuple[Path, dict]]:
             record = json.loads(entry.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(record, dict) or record.get("identity_key") != identity:
+        if not isinstance(record, dict):
             continue
         if (entry.parent != PENDING_DIR and record.get("state") != SERVED_UNKEPT
                 and slot_of(record, time.time()) is None):
             continue
         try:
-            same = _record_key(record) == key
+            same = _is_of(record, key, identity)
         except (ValueError, TypeError, KeyError):
             same = False
         if same:
@@ -3179,13 +3208,14 @@ MONEY_CLAUSES = {
                                          "this action now (record {}); this run did not ask", x)),
         # What `retry-payment` found for a request, or an action (record_for).
         "request_unrecorded": lambda h, x: (
-            "this request has no record here: this helper knows of no payment it made for it on "
-            "this machine (a closed record is kept 30 days); this run presented nothing and made no "
-            "payment request"),
+            "this wallet has no record of this request here: this helper knows of no payment made "
+            "for it from this wallet on this machine (a closed record is kept 30 days; one paid "
+            "from another wallet is found from that wallet); this run presented nothing and made "
+            "no payment request"),
         "request_unsaid": lambda h, x: (fmt(
-            "no record here names this request, and {} of the records here for its address, or "
-            "that cannot be read, do not say which request they are of (an `upload`'s, or one "
-            "closed before 1.1.13), so this helper cannot say whether it was paid for; this run "
+            "no record here names this request from this wallet, and {} of the records here for "
+            "its address, or that cannot be read, do not say which request they are of (an "
+            "`upload`'s, or one closed before 1.1.13), so this helper cannot say whether it was paid for; this run "
             "presented nothing and made no payment request; the path `pay` or `upload` printed "
             "first names its record", x)),
         "action_unrecorded": lambda h, x: (
@@ -3636,11 +3666,11 @@ def record_for(args: list) -> str | Path:
       ``/`` and no ``.`` in it.
 
     ``--pay-again`` and ``--again``, copied from those commands, change nothing here."""
-    words_given = [arg for arg in args if arg != "--pay-again"]
-    first = next((arg for arg in words_given if arg != "--again"), None)
-    if first is None:
+    words_given = [arg for arg in args if arg not in ("--pay-again", "--again")]
+    if not words_given:
         raise PaymentError("Give retry-payment a record's path, a request as `pay` takes it, or "
                            "an action as `execute-action` takes it.")
+    first = words_given[0]
     if first.lstrip().startswith("{"):
         from lib.action import record_of
         return record_of(json.loads(first))
@@ -3654,7 +3684,8 @@ def record_for(args: list) -> str | Path:
 
 def _record_of_request(method: str, url: str, body) -> Path:
     """The newest record of this request, open or closed, paid from this wallet identity.
-    With none, a stop: the wallet is not asked even who it is."""
+    With none, a stop.  The wallet is asked who it is only when a record here is at the
+    request's address."""
     key = request_key(method, url, request_digest(body))
     found, unsaid = [], 0
     for folder in (PENDING_DIR, _closed_dir()):
@@ -3663,23 +3694,20 @@ def _record_of_request(method: str, url: str, body) -> Path:
                 record = json.loads(entry.read_text())
                 if "action" in record or record.get("state") == REFUND_STATE:
                     continue
-                own_key = _record_key(record)
-                place = own_key or request_key(record["method"], record["url"], "")
+                if request_key(record["method"], record["url"], "")[:-1] != key[:-1]:
+                    continue
+                says = "request_tie" in record or (
+                    record.get("identity_key") and _record_key(record) is not None)
+                if says and _is_of(record, key, _identity_now()):
+                    found.append((record.get("created_at") or 0, entry))
+                elif not says or "upload" in record:
+                    unsaid += 1
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                unsaid += 1
-                continue
-            if own_key == key:
-                found.append((record.get("created_at") or 0, entry, record))
-            elif place[:-1] == key[:-1] and (own_key is None or "upload" in record):
                 unsaid += 1
     if not found:
         raise PaymentError(fmt("{}.", words(HELPER, "request_unsaid" if unsaid else
                                             "request_unrecorded", unsaid)))
-    identity = _identity_now()
-    found = [each for each in found if each[2].get("identity_key") in (None, identity)]
-    if not found:
-        raise PaymentError("Use the wallet identity that created this payment to retry it.")
-    return newest([(at, entry) for at, entry, _ in found])
+    return newest(found)
 
 
 def newest(found: list) -> Path:
@@ -3747,7 +3775,7 @@ def _retry_open(path: Path, sign_whole, signing) -> requests.Response:
     if record.get("state") == REFUND_STATE:
         raise PaymentError(fmt("{}.", words(NEXT, "refund_file", (
             own(path), _recovery_command(path, "import-refund")))))
-    if record.get("identity_key") not in (None, get_identity_key()):
+    if _another_wallet_s(record):
         _ENDING_RECORD[0] = None        # another identity's record: none of its links
         raise PaymentError("Use the wallet identity that created this payment to retry it.")
     if record.get("closed_at") is not None:
@@ -3785,7 +3813,7 @@ def _current_record(path: Path, record: dict) -> tuple[Path, dict]:
             if isinstance(found, dict) and request_id and found.get("request_id") == request_id:
                 if folder == PENDING_DIR:
                     return entry, _noted(found)
-                if found.get("identity_key") not in (None, _identity_now()):
+                if _another_wallet_s(found):
                     # Another identity's closed record: compared before it is read out,
                     # so nothing of it (its txid, its links) is printed.
                     _ENDING_RECORD[0] = None
