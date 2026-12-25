@@ -52,7 +52,8 @@ def _real_run(tmp_path, entry, *argv, paid=(), status=(), refuses=False, upload=
                 stdout=writer if "stdout" in gone else read,
                 stderr=writer if "stderr" in gone else subprocess.PIPE, timeout=60,
                 env={**os.environ, "HOME": str(tmp_path), "PYTHONPATH": os.pathsep.join(
-                    [str(TESTS), str(SKILL), *filter(None, sys.path)]), "PYTHONDONTWRITEBYTECODE": "1"})
+                    dict.fromkeys([str(TESTS), str(SKILL), *filter(None, sys.path)])),  # each once
+                     "PYTHONDONTWRITEBYTECODE": "1"})
     finally:
         os.close(writer)
     said = (ran.stderr or b"").decode()
