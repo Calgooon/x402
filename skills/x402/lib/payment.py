@@ -3358,7 +3358,11 @@ MONEY_CLAUSES = {
                                           x[0], x[1], x[0],
                                           own("," if x[0] == "upload" else " and"),
                                           own(" and --public-base URL" if x[0] == "upload"
-                                              else ""))),
+                                              else ". A body that begins with a dash goes "
+                                                   "after --: pay POST <url> -- '-5'"))),
+        "mark_misplaced": lambda h, x: ("pay takes -- after the method and the address, and one "
+                                        "word after it, the body (pay POST <url> -- '-5'): this "
+                                        "run made no request"),
         "cap_on_action": lambda h, x: ("execute-action takes no --max-sats: what an action costs "
                                        "is for your wallet to show, and this run did not ask it"),
         "no_header": lambda h, x: (fmt("a {} request cannot carry a multipart payment and the door"
@@ -3811,31 +3815,50 @@ def cap_words(args: list) -> tuple:
 # What a dash is: the hyphen, and each sign it is turned into when a command is pasted
 # from a page.
 _DASH = "[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]"
-_CAP_SHAPED = re.compile(rf"\s*{_DASH}+max(\S*|.?sat.*)", re.IGNORECASE | re.DOTALL)
+# What stands before `pay`'s body when that body begins with a dash.
+BODY_MARK = "--"
 
 
-def known_words(command: str, args: list, public_base: str | None = None) -> None:
-    """Refuse a word that begins with a dash among ``args``: what is left of a `pay`'s or
-    an `upload`'s words once its own flags are taken out (``public_base``: the word taken
-    as that flag's).  Read before any request, by both entry points.  Every place is
-    checked, and three may hold such a word:
+def marked_body(args: list) -> tuple:
+    """(``args`` before the first ``--``, the words after it): what `pay` reads its flags
+    from, and what it reads as the body.  With no ``--``, all of ``args`` and None."""
+    if BODY_MARK not in args:
+        return list(args), None
+    at = args.index(BODY_MARK)
+    return list(args[:at]), list(args[at + 1:])
 
-    - `pay`'s body, the third word, which is any text: refused only when it is shaped as
-      the cap (dashes, then "max"), or has no space in it and another word after it;
-    - `upload`'s file, the first word, when a file of that name is there;
-    - `upload`'s minutes, the third word, when it is a number."""
+
+def _is_minutes(word: str) -> bool:
+    """Whether ``word`` is a whole number, as `upload` reads its minutes."""
+    try:
+        int(word)
+    except ValueError:
+        return False
+    return True
+
+
+def known_words(command: str, args: list, public_base: str | None = None,
+                after: list | None = None) -> None:
+    """Refuse a word that begins with a dash, of any of ``_DASH``'s kinds, blank space
+    before it or none, among ``args``: what is left of a `pay`'s or an `upload`'s words
+    once its own flags are taken out (``public_base``: the word taken as that flag's).
+    Read before any request, by both entry points.
+
+    `pay` has no place for such a word: a body that begins with a dash is the one word
+    after ``--`` (``after``: the words that stood there, None with no ``--``), and before
+    it stand the method and the address and no body.  `upload` has two, neither of them
+    free text: its file, the first word, when a file of that name is there, and its
+    minutes, the third word, when it is a whole number."""
     for at, word in enumerate([*args, *([] if public_base is None else [public_base])]):
         if not re.match(rf"\s*{_DASH}", word):
             continue
-        if at < len(args):
-            if command == "upload" and (at == 0 and os.path.isfile(word)
-                                        or at == 2 and re.fullmatch("-[0-9]+", word)):
-                continue
-            if (command == "pay" and at == 2 and not _CAP_SHAPED.fullmatch(word)
-                    and (len(args) == 3 or re.search(r"\s", word))):
-                continue
+        if command == "upload" and at < len(args) and (
+                at == 0 and os.path.isfile(word) or at == 2 and _is_minutes(word)):
+            continue
         raise UsageError(fmt("{}.", words(HELPER, "flag_unknown", (
             own(command), word), cap=False)))
+    if after is not None and (len(after) != 1 or len(args) != 2):
+        raise UsageError(fmt("{}.", words(HELPER, "mark_misplaced", cap=False)))
 
 
 def spending_cap(given: str | None = None) -> int | None:
@@ -3896,8 +3919,10 @@ def record_for(args: list) -> str | Path:
       ``/`` and no ``.`` in it.
 
     ``--pay-again``, ``--again`` and ``--max-sats`` with its number, copied from those
-    commands, change nothing here."""
-    words_given = [arg for arg in cap_words(args)[0] if arg not in ("--pay-again", "--again")]
+    commands, change nothing here; the words after ``--`` are the request's as they stand."""
+    before, after = marked_body(args)
+    words_given = [arg for arg in cap_words(before)[0] if arg not in ("--pay-again", "--again")]
+    words_given += after or []
     if not words_given:
         raise PaymentError("Give retry-payment a record's path, a request as `pay` takes it, or "
                            "an action as `execute-action` takes it.")

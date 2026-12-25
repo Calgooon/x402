@@ -302,7 +302,7 @@ SITE_FORMS = {"unreachable", "error", "upload", "no_request", "no_new", "present
               "action_named", "action_named_some", "action_unlisted", "action_listed",
               # A cap on one call's price (--max-sats, X402_MAX_SATS).
               "over_cap", "raise_cap", "cap_unused", "cap_unread", "cap_on_action",
-              "flag_unknown",
+              "flag_unknown", "mark_misplaced",
               # What was found for a request, or an action (record_for).
               "request_unrecorded", "request_unsaid", "action_unrecorded", "records_found",
               # A door's asked wait, and a saved refund's file.

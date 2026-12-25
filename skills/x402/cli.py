@@ -596,7 +596,8 @@ def build_parser() -> argparse.ArgumentParser:
         "body",
         nargs="?",
         default=None,
-        help="Request body (JSON string). Optional.",
+        help="Request body (JSON string). Optional. One that begins with a dash goes last, "
+             "after --.",
     )
     p_pay.add_argument(
         "--pay-again", action="store_true",
@@ -669,6 +670,19 @@ def main() -> int:
     return ended(_main)
 
 
+def _marked(argv: list) -> tuple:
+    """(``argv`` up to the first ``--`` of a `pay` or a `retry-payment`, the words after it
+    or None, the command): the body's mark, read as the script reads it
+    (``payment.marked_body``).  Any other command's ``argv`` whole: its ``--`` is the
+    parser's."""
+    at = next((i for i, word in enumerate(argv) if not word.startswith("-")), None)
+    if at is None or argv[at] not in ("pay", "retry-payment"):
+        return argv, None, None
+    from lib.payment import marked_body
+    words, after = marked_body(argv[at + 1:])
+    return [*argv[:at + 1], *words], after, argv[at]
+
+
 def _flags_first(argv: list) -> list:
     """``argv`` with a purchase's flags before the command's words, wherever among them
     they stood: argparse takes no words after a flag in their middle, as the script does."""
@@ -684,10 +698,11 @@ def _flags_first(argv: list) -> list:
             *(word for word in words if word not in flags)]
 
 
-def _known_words(argv: list) -> None:
-    """Refuse a word of a `pay` or an `upload` that looks like a flag and is none it knows,
-    as the script does (``payment.known_words``).  The parser's own marks are no such word:
-    ``-h``, ``--help``, and the first ``--``, after which it reads no flags."""
+def _known_words(argv: list, after=None) -> None:
+    """Refuse a word of a `pay` or an `upload` that begins with a dash and is no flag it
+    knows, as the script does (``payment.known_words``; ``after``: the words after `pay`'s
+    ``--``).  The parser's own marks are no such word: ``-h``, ``--help``, and an
+    `upload`'s first ``--``, after which it reads no flags."""
     at = next((i for i, word in enumerate(argv) if not word.startswith("-")), None)
     if at is None or argv[at] not in ("pay", "upload"):
         return
@@ -701,18 +716,25 @@ def _known_words(argv: list) -> None:
         del rest[i:i + 2]
     flags = ("--pay-again", "-h", "--help", *(("--again",) if command == "pay" else ()))
     known_words(command, [word for word in rest if word not in flags and not (
-        command == "upload" and word.startswith("--public-base="))], base)
+        command == "upload" and word.startswith("--public-base="))], base, after)
 
 
 def _main() -> int:
-    from lib.payment import UsageError
+    from lib.payment import BODY_MARK, UsageError
+    argv, after, marked = _marked(sys.argv[1:])
     try:
-        _known_words(sys.argv[1:])
+        _known_words(argv, after)
     except UsageError as refused:
         print_err("{}", refused)
         return 2                    # as argparse refuses a flag
     parser = build_parser()
-    args = parser.parse_args(_flags_first(sys.argv[1:]))
+    if marked == "pay" and after is not None:
+        args = parser.parse_args(_flags_first(argv))
+        args.body = after[0]        # the one word after --, as it stands
+    else:                           # a `retry-payment`'s words after -- are its record's
+        args = parser.parse_args([*_flags_first(argv), *([BODY_MARK, *after] if after else [])])
+        if after:                   # the mark stays, for ``record_for``
+            args.record = [*args.record[:-len(after)], BODY_MARK, *after]
     if args.command == "pay" and args.again:
         from lib.payment import NOT_AGAIN
         print_err("{}", own(NOT_AGAIN))
