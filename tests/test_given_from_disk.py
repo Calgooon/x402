@@ -94,6 +94,17 @@ def _shown(text):
     return _documents(re.sub(r"\(at [^)]*\)", "(at a time)", text))
 
 
+def _less_its_time(text):
+    """What a later giving printed, without when its payment was made (1000, by the door's
+    clock), which it must hold: the two fields, and the words first in the message."""
+    ago = re.search('"paid_ago": "([^"]*)"', text).group(1)
+    for each in (f',\n    "paid_at": "1970-01-01T00:16:40Z",\n    "paid_ago": "{ago}"',
+                 f"This is the answer to the payment made at 1970-01-01T00:16:40Z, {ago} ago. "):
+        assert text.count(each) == 1, text
+        text = text.replace(each, "")
+    return text
+
+
 def _asked(door):  # noqa: F811
     return len(door.requests), door.manifest_reads, len(door.actions)
 
@@ -143,7 +154,7 @@ def test_a_saved_answer_is_given_from_the_disk_and_nobody_is_asked(
         _refusing_wallet(refusing)
         capsys.readouterr()
         assert _main(refusing, entry, *_next(command)) == 0
-    text = capsys.readouterr().out
+    text = _less_its_time(capsys.readouterr().out)
     assert _asked(door) == asked and _shown(text) == _shown(first.text)
     body = _documents(text)[0]
     assert (json.loads(body["body"]) if entry == "helpers" else body) == SAVED[which][1]

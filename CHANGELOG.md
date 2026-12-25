@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.14
+
+- **An earlier payment's answer says when it was paid for.** Every answer to a payment another run made (`retry-payment`, a `pay` or `upload` that goes on from an earlier record, `retry-upload`) holds `paid_at` and `paid_ago`, and says both in words on stdout and stderr. A record that does not hold its time is said to be so.
+- **An action's report says when.** `retry-payment` and a second `execute-action` say when the wallet was asked, and stdout holds an `action` object: `txid`, `paid_at`, `paid_ago`.
+- **A run in flight is seen.** `retry-payment` given a request that another run is working on says to let that run finish, from before that run's record is written.
+- **A run that pays prints what it always has.**
+
 ## 1.1.13
 
 - **A record is found by the request itself.** `retry-payment` takes, in place of a record's path, the arguments `pay` was given or the JSON `execute-action` was given, finds that request's or action's own record, open or closed, and goes on with it. It never makes a payment and never asks the wallet for a transaction. With no record it says so in one line; with several it takes the newest and names each.

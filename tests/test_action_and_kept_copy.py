@@ -968,7 +968,11 @@ def test_a_given_answer_is_given_again_from_the_door_s_kept_copy(
         first = given.first
         assert set(out) == set(first) and json.loads(out["body"]) == json.loads(first["body"])
         assert (out["status"], out["verdict"]) == (first["status"], first["verdict"])
-        assert {k: v for k, v in out["payment"].items() if k != "recovered"} == first["payment"]
+        when = {key: out["payment"][key] for key in ("paid_at", "paid_ago")}
+        said = "This is the answer to the payment made at {paid_at}, {paid_ago} ago. "
+        assert out["payment"] == {
+            **first["payment"], "recovered": "door_kept_copy", **when,
+            "message": said.format(**when) + first["payment"]["message"]}
     else:
         assert out["result"] == KEPT["result"]
     # What `pay` does for the request is as before: a new purchase.
