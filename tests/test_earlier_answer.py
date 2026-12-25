@@ -196,7 +196,7 @@ TABLE = [
      STOP,
      lambda f: not _open(f) and (_listed(f) == "sent" or f["now"] == payment.LISTS_SENT)),
     ("No transaction, its quote open, and the wallet call ended with no answer (a timeout, a "
-     "dropped connection, a killed run, the wallet's own HTTP 5xx) or with an error that may "
+     "dropped connection, a killed run, the wallet's own HTTP 5xx) or with an answer that may "
      "stand beside a transaction", RESUME,
      lambda f: _open(f) and (_no_answer(f) or _stands(f))),
     ("No transaction, its quote open, and the wallet holds an unsent payment for it (or listed "
@@ -205,9 +205,9 @@ TABLE = [
          _listed(f) == "unsent" and f["now"] == payment.LISTS_UNKNOWN))),
     ("No transaction, its quote over, and the wallet holds an unsent payment for it", STOP,
      lambda f: not _open(f) and f["now"] == payment.LISTS_UNSENT),
-    ("No transaction, its quote over, the wallet answered with an error that may stand beside "
-     "a transaction (it names one, says how one was sent, is the review-actions error or is a "
-     "timeout, HTTP 408), and the wallet lists nothing or cannot be asked", STOP, _stands),
+    ("No transaction, its quote over, the wallet's answer may stand beside a transaction (an "
+     "error or a success that gives no usable transaction, but names one or says how one was "
+     "sent; the review-actions error; a timeout, HTTP 408), and the wallet lists nothing or cannot be asked", STOP, _stands),
     ("No transaction, its quote over, and the wallet listed an unsent payment and cannot be "
      "asked now", STOP,
      lambda f: not _open(f) and _listed(f) == "unsent" and f["now"] == payment.LISTS_UNKNOWN),

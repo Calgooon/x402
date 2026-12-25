@@ -52,7 +52,7 @@ def _histories():
     base = dict(sats=5, host="door.example.test", expires_at=EXP, made_at=MADE_AT)
     for call in ("refused", "unreachable", "no-answer"):
         yield History("none", call=call, **base)
-    # An error that may stand beside a transaction: the txids it named, if any.
+    # An answer that may stand beside a transaction: the txids it named, if any.
     for txids in ((TXID,), (TXID, "cd" * 32), ()):
         stands = dict(base, call=payment.STANDS, txids=txids)
         yield History("none", **stands)

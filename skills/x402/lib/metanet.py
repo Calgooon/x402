@@ -58,8 +58,9 @@ class MetaNetClientError(Exception):
     is True: the connection was never made, so the wallet never got the call.
     ``failed``: the answer does not say what the wallet did: an HTTP 5xx, its own
     failure, or an error that is no object.
-    ``stands``: the error may stand beside a transaction the wallet made
+    ``stands``: the answer may stand beside a transaction the wallet made
     (``_beside_a_transaction``), whatever its list shows; ``txids``: those it names.
+    An error's, or a success's that gives createAction no transaction to use.
     ``refused``: THE ONE TEST, for an action and a payment, of an error that says no.
     """
 
@@ -99,8 +100,9 @@ REVIEW_ACTIONS = (5, "5", "WERR_REVIEW_ACTIONS", "ERR_REVIEW_ACTIONS")    # its 
 
 
 def _beside_a_transaction(status: int, data) -> tuple[bool, tuple]:
-    """Whether a wallet's error may stand beside a transaction it made, and the txids it
-    names: it names one, says how one was sent, or is the review-actions error or a timeout."""
+    """Whether a wallet's answer that gave no transaction may stand beside one it made, and
+    the txids it names: it names one, says how one was sent, or is the review-actions error
+    or a timeout."""
     if not isinstance(data, dict):
         return status == 408, ()
     parts = [part for part in (data, data.get("error")) if isinstance(part, dict)]
@@ -337,6 +339,10 @@ def create_action(
         The wallet returns "tx" as a JSON number array. This function converts
         it to bytes. For BRC-29 payments, the caller should base64-encode the
         tx bytes for the x-bsv-payment header.
+
+    Raises:
+        MetaNetClientError: as ``_call`` does, and when a success carries no usable
+            transaction; that error keeps the txid the wallet named (``stands``).
     """
     params = {
         "description": description,
@@ -350,32 +356,27 @@ def create_action(
         params["labels"] = labels
     result = _call("createAction", params, timeout=timeout)
 
+    def unusable(message: own) -> MetaNetClientError:
+        stands, txids = _beside_a_transaction(200, result)
+        return MetaNetClientError(message, stands=stands, txids=txids)
+
     if "txid" not in result:
-        raise MetaNetClientError(
-            fmt("Unexpected createAction response (missing 'txid'): {}", result)
-        )
+        raise unusable(fmt("Unexpected createAction response (missing 'txid'): {}", result))
 
     # Convert tx from JSON number array to bytes. Some wallet builds
     # serialize the byte array as an object with numeric string keys
     # ({"0": 1, "1": 1, ...}) — accept both forms.
-    tx_array = result.get("tx")
-    if isinstance(tx_array, list):
-        result["tx"] = bytes(tx_array)
-    elif isinstance(tx_array, dict):
-        try:
-            result["tx"] = bytes(
-                tx_array[str(i)] for i in range(len(tx_array))
-            )
-        except (KeyError, ValueError, TypeError) as exc:
-            raise MetaNetClientError(
-                fmt("Unexpected createAction response ('tx' object not convertible to bytes): {}",
-                    exc)
-            )
-    elif tx_array is not None:
-        raise MetaNetClientError(
-            fmt("Unexpected createAction response ('tx' is not an array): {}",
-                own(str(type(tx_array))))
-        )
+    tx = result.get("tx")
+    if not tx:
+        raise unusable(fmt("createAction returned no transaction data. Response: {}", result))
+    if not isinstance(tx, (list, dict)):
+        raise unusable(fmt("Unexpected createAction response ('tx' is not an array): {}",
+                           own(str(type(tx)))))
+    try:
+        result["tx"] = bytes(tx if isinstance(tx, list) else [tx[str(i)] for i in range(len(tx))])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise unusable(fmt("Unexpected createAction response ('tx' not convertible to bytes): {}",
+                           exc)) from exc
 
     return result
 
@@ -417,7 +418,8 @@ def scan_actions(matches, window: int = 50, since_total: int | None = None,
 
     It answers "no match" only when every page came back whole and agreed: the
     count a whole number, the same on every page as at first; each page as many
-    entries as were asked for, each an object.  Else the read starts again from
+    entries as were asked for, each an object; and the one entry that two pages
+    which meet share, the same action in both.  Else the read starts again from
     its first count, within the same ``budget``.
 
     ``budget`` (seconds) bounds the whole scan, every new start included: each
@@ -457,6 +459,17 @@ def _count(answer) -> int:
     return total
 
 
+def _named(action: dict):
+    """What says that two pages hold the same action: its txid, else its reference, else all
+    of it."""
+    return action.get("txid") or action.get("reference") or action
+
+
+def _changed(total: int) -> _Missed:
+    return _Missed(fmt("The wallet's list changed while it was read, or a page of it was not "
+                       "whole ({} actions at first)", total), answered=True)
+
+
 def _scan_once(ask, matches, window: int, since_total: int | None) -> tuple[list[dict], int, int]:
     """One read of ``scan_actions``, from its count to its last page."""
     total = _count(ask({"labels": [], "limit": 1}))
@@ -464,17 +477,20 @@ def _scan_once(ask, matches, window: int, since_total: int | None) -> tuple[list
     if isinstance(since_total, int):
         depth = max(window, total - since_total + window)
     depth = min(depth, SCAN_CAP, total)
-    # (start, end) pages: the tail read downward from the end, then the head
-    # read upward from the start, never a page twice.
+    # (start, end) pages: the tail read downward from the end, then the head read
+    # upward from the start, as far as the tail.  Two that meet share one entry.
     pages = []
-    end = total
-    while end > total - depth:
-        pages.append((max(total - depth, end - LIST_PAGE), end))
-        end -= LIST_PAGE
-    begin = 0
-    while begin < min(depth, total - depth):
-        pages.append((begin, min(begin + LIST_PAGE, depth, total - depth)))
-        begin += LIST_PAGE
+    low, end = total - depth, total
+    while end > low:
+        start = max(low, end - LIST_PAGE)
+        pages.append((start, end))
+        end = start + 1 if start > low else low
+    begin, top = 0, depth if low > depth else low + 1 if low else 0
+    while begin < top:
+        end = min(begin + LIST_PAGE, top)
+        pages.append((begin, end))
+        begin = end - 1 if end < top else top
+    edges = {}      # each page's first and last place in the list, and the action there
     for start, stop in pages:
         result = ask({
             "labels": [],
@@ -490,8 +506,10 @@ def _scan_once(ask, matches, window: int, since_total: int | None) -> tuple[list
         if found:
             return found, total, depth
         if _count(result) != total or not len(entries) == len(actions) == stop - start:
-            raise _Missed(fmt("The wallet's list changed while it was read, or a page of it was "
-                              "not whole ({} actions at first)", total), answered=True)
+            raise _changed(total)
+        for place, entry in ((start, entries[0]), (stop - 1, entries[-1])):
+            if edges.setdefault(place, _named(entry)) != _named(entry):
+                raise _changed(total)
     return [], total, depth
 
 
