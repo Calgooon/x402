@@ -475,6 +475,15 @@ def _short(ours):
         {"actions": ROWS[:min(limit, 20)]})
 
 
+def _one_page(answer):
+    """40 actions, so one page holds them all and no two pages share an entry; every look at
+    them is answered with ``answer`` of the rows."""
+    def build(ours):
+        return [*ROWS[:30], ours, *ROWS[30:39]], lambda look, rows, limit: (
+            {"actions": answer(rows)[:limit]})
+    return build
+
+
 def _true(ours):
     return [*ROWS[:75], ours, *ROWS[75:99]], lambda look, rows, limit: {"totalActions": True}
 
@@ -517,7 +526,7 @@ def _nameless(ours):
 # How the list is and what happens as it is read, and whether the read then finds the
 # transaction (else it is not known).  Look 1 is the count, look 2 the page from 50 on,
 # look 3 the one before it; with 301 actions three pages from the end, then three from
-# the start.
+# the start; with 40 actions look 2 is the only page.
 MISSED = {
     "newest first, one more between two pages": (
         _place(49, 3, lambda rows, limit, ours: rows.insert(0, ROWS[200])), True),
@@ -525,6 +534,9 @@ MISSED = {
         _place(None, 2, lambda rows, limit, ours: rows.append(ours)), True),
     "an entry leaves between two pages": (_leaves, True),
     "every page shorter than asked": (_short, False),
+    "the only page, 20 of its 40 actions": (_one_page(lambda rows: rows[:20]), False),
+    "the only page, one of its 40 entries no object": (
+        _one_page(lambda rows: [*rows[:30], "x", *rows[31:]]), False),
     "an empty page in the middle": (
         _place(75, 2, lambda rows, limit, ours: {"actions": []}), True),
     "a page of entries that are no objects": (
