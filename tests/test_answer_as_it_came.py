@@ -45,8 +45,8 @@ ROWS = {
                        '{"n":3.141592653589793238462643383279}',
                        '{\n  "n": 3.141592653589793\n}'),
     "a member named twice": ('{"a": 1, "a": 2}', JSON, '{"a":1,"a":2}', '{\n  "a": 2\n}'),
-    "letters beyond ASCII": ('{"a": "é 日本 😀"}', JSON, '{"a":"é 日本 😀"}',
-                             '{\n  "a": "\\u00e9 \\u65e5\\u672c \\ud83d\\ude00"\n}'),
+    "letters beyond ASCII": ('{"a": "5€ über price 5€"}', JSON, '{"a":"5€ über price 5€"}',
+                             '{\n  "a": "5\\u20ac \\u00fcber price 5\\u20ac"\n}'),
     "spaces and trailing zeros": ('{"b": [1, 2.50],\n "a": "x"}', JSON, '{"b":[1,2.50],"a":"x"}',
                                   '{\n  "b": [\n    1,\n    2.5\n  ],\n  "a": "x"\n}'),
 }

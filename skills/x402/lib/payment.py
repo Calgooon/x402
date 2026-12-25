@@ -739,10 +739,13 @@ CLOSED_KEEPS = (
     # An action the wallet was asked for (1.1.12, lib/action.py), and every txid the wallet
     # named for it, or in its error to a payment, in order.
     "action", "txids",
-    # Whose record it is, and of which request (1.1.13, _tie): never the wallet's key, and no
-    # digest of the body alone.
+    # Whose record it is, and of which request (1.1.13, _tie).
     "wallet_tie", "request_tie",
 )
+# What a record closed as served-not-kept, or an upload's until its result is given, keeps
+# besides, for every released version of this helper to read (this one reads the ties).  No
+# other closed record holds the wallet's key or a digest of the body alone.
+UNKEPT_KEEPS = ("identity_key", "request_sha256")
 # What _history reads that a closed record does not keep: the transaction (its
 # BEEF carries your coins' ancestry; ``transport`` says one was made), a saved
 # refund answer (a record is closed only once the wallet took that refund in) and an
@@ -823,7 +826,9 @@ def _close_record(record: dict, path: Path, state: str, status: int | None = Non
             key = _record_key(record)
             if key is not None:
                 record["request_tie"] = _tie(record, record["identity_key"], key)
-        kept = {key: record[key] for key in CLOSED_KEEPS if key in record}
+        keys = (*CLOSED_KEEPS,
+                *(UNKEPT_KEEPS if state == SERVED_UNKEPT or "upload" in record else ()))
+        kept = {key: record[key] for key in keys if key in record}
         target = closed / path.name
         _save_pending(kept, target)
         if path.resolve() != target.resolve():
@@ -1344,7 +1349,7 @@ def _update_upload(path: Path, change) -> None:
         record = json.loads(path.read_text())
         record["upload"] = change(record["upload"])
         if "given_at" in record["upload"] and record.get("closed_at") is not None:
-            for key in ("wallet_tie", "request_tie", "identity_key", "request_sha256"):
+            for key in ("wallet_tie", "request_tie", *UNKEPT_KEEPS):
                 record.pop(key, None)
         _save_pending(record, path)
     except (OSError, ValueError, KeyError) as exc:
@@ -2632,7 +2637,7 @@ def _another_wallet_s(record: dict) -> bool:
 
 def _is_of(record: dict, key: tuple, identity: str) -> bool:
     """THE one test that a record, open or closed, is of this request and paid from this
-    wallet identity.  One closed before 1.1.13 may hold the identity key itself."""
+    wallet identity.  One closed before 1.1.13 has no tie: by the identity key, if it holds it."""
     if "request_tie" in record:
         return record["request_tie"] == _tie(record, identity, key)
     return record.get("identity_key") == identity and _record_key(record) == key
@@ -3647,6 +3652,10 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
                 words(HELPER, 'no_request'), words(NEXT, 'pay_again')))
     _ENDING_RECORD[0] = None                    # no earlier record is this run's ending
     return None
+
+
+# What `pay` answers to `execute-action`'s flag, before any request: both entry points say it.
+NOT_AGAIN = "pay takes no --again: to buy this request again on purpose, give --pay-again"
 
 
 def request_args(args: list) -> tuple:

@@ -55,8 +55,8 @@ require_requests()
 import requests as _requests
 from lib.handshake import do_handshake, get_or_create_session
 from lib.auth_request import authenticated_request
-from lib.payment import (handing_over, import_refund, paid_request, record_for, request_args,
-                         retry_payment)
+from lib.payment import (NOT_AGAIN, handing_over, import_refund, paid_request, record_for,
+                         request_args, retry_payment)
 from lib.metanet import get_identity_key
 from lib.upload import do_upload, given, retry_upload, stop_fields, DEFAULT_RETENTION_MINUTES, DEFAULT_STORAGE_SERVER
 from lib import registry
@@ -91,7 +91,7 @@ def _pay_args():
     """(method, url, body, pay_again) from pay's arguments."""
     rest = sys.argv[2:]
     if "--again" in rest:                       # execute-action's: no word of a request
-        _stopped({"error": "UsageError", "message": own("--again is not for this command")})
+        _stopped({"error": "UsageError", "message": own(NOT_AGAIN)})
     pay_again = "--pay-again" in rest
     rest = [a for a in rest if a != "--pay-again"]
     return (*request_args(rest), pay_again)

@@ -581,6 +581,7 @@ def test_a_paid_answer_whose_refund_and_record_both_fail_never_says_saved(buyer,
     that would hold the answer could not be written: the only copy of the refund is the
     JSON printed, so the helper says that, and never "Saved response" or None."""
     b = buyer
+    b.mp.setattr(payment.os, "urandom", lambda n: b"n" * n)     # its base64 spells no word
     from lib import refund as refund_mod
 
     def refused(info):

@@ -3,9 +3,10 @@
 `retry-payment` takes a record's path, or in its place what `pay` takes (the request) or what
 `execute-action` takes (the action's JSON), and goes on with that request's own record,
 wherever it now is.  It makes no payment and asks the wallet for no transaction, whatever it
-is given.  A record's path is followed when the record has moved.  A closed record holds no
-wallet's key and no digest of a body alone: one digest ties it to its wallet, one to its
-wallet and its request together.
+is given.  A record's path is followed when the record has moved.  Every closed record holds
+two digests: one ties it to its wallet, one to its wallet and its request together.  The
+wallet's key and the request's digest stay beside them in a record closed as served with no
+copy kept, and in an `upload`'s until its result is given; no other closed record holds them.
 
 The same faked door and wallet as tests/test_payment_status.py.  No socket is reached.
 """
@@ -24,8 +25,8 @@ from lib import metanet, payment, registry
 from test_action_and_kept_copy import (ACTION, LATE, NO_SEND, SECOND, WAS_SENT, Asked, _disk,
                                        _execute, _files, asked)  # noqa: F401  (the fixture)
 from test_paid_upload_unfinished import ENTRIES, _paid, _run, storage  # noqa: F401
-from test_payment_status import (KEPT, SERVED, SERVER, TXID, URL, answer,
-                                 door)  # noqa: F401  (the fixture)
+from test_payment_status import (KEPT, RECEIPT, SERVED, SERVER, TXID, URL,
+                                 answer, door)  # noqa: F401  (the fixture)
 from test_served_and_given import BODY, PAY, REPLAYED
 
 REQUEST = PAY[1:]
@@ -223,13 +224,14 @@ def _bodies(*bodies):
         hashlib.sha256(body.encode()).hexdigest(), payment.request_digest(body))}
 
 
-@pytest.mark.parametrize("ends", ["delivered", "refused", "served-not-kept"])
+@pytest.mark.parametrize("ends", ["delivered", "refunded", "not credited", "refused"])
 def test_a_closed_record_holds_no_wallet_key_and_no_digest_of_the_body_alone(
         door, monkeypatch, capsys, ends):  # noqa: F811
     if ends == "refused":
         Asked(monkeypatch).how = {"error": "User denied the request"}
-    door.paid.append(REPLAYED if ends == "served-not-kept" else answer(200, KEPT))
-    door.status.append(answer(200, {"txid": TXID, "state": "served", "answer_kept": False}))
+    door.paid.append({"refunded": answer(500, {"code": "NO", "refund": RECEIPT}),
+                      "not credited": REPLAYED}.get(ends, answer(200, KEPT)))
+    door.status.append(answer(200, {"txid": TXID, "state": "not_credited", "detail": "no"}))
     body = '{"pin":"0421"}'
     _run(monkeypatch, capsys, "helpers", "pay", "POST", URL, '{ "pin": "0421" }')
     [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
@@ -241,17 +243,69 @@ def test_a_closed_record_holds_no_wallet_key_and_no_digest_of_the_body_alone(
         [KEY_A, record["request_id"]]).encode()).hexdigest()
 
 
-def test_an_upload_s_closed_record_holds_neither_too(
+# An earlier version of this helper reads these.
+EARLIER_READS = {"identity_key": KEY_A, "method": "POST", "created_at": 1000.0, "satoshis": 5}
+A_REQUEST = dict(
+    EARLIER_READS, url=URL,
+    request_sha256="402397da9d5fb35c9dd2bde9646e07b821eb8c53bac5362303a0e52a925c9caf")
+AN_UPLOAD = dict(
+    EARLIER_READS, url=SERVER + "/upload",
+    request_sha256="2b448f431849d4fbe59e15305fd9949051382aa86c82dfc56e53906b9322f757")
+NOT_KEPT = answer(200, {"txid": TXID, "state": "served", "answer_kept": False})
+# Each kind of record: the paid answers, the status route's, and what the record holds.
+HOLDS_THE_KEY = {
+    "served, no copy kept": (
+        [REPLAYED], [NOT_KEPT], dict(A_REQUEST, state="served-not-kept", txid=TXID)),
+    "an upload whose file is not stored": (
+        [_paid()], [], dict(AN_UPLOAD, state="delivered", txid=TXID)),
+    "an upload whose result is not given": (
+        [_paid()], [], dict(AN_UPLOAD, state="delivered", txid=TXID)),
+    "an upload whose answer named no place": (
+        [answer(200, {"status": "success"})], [], dict(AN_UPLOAD, state="delivered", txid=TXID)),
+    "an upload served, no copy kept": (
+        [REPLAYED], [NOT_KEPT], dict(AN_UPLOAD, state="served-not-kept", txid=TXID)),
+    "an upload refunded": ([answer(500, {"code": "NO", "refund": RECEIPT})], [],
+                           dict(AN_UPLOAD, state="refunded", txid=TXID)),
+    "an upload the wallet refused": ([], [], dict(AN_UPLOAD, state="wallet-refused")),
+}
+
+
+@pytest.mark.parametrize("kind", HOLDS_THE_KEY)
+def test_a_closed_record_an_earlier_version_reads_holds_what_it_reads(
+        door, monkeypatch, capsys, request, kind):  # noqa: F811
+    paid, status, holds = HOLDS_THE_KEY[kind]
+    argv = PAY
+    if "upload" in kind:
+        storage = request.getfixturevalue("storage")            # noqa: F811
+        argv = storage.argv
+        if kind == "an upload whose result is not given":
+            storage.gets[test_payment_status.MANIFEST] = KeyboardInterrupt()
+        storage.outcomes.append(200 if storage.gets else 500)
+    if kind == "an upload the wallet refused":
+        Asked(monkeypatch).how = {"error": "User denied the request"}
+    door.paid.extend(paid)
+    door.status.extend(status)
+    _run(monkeypatch, capsys, "helpers", *argv)
+    [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
+    record = json.loads(path.read_text())
+    assert {name: record.get(name) for name in holds} == holds
+    assert ("upload" in record) == ("upload" in kind)
+    assert record["wallet_tie"] and record["request_tie"]       # what this version reads
+
+
+def test_an_upload_s_record_drops_both_digests_once_its_result_is_given(
         door, storage, monkeypatch, capsys):  # noqa: F811
     door.paid.append(_paid())
     storage.outcomes.append(500)
     assert _run(monkeypatch, capsys, "helpers", *storage.argv)[0] == 1
     [path] = (payment.PENDING_DIR.parent / "closed").glob("*.json")
-    text = path.read_text()
-    assert KEY_A not in text and "identity_key" not in json.loads(text)
-    assert "request_sha256" not in text and "body_sha256" not in text and "request_tie" in text
-    # The same upload finds it by that digest: the file goes to the place already paid for.
+    assert {"wallet_tie", "request_tie"} <= set(json.loads(path.read_text()))
+    # The same upload finds it: the file goes to the place already paid for.
     assert _run(monkeypatch, capsys, "helpers", *storage.argv)[0] == 0 and len(door.actions) == 1
+    text = path.read_text()
+    assert "given_at" in json.loads(text)["upload"] and KEY_A not in text
+    assert not {"wallet_tie", "request_tie", "identity_key", "request_sha256"} & set(
+        json.loads(text))
 
 
 def test_two_purchases_of_one_request_carry_no_digest_in_common(door, monkeypatch, capsys):  # noqa: F811
@@ -456,10 +510,10 @@ def test_a_flag_among_the_words_of_pay_is_no_word_of_the_request(
         assert _run(monkeypatch, capsys, entry, "pay", *argv)[0] == 1
     assert sent == [(*REQUEST, True)] * 4
     for argv in [*_with("--again", REQUEST), *_with("--again", REQUEST[:2])]:     # not `pay`'s
-        try:
-            assert _run(monkeypatch, capsys, entry, "pay", *argv)[0] == 1
-        except SystemExit as refused:           # argparse's own refusal
-            assert entry == "cli" and refused.code == 2
+        code, _, said = _run(monkeypatch, capsys, entry, "pay", *argv)
+        assert code == (1 if entry == "helpers" else 2)
+        assert ("pay takes no --again: to buy this request again on purpose, give --pay-again"
+                in said)
     assert len(sent) == 4
 
 
