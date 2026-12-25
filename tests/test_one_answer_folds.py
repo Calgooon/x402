@@ -399,7 +399,8 @@ def test_another_file_of_the_same_size_is_another_request(tmp_path, monkeypatch)
     from lib import upload
     seen = []
 
-    def paid(method, url, body=None, pay_again=False, request_tag=None, upload=None):
+    def paid(method, url, body=None, pay_again=False, request_tag=None, upload=None,
+             max_sats=None):
         seen.append(payment.request_key(method, url, payment.request_digest(body, request_tag)))
         raise payment.PaymentError("stop here")
 

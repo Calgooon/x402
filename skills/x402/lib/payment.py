@@ -1828,7 +1828,8 @@ def _send_pending(record: dict, path: Path, max_retries: int,
         except Exception as exc:
             # The wallet has already broadcast. Local signing failures must
             # also retain the journal and can never restart payment creation.
-            last_error = fmt("the send failed ({})", own(type(exc).__name__))
+            last_error = getattr(exc, "unsent", None) or fmt(
+                "the send failed ({})", own(type(exc).__name__))
             no_answer(started)
             continue
         _hear_wait(record, response)
@@ -1874,10 +1875,16 @@ def _send_pending(record: dict, path: Path, max_retries: int,
                 # handshake). The record stays open for retry-payment by hand.
                 record["last_answer"] = {"status": status, "signed": False}
                 note = _multipart_note(record, sign_whole) if status == 401 else own("")
+                unverified = getattr(response, "unverified", None)
+                if unverified:                  # signed, and the wallet could not check it
+                    raise _unresolved(record, path, fmt(
+                        "the door answered HTTP {}, and {}; {}{}", status, unverified,
+                        words(HELPER, 'no_new', cap=False), note))
                 raise _unresolved(record, path, fmt("the door answered unsigned HTTP {}; {}{}",
                                                     status, words(HELPER, 'no_new', cap=False),
                                                     note))
-            last_error = fmt("the answer had no body or no verified BRC-104 signature")
+            last_error = getattr(response, "unverified", None) or fmt(
+                "the answer had no body or no verified BRC-104 signature")
             no_answer(started)
             continue
         # Only verified claim codes can establish a claimed payment outcome.
@@ -3267,10 +3274,14 @@ MONEY_CLAUSES = {
         "action_not_asked": lambda h, x: "this run did not ask your wallet",
         # x is the txid, the only one named.
         "action_named": lambda h, x: fmt("your wallet has named txid {} for this action", own(x)),
-        # x is the txids: those a record holds of the requests before its own.
+        # x is the txid a record holds of a request before its own: the only one.
         "action_named_before": lambda h, x: (fmt("your wallet named txid {} for an earlier "
-                                                 "request of this action",
-                                                 joined(" and ", map(own, x)))),
+                                                 "request of this action", own(x))),
+        # x is the txids of the requests before its own: which request each is of, and
+        # whether each is this action's, is the wallet's to say.
+        "action_named_earlier": lambda h, x: (fmt("your wallet's answers to earlier requests of "
+                                                  "this action have named txid {}",
+                                                  joined(" and ", map(own, x)))),
         # x is the txids: of several named, which are this action's is the wallet's to say.
         "action_named_some": lambda h, x: (fmt("your wallet's answers have named txid {}",
                                                joined(" and ", map(own, x)))),
@@ -3317,6 +3328,19 @@ MONEY_CLAUSES = {
                                          x[0], x[1])),
         "quote_expired": lambda h, x: ("the quote expired before the wallet was asked; this run "
                                        "made no payment request"),
+        # A cap on one call's price.  x is (the door, the price it quoted, the cap).
+        "over_cap": lambda h, x: (fmt("{} quoted {} sats for this call, above the cap of {} "
+                                      "sats: this run did not ask your wallet to pay, paid "
+                                      "nothing and made no payment request", x[0], x[1], x[2])),
+        # x is the cap.
+        "cap_unused": lambda h, x: (fmt("the cap of {} sats is for a new payment request: this "
+                                        "run goes on from an earlier record of this request and "
+                                        "makes none", x)),
+        # x is (the flag or the environment's name, what it held).
+        "cap_unread": lambda h, x: (fmt("{} must be a whole number of satoshis, 1 or more, and "
+                                        "is {}: this run made no request", x[0], x[1])),
+        "cap_on_action": lambda h, x: ("execute-action takes no --max-sats: what an action costs "
+                                       "is for your wallet to show, and this run did not ask it"),
         "no_header": lambda h, x: (fmt("a {} request cannot carry a multipart payment and the door"
                                        " does not take one in the header; this run made no payment"
                                        " request", x)),
@@ -3421,6 +3445,9 @@ MONEY_CLAUSES = {
         # A site's.
         "pay_again": lambda h, x: ("to buy it again on purpose, knowing this command will not "
                                    "settle that record, add --pay-again"),
+        # x is the price quoted.
+        "raise_cap": lambda h, x: (fmt("to pay this price, give --max-sats {} or more; with no "
+                                       "--max-sats and no X402_MAX_SATS there is no cap", x)),
         "retry_by_hand": lambda h, x: (fmt("while the quote is open (until {}), present this same "
                                            "payment again, never a new one: {}", x[0], x[1])),
         "import_cmd": lambda h, x: fmt("import its refund by hand: {}", x),
@@ -3638,16 +3665,18 @@ def _stop_sentence(record: dict, path: Path, look: str = LOOK_NOT) -> str:
     return said
 
 
-def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Response | None:
+def _guard(key: tuple, identity: str, pay_again: bool,
+           marked: list | None = None) -> Path | requests.Response | None:
     """Every earlier record of this request, newest first, through ``earlier_answer``.
 
     Called under the request's lock.  Returns the record to resume, the paid
     answer the door gave for a stopped record it was asked about again, or None
     to go on to a new quote; raises when an earlier record waits or stops.
     ``pay_again`` resumes nothing: it marks every record that would resume,
-    wait or stop (``bought_again_at``) and goes on.
+    wait or stop (``bought_again_at``) and goes on; ``marked`` takes their paths.
     """
     for path, record in _same_request(key, identity):
+        _ENDING_RECORD[0] = None                # a stop in this turn names this record's links
         with _RecordLock(record.get("request_id") or path.stem) as held:
             if not held:                        # another run holds it: it is in flight
                 if pay_again:
@@ -3711,6 +3740,8 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
             if pay_again:
                 record["bought_again_at"] = time.time()
                 _save_or_name(record, path)
+                if marked is not None:
+                    marked.append(path)
                 continue
             if why in ("found-sent", "undelivered") and valid_txid(record.get("txid")):
                 # The record's sentence is written again from this look.
@@ -3730,6 +3761,73 @@ def _guard(key: tuple, identity: str, pay_again: bool) -> Path | requests.Respon
 # What `pay` answers to `execute-action`'s flag, before any request: both entry points say it.
 NOT_AGAIN = "pay takes no --again: to buy this request again on purpose, give --pay-again"
 
+# A cap on one call's price: `pay` and `upload` take the flag, and without it the
+# environment's value; neither given, there is none.
+MAX_SATS_FLAG = "--max-sats"
+MAX_SATS_ENV = "X402_MAX_SATS"
+
+
+class UsageError(PaymentError):
+    """A command's words cannot be read: said before any request is made."""
+
+
+def cap_words(args: list) -> tuple:
+    """(``args`` without ``--max-sats`` and its number, that number as it was given, or
+    None).  The flag stands anywhere among a command's words, its number the next word or
+    after ``=``; where it stands more than once, the last one counts."""
+    rest, given, at = [], None, 0
+    while at < len(args):
+        word = args[at]
+        if word == MAX_SATS_FLAG:
+            given, at = (args[at + 1] if at + 1 < len(args) else ""), at + 1
+        elif isinstance(word, str) and word.startswith(MAX_SATS_FLAG + "="):
+            given = word.split("=", 1)[1]
+        else:
+            rest.append(word)
+        at += 1
+    return rest, given
+
+
+def spending_cap(given: str | None = None) -> int | None:
+    """The cap for a `pay` or an `upload`, in satoshis: ``given`` (the flag's number) or,
+    with no flag, ``X402_MAX_SATS``; None when neither is there.  A whole number of 1 or
+    more, in the digits 0 to 9: anything else is a UsageError that names what held it."""
+    name = MAX_SATS_FLAG
+    if given is None:
+        name, given = MAX_SATS_ENV, os.environ.get(MAX_SATS_ENV)
+        if given is None:
+            return None
+    try:
+        cap = int(given) if re.fullmatch("[0-9]+", given) else 0
+    except ValueError:                          # more digits than a number is read from
+        cap = 0
+    if cap < 1:
+        raise UsageError(fmt("{}.", words(HELPER, "cap_unread", (own(name), given))))
+    return cap
+
+
+def _over_cap(quoted: int, cap: int, url: str, marked: list) -> PaymentError:
+    """The stop for a quote above the cap, before anything is asked of the wallet that pays:
+    the price and the cap in one line and as numbers (``quoted_sats``, ``max_sats``).
+    Nothing of the request is on disk; the records a ``--pay-again`` run marked
+    (``marked``) say again what they said before it."""
+    from urllib.parse import urlparse
+    for path in marked:
+        try:
+            record = json.loads(path.read_text())
+            with _RecordLock(record.get("request_id") or path.stem) as held:
+                if held:
+                    record = json.loads(path.read_text())
+                    if record.pop("bought_again_at", None) is not None:
+                        _save_or_name(record, path)
+        except (OSError, ValueError, AttributeError):
+            continue                            # moved or closed meanwhile: left as it is
+    _ENDING_RECORD[0] = None                    # the stop is no earlier record's
+    stop = PaymentError(fmt("{}. {}.", words(HELPER, "over_cap", (
+        named_host(urlparse(url).netloc), quoted, cap), cap=False), words(NEXT, "raise_cap", quoted)))
+    stop.quoted_sats, stop.max_sats = quoted, cap
+    return stop
+
 
 def request_args(args: list) -> tuple:
     """(method, url, body) as `pay` takes them: the url a full address, or a registry name."""
@@ -3747,8 +3845,9 @@ def record_for(args: list) -> str | Path:
     - a request (what `pay` takes): two words or more, the first a method, which has no
       ``/`` and no ``.`` in it.
 
-    ``--pay-again`` and ``--again``, copied from those commands, change nothing here."""
-    words_given = [arg for arg in args if arg not in ("--pay-again", "--again")]
+    ``--pay-again``, ``--again`` and ``--max-sats`` with its number, copied from those
+    commands, change nothing here."""
+    words_given = [arg for arg in cap_words(args)[0] if arg not in ("--pay-again", "--again")]
     if not words_given:
         raise PaymentError("Give retry-payment a record's path, a request as `pay` takes it, or "
                            "an action as `execute-action` takes it.")
@@ -3997,6 +4096,7 @@ def paid_request(
     pay_again: bool = False,
     request_tag: str | None = None,
     upload: dict | None = None,
+    max_sats: int | None = None,
 ) -> requests.Response:
     """Pay a verified quote at most once; re-present that same payment within bounded budgets.
 
@@ -4026,6 +4126,10 @@ def paid_request(
     /upload is for) is kept in the record, which gains the place the paid answer names
     for it; a plain run of an upload whose result has not been given gets that answer
     again, from the record (``_slot_answer``).
+
+    ``max_sats``: a cap on this call's price.  A quote above it is a stop, before the
+    wallet is asked to pay (``_quote_and_pay``, where the quote is read).  A run that goes
+    on from an earlier record makes no new payment request: no cap applies to it.
     """
     from lib.metanet import get_identity_key
 
@@ -4051,29 +4155,36 @@ def paid_request(
         raise PaymentError(fmt("{}. Let that run finish.",
                                words(HELPER, "another_asking", own(asking[0])) if asking else
                                words(HELPER, 'another_starting', REQUEST_LOCK_WAIT)))
+    marked: list = []
     try:
-        resume = _guard(key, identity, pay_again)
+        resume = _guard(key, identity, pay_again, marked)
+        if isinstance(resume, Path):
+            request_lock.release()
+            say("{}. {}.", words(HELPER, "resuming", own(resume)), words(NEXT, "pay_again"))
+        if resume is not None and max_sats is not None:
+            say("{}.", words(HELPER, "cap_unused", max_sats))
         if isinstance(resume, requests.Response):
             return resume                       # the door's answer for an earlier record
         if resume is not None:
-            request_lock.release()
-            say("{}. {}.", words(HELPER, "resuming", own(resume)), words(NEXT, "pay_again"))
             return retry_payment(resume, resumed=True)
         return _quote_and_pay(method, url, headers, body, digest, max_payment_attempts,
-                              request_lock, upload)
+                              request_lock, upload, max_sats, marked)
     finally:
         request_lock.release()
 
 
 def _quote_and_pay(method, url, headers, body, digest, max_payment_attempts, request_lock,
-                   upload=None):
-    """Ask for the 402, then pay it once (``_pay_once``) under the record's lock."""
+                   upload=None, max_sats=None, marked=()):
+    """Ask for the 402, then pay it once (``_pay_once``) under the record's lock.  The quote
+    read here is the one paid, and the one a cap (``max_sats``) is held against."""
     from urllib.parse import urlparse
     response = authenticated_request(method=method, url=url, headers=dict(headers), body=body)
     quote_time = time.time()
     if response.status_code != 402 or response.signature_verdict != "signed":
         return response
     payment_req = parse_402_response(response)
+    if max_sats is not None and payment_req.satoshis > max_sats:
+        raise _over_cap(payment_req.satoshis, max_sats, url, marked)
     # A GET or HEAD carries no body, so its payment can only go in the header
     # (as the reference's client decides): refuse BEFORE paying if the door
     # does not take a header payment.

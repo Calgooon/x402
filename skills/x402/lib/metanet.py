@@ -63,20 +63,28 @@ class MetaNetClientError(Exception):
     An error's, or a success's that gives createAction no transaction to use (one that
     gives a transaction's bytes and no txid stands too).
     ``refused``: THE ONE TEST, for an action and a payment, of an error that says no.
+    ``status``: the HTTP status the wallet answered with, when it answered an error.
+    ``too_large``: that status is 413: the wallet did not take a request of this size.
     """
 
     def __init__(self, message: str, answered: bool = False, unreachable: bool = False,
-                 failed: bool = False, stands: bool = False, txids: tuple = ()):
+                 failed: bool = False, stands: bool = False, txids: tuple = (),
+                 status: int | None = None):
         super().__init__(message)
         self.answered = answered
         self.unreachable = unreachable
         self.failed = failed
         self.stands = stands
         self.txids = txids
+        self.status = status
 
     @property
     def refused(self) -> bool:
         return self.answered and not (self.stands or self.failed)
+
+    @property
+    def too_large(self) -> bool:
+        return self.status == 413
 
 
 from lib.channels import _quoted, fmt, own  # noqa: E402,F401
@@ -168,7 +176,7 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
         raise MetaNetClientError(
             fmt("MetaNet Client /{} returned invalid JSON (HTTP {}): {}", own(method_name),
                 resp.status_code, _quoted(resp.text)),
-            stands=resp.status_code == 408,
+            stands=resp.status_code == 408, status=None if resp.ok else resp.status_code,
         ) from e
 
     # Check for error responses from the wallet
@@ -180,7 +188,7 @@ def _call(method_name: str, params: dict, timeout: float = 30) -> dict:
             fmt("MetaNet Client /{} returned HTTP {}: {}", own(method_name), resp.status_code,
                 _quoted(error_msg)),
             answered=True, failed=resp.status_code >= 500 or not isinstance(data, dict),
-            stands=stands, txids=txids,
+            stands=stands, txids=txids, status=resp.status_code,
         )
 
     # Some wallet errors come back as 200 with an error field, or with isError
